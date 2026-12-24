@@ -1,0 +1,14 @@
+schema = 1
+id = "omp-merge"
+name = "OMP 合入队列"
+version = "0.1.0"
+description = "多 Worktree OMP 串行审校与合入队列监控面板。"
+icon = "branch"
+host = "host.luau"
+window = "window.luau"
+styles = ["omp-merge.css"]
+
+[[blocks]]
+id = "queue"
+title = "OMP 合入队列"
+icon = "branch"

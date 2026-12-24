@@ -1,0 +1,12 @@
+{
+  "name": "tern-omp-merge",
+  "version": "0.1.0",
+  "private": true,
+  "description": "OMP multi-worktree serial review & merge queue extension (paired with Tern omp-merge plugin)",
+  "type": "module",
+  "omp": {
+    "extensions": [
+      "./index.ts"
+    ]
+  }
+}

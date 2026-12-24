@@ -1,0 +1,74 @@
+/* OMP Merge Queue — aligned with Tern's native Geist Glass surface tokens */
+
+.sf-main[data-surface='plugin.omp-merge.queue'] {
+	overflow: hidden !important;
+	padding: 4px 0 0 0;
+}
+
+[data-surface='plugin.omp-merge.queue'] [data-role='omq-root'] {
+	flex: 1 1 0;
+	min-height: 0;
+	overflow: hidden;
+}
+
+[data-surface='plugin.omp-merge.queue'] [data-role='omq-toolbar'] {
+	flex: none;
+	padding: 4px 12px 6px;
+	border-bottom: 1px solid var(--l1);
+}
+
+[data-surface='plugin.omp-merge.queue'] [data-role='omq-stats-bar'] {
+	flex: none;
+	padding: 6px 12px;
+	border-bottom: 1px solid var(--l1);
+}
+
+[data-surface='plugin.omp-merge.queue'] .sf-split,
+[data-surface='plugin.omp-merge.queue'] .sf-split-box {
+	flex: 1 1 0;
+	min-height: 0;
+	overflow: hidden;
+}
+
+[data-surface='plugin.omp-merge.queue'] .sf-split-body {
+	overflow: hidden;
+	padding: 0;
+	gap: 0;
+}
+
+[data-surface='plugin.omp-merge.queue'] [data-role='omq-left-pane'],
+[data-surface='plugin.omp-merge.queue'] [data-role='omq-right-pane'] {
+	flex: 1 1 0;
+	min-width: 0;
+	min-height: 0;
+	overflow: hidden;
+}
+
+[data-surface='plugin.omp-merge.queue'] [data-role='omq-tabs'] {
+	flex: none;
+	padding: 8px 10px 6px;
+	border-bottom: 1px solid var(--l1);
+}
+
+[data-surface='plugin.omp-merge.queue'] [data-role='omq-detail-head'] {
+	flex: none;
+	padding: 8px 12px 6px;
+	border-bottom: 1px solid var(--l1);
+}
+
+[data-surface='plugin.omp-merge.queue'] [data-role='omq-scroll'] {
+	flex: 1 1 0;
+	min-width: 0;
+	min-height: 0;
+}
+
+[data-surface='plugin.omp-merge.queue'] [data-role='omq-scroll'] > .sf-scroll-view {
+	flex: 1 1 0;
+	padding: 8px 12px 14px 10px;
+	overscroll-behavior: contain;
+}
+
+[data-surface='plugin.omp-merge.queue'] [data-role='omq-onboard'] {
+	flex: 1 1 0;
+	padding: 24px 28px;
+}
