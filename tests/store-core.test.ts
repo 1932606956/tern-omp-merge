@@ -19,7 +19,9 @@ import {
 	reconcileStaleLocks,
 	recordVerdict,
 	resolveRepoPaths,
+	setPausedState,
 	submitMergeRequest,
+	syncTodoTaskOnMrChange,
 	updateHeartbeat,
 	updateQueueConfig,
 } from "../omp-extension/store";
@@ -422,5 +424,316 @@ describe("store.ts P0 state machine hardening", () => {
 		summary = getQueueSummary(mainDir);
 		const peerAfter = summary.peers.find(p => p.branch === "feat/a");
 		expect(peerAfter?.omp_pid).toBeNull();
+	});
+
+	test("unsafeRollback preserves dirty worktree and extra commit during VERIFYING, blocks MR/task, and pauses queue", () => {
+		const { paths } = initQueue(mainDir, "cmake --build build", "main");
+
+		// Subcase A: Dirty tracked file introduced during VERIFYING
+		commitFile(devADir, "dirty-case.txt", "from devA\n", "devA dirty case");
+		const subA = submitMergeRequest(devADir, "dirty case", "");
+		const dbA = openDb(paths.dbPath, false);
+		try {
+			const now = Date.now();
+			const ins = dbA
+				.query(
+					"INSERT INTO todo_tasks(title, body, status, source_column, assigned_branch, assigned_worktree, merge_request_id, origin, note, board_dirty, created_at, updated_at, completed_at) " +
+						"VALUES('任务A', '', 'IN_PROGRESS', 'in_progress', 'feat/a', ?, ?, 'agent', '', 0, ?, ?, 0)",
+				)
+				.run(devADir, subA.request.id, now, now);
+			dbA.query("UPDATE merge_requests SET todo_task_id = ? WHERE id = ?").run(Number(ins.lastInsertRowid), subA.request.id);
+		} finally {
+			dbA.close();
+		}
+
+		claimNextRequest(mainDir);
+		recordVerdict(mainDir, subA.request.id, "approved", "ok");
+		const mergedA = executeLocalMerge(mainDir, subA.request.id);
+		expect(mergedA.ok).toBe(true);
+		const mergedShaA = git(mainDir, "rev-parse", "HEAD");
+
+		// Introduce dirty modification on tracked file in main worktree
+		fs.writeFileSync(path.join(mainDir, "README.txt"), "dirty local edit\n", "utf-8");
+
+		const failDirty = finalizeVerification(mainDir, subA.request.id, false, "build failed with dirty tree");
+		expect(failDirty.request.status).toBe("BLOCKED_HUMAN");
+		expect(failDirty.rollbackNote).toContain("未执行自动 reset");
+		expect(git(mainDir, "rev-parse", "HEAD")).toBe(mergedShaA);
+		expect(fs.readFileSync(path.join(mainDir, "README.txt"), "utf-8")).toBe("dirty local edit\n");
+
+		const dbCheckA = openDb(paths.dbPath, false);
+		try {
+			const metaA = getMeta(dbCheckA);
+			expect(metaA.paused).toBe(true);
+			const taskA = dbCheckA.query("SELECT status FROM todo_tasks WHERE merge_request_id = ?").get(subA.request.id) as {
+				status: string;
+			};
+			expect(taskA.status).toBe("BLOCKED");
+		} finally {
+			dbCheckA.close();
+		}
+
+		// Clean main tree and unpause for Subcase B: Extra commit made on main during VERIFYING
+		git(mainDir, "checkout", "--", "README.txt");
+		setPausedState(mainDir, false);
+
+		commitFile(devBDir, "extra-case.txt", "from devB\n", "devB extra commit case");
+		const subB = submitMergeRequest(devBDir, "extra commit case", "");
+		const dbB = openDb(paths.dbPath, false);
+		try {
+			const now = Date.now();
+			const ins = dbB
+				.query(
+					"INSERT INTO todo_tasks(title, body, status, source_column, assigned_branch, assigned_worktree, merge_request_id, origin, note, board_dirty, created_at, updated_at, completed_at) " +
+						"VALUES('任务B', '', 'IN_PROGRESS', 'in_progress', 'feat/b', ?, ?, 'agent', '', 0, ?, ?, 0)",
+				)
+				.run(devBDir, subB.request.id, now, now);
+			dbB.query("UPDATE merge_requests SET todo_task_id = ? WHERE id = ?").run(Number(ins.lastInsertRowid), subB.request.id);
+		} finally {
+			dbB.close();
+		}
+
+		claimNextRequest(mainDir);
+		recordVerdict(mainDir, subB.request.id, "approved", "ok");
+		const mergedB = executeLocalMerge(mainDir, subB.request.id);
+		expect(mergedB.ok).toBe(true);
+
+		// Make an extra commit on main while VERIFYING
+		const extraMainSha = commitFile(mainDir, "hotfix.txt", "manual commit during verify\n", "manual hotfix");
+
+		const failExtra = finalizeVerification(mainDir, subB.request.id, false, "build failed with extra commit");
+		expect(failExtra.request.status).toBe("BLOCKED_HUMAN");
+		expect(failExtra.rollbackNote).toContain("未执行自动 reset");
+		expect(git(mainDir, "rev-parse", "HEAD")).toBe(extraMainSha);
+
+		const dbCheckB = openDb(paths.dbPath, false);
+		try {
+			const metaB = getMeta(dbCheckB);
+			expect(metaB.paused).toBe(true);
+			const taskB = dbCheckB.query("SELECT status FROM todo_tasks WHERE merge_request_id = ?").get(subB.request.id) as {
+				status: string;
+			};
+			expect(taskB.status).toBe("BLOCKED");
+		} finally {
+			dbCheckB.close();
+		}
+	});
+
+	test("executeLocalMerge strategy matrix: ff-only fail, no-ff two-parent, empty verify_cmd direct MERGED, and conflict auto-abort", () => {
+		initQueue(mainDir, "", "main");
+
+		// 1. no-ff produces a 2-parent merge commit even when fast-forward is possible, and empty verify_cmd goes directly to MERGED
+		updateQueueConfig(mainDir, { merge_strategy: "no-ff", verify_cmd: "" });
+		commitFile(devADir, "noff.txt", "noff content\n", "add noff");
+		const subNoFf = submitMergeRequest(devADir, "noff merge", "");
+		claimNextRequest(mainDir);
+		recordVerdict(mainDir, subNoFf.request.id, "approved", "ok");
+		const resNoFf = executeLocalMerge(mainDir, subNoFf.request.id);
+		expect(resNoFf.ok).toBe(true);
+		expect(resNoFf.request.status).toBe("MERGED");
+		const parents = git(mainDir, "rev-list", "--parents", "-n", "1", "HEAD").split(/\s+/);
+		expect(parents.length).toBe(3); // commit + 2 parents
+
+		// 2. ff-only fails when main has diverged from devB
+		updateQueueConfig(mainDir, { merge_strategy: "ff-only", verify_cmd: "" });
+		commitFile(devBDir, "diverge-b.txt", "b side\n", "devB diverge");
+		const subFfOnly = submitMergeRequest(devBDir, "ff-only fail", "");
+		claimNextRequest(mainDir);
+		recordVerdict(mainDir, subFfOnly.request.id, "approved", "ok");
+		const headBeforeFfFail = git(mainDir, "rev-parse", "HEAD");
+		const resFfOnly = executeLocalMerge(mainDir, subFfOnly.request.id);
+		expect(resFfOnly.ok).toBe(false);
+		expect(resFfOnly.request.status).toBe("CHANGES_REQUESTED");
+		expect(git(mainDir, "rev-parse", "HEAD")).toBe(headBeforeFfFail);
+
+		// 3. Real merge conflict during executeLocalMerge runs git merge --abort and leaves main worktree clean
+		updateQueueConfig(mainDir, { merge_strategy: "ff-first", verify_cmd: "" });
+		commitFile(devBDir, "conflict.txt", "branch B version\n", "devB conflict file");
+		const subConf = submitMergeRequest(devBDir, "conflict case", "");
+		claimNextRequest(mainDir);
+		recordVerdict(mainDir, subConf.request.id, "approved", "approved before main conflict");
+
+		// Main introduces conflicting edit on the exact same file after approval
+		const mainConflictSha = commitFile(mainDir, "conflict.txt", "main conflicting version\n", "main conflict edit");
+		const resConf = executeLocalMerge(mainDir, subConf.request.id);
+		expect(resConf.ok).toBe(false);
+		expect(resConf.error).toContain("abort");
+		expect(resConf.request.status).toBe("CHANGES_REQUESTED");
+		expect(git(mainDir, "rev-parse", "HEAD")).toBe(mainConflictSha);
+		expect(git(mainDir, "status", "--porcelain")).toBe("");
+		const mergeHead = spawnSync("git", ["-C", mainDir, "rev-parse", "-q", "--verify", "MERGE_HEAD"], { encoding: "utf-8" });
+		expect(mergeHead.status).not.toBe(0);
+	});
+
+	test("reconcileStaleLocks recovers stale MERGING (dead PID) and VERIFYING (expired TTL) to BLOCKED_HUMAN + todo BLOCKED", () => {
+		const { paths } = initQueue(mainDir, "echo build", "main");
+		commitFile(devADir, "m1.ts", "export const m1 = 1;\n", "m1");
+		const subA = submitMergeRequest(devADir, "m1", "");
+		commitFile(devBDir, "m2.ts", "export const m2 = 2;\n", "m2");
+		const subB = submitMergeRequest(devBDir, "m2", "");
+
+		const db = openDb(paths.dbPath, false);
+		try {
+			const now = Date.now();
+			const tA = db
+				.query(
+					"INSERT INTO todo_tasks(title, body, status, source_column, assigned_branch, assigned_worktree, merge_request_id, origin, note, board_dirty, created_at, updated_at, completed_at) " +
+						"VALUES('MERGING任务', '', 'IN_REVIEW', 'in_review', 'feat/a', ?, ?, 'agent', '', 0, ?, ?, 0)",
+				)
+				.run(devADir, subA.request.id, now, now);
+			const tB = db
+				.query(
+					"INSERT INTO todo_tasks(title, body, status, source_column, assigned_branch, assigned_worktree, merge_request_id, origin, note, board_dirty, created_at, updated_at, completed_at) " +
+						"VALUES('VERIFYING任务', '', 'IN_REVIEW', 'in_review', 'feat/b', ?, ?, 'agent', '', 0, ?, ?, 0)",
+				)
+				.run(devBDir, subB.request.id, now, now);
+
+			db.query("UPDATE merge_requests SET status = 'MERGING', claimed_by_pid = 99999999, todo_task_id = ?, updated_at = ? WHERE id = ?").run(
+				Number(tA.lastInsertRowid),
+				now,
+				subA.request.id,
+			);
+			db.query("UPDATE merge_requests SET status = 'VERIFYING', claimed_by_pid = NULL, todo_task_id = ?, updated_at = ? WHERE id = ?").run(
+				Number(tB.lastInsertRowid),
+				now - 2000 * 1000,
+				subB.request.id,
+			);
+
+			const recovered = reconcileStaleLocks(db);
+			expect(recovered).toBe(2);
+
+			const mrA = db.query("SELECT status, claimed_by_pid FROM merge_requests WHERE id = ?").get(subA.request.id) as any;
+			const mrB = db.query("SELECT status, claimed_by_pid FROM merge_requests WHERE id = ?").get(subB.request.id) as any;
+			expect(mrA.status).toBe("BLOCKED_HUMAN");
+			expect(mrA.claimed_by_pid).toBeNull();
+			expect(mrB.status).toBe("BLOCKED_HUMAN");
+			expect(mrB.claimed_by_pid).toBeNull();
+
+			const taskRowA = db.query("SELECT status, board_dirty FROM todo_tasks WHERE id = ?").get(Number(tA.lastInsertRowid)) as any;
+			const taskRowB = db.query("SELECT status, board_dirty FROM todo_tasks WHERE id = ?").get(Number(tB.lastInsertRowid)) as any;
+			expect(taskRowA.status).toBe("BLOCKED");
+			expect(taskRowA.board_dirty).toBe(1);
+			expect(taskRowB.status).toBe("BLOCKED");
+			expect(taskRowB.board_dirty).toBe(1);
+		} finally {
+			db.close();
+		}
+	});
+
+	test("bug regressions: SUPERSEDED guard, REJECTED task non-resurrection, CHANGES_REQUESTED same-SHA dedupe, secondary offline guard, config guards, resume wake", () => {
+		const { paths } = initQueue(mainDir, "", "main");
+
+		// 1. CHANGES_REQUESTED same-SHA duplicate:true without incrementing round
+		commitFile(devADir, "dedupe.ts", "export const d = 1;\n", "d1");
+		const sub1 = submitMergeRequest(devADir, "d1", "");
+		claimNextRequest(mainDir);
+		const cr = recordVerdict(mainDir, sub1.request.id, "changes_requested", "fix lint");
+		expect(cr.request.status).toBe("CHANGES_REQUESTED");
+
+		const dupCr = submitMergeRequest(devADir, "resubmit same sha", "");
+		expect(dupCr.duplicate).toBe(true);
+		expect(dupCr.request.id).toBe(sub1.request.id);
+		expect(dupCr.request.status).toBe("CHANGES_REQUESTED");
+		expect(dupCr.request.round).toBe(1);
+
+		// 2. SUPERSEDED blocks reject and requeue
+		commitFile(devADir, "dedupe.ts", "export const d = 2;\n", "d2");
+		const sub2 = submitMergeRequest(devADir, "d2", "");
+		expect(sub2.duplicate).toBe(false);
+		expect(sub2.request.round).toBe(2);
+		expect(() => humanGateOverride(mainDir, sub1.request.id, "reject", "too late")).toThrow(/SUPERSEDED/);
+		expect(() => humanGateOverride(mainDir, sub1.request.id, "requeue", "too late")).toThrow(/SUPERSEDED/);
+
+		// 3. REJECTED task must not resurrect on syncTodoTaskOnMrChange or requeue
+		const db = openDb(paths.dbPath, false);
+		let rejectedTaskId = 0;
+		try {
+			const now = Date.now();
+			const ins = db
+				.query(
+					"INSERT INTO todo_tasks(title, body, status, source_column, assigned_branch, assigned_worktree, merge_request_id, origin, note, board_dirty, created_at, updated_at, completed_at) " +
+						"VALUES('不可复活任务', '', 'IN_PROGRESS', 'in_progress', 'feat/a', ?, ?, 'agent', '', 0, ?, ?, 0)",
+				)
+				.run(devADir, sub2.request.id, now, now);
+			rejectedTaskId = Number(ins.lastInsertRowid);
+			db.query("UPDATE merge_requests SET todo_task_id = ? WHERE id = ?").run(rejectedTaskId, sub2.request.id);
+		} finally {
+			db.close();
+		}
+
+		humanGateOverride(mainDir, sub2.request.id, "reject", "cancel task");
+		const dbCheckRej = openDb(paths.dbPath, false);
+		try {
+			const tAfterRej = dbCheckRej.query("SELECT status FROM todo_tasks WHERE id = ?").get(rejectedTaskId) as any;
+			expect(tAfterRej.status).toBe("REJECTED");
+
+			const syncRes = syncTodoTaskOnMrChange(dbCheckRej, sub2.request.id, "QUEUED", 2, "try resurrect");
+			expect(syncRes).toBeNull();
+			const tAfterSync = dbCheckRej.query("SELECT status FROM todo_tasks WHERE id = ?").get(rejectedTaskId) as any;
+			expect(tAfterSync.status).toBe("REJECTED");
+		} finally {
+			dbCheckRej.close();
+		}
+
+		humanGateOverride(mainDir, sub2.request.id, "requeue", "requeue mr");
+		const dbCheckReq = openDb(paths.dbPath, false);
+		try {
+			const tAfterReq = dbCheckReq.query("SELECT status FROM todo_tasks WHERE id = ?").get(rejectedTaskId) as any;
+			expect(tAfterReq.status).toBe("REJECTED");
+		} finally {
+			dbCheckReq.close();
+		}
+
+		// 4. setPausedState(false) enqueues review_ready wake signal when QUEUED/APPROVED MR exists
+		setPausedState(mainDir, true, "pause test");
+		const dbPause = openDb(paths.dbPath, false);
+		try {
+			dbPause.query("DELETE FROM wake_signals").run();
+		} finally {
+			dbPause.close();
+		}
+		setPausedState(mainDir, false);
+		const dbResume = openDb(paths.dbPath, false);
+		try {
+			const wake = dbResume
+				.query("SELECT kind, request_id, target_role FROM wake_signals WHERE consumed_at IS NULL AND target_role = 'main'")
+				.get() as any;
+			expect(wake).toBeTruthy();
+			expect(wake.kind).toBe("review_ready");
+			expect(wake.request_id).toBe(sub2.request.id);
+		} finally {
+			dbResume.close();
+		}
+
+		// 5. Secondary instance offline heartbeat must NOT clear another live primary omp_pid
+		updateHeartbeat(devADir, "idle", "primary-sess");
+		const fakePrimaryPid = process.pid + 12345;
+		const dbPeer = openDb(paths.dbPath, false);
+		try {
+			dbPeer.query("UPDATE peers SET omp_pid = ?, session_id = 'primary-sess', agent_state = 'idle' WHERE branch = 'feat/a'").run(fakePrimaryPid);
+		} finally {
+			dbPeer.close();
+		}
+		updateHeartbeat(devADir, "offline");
+		const dbPeerCheck = openDb(paths.dbPath, false);
+		try {
+			const peerRow = dbPeerCheck.query("SELECT omp_pid, session_id, agent_state FROM peers WHERE branch = 'feat/a'").get() as any;
+			expect(peerRow.omp_pid).toBe(fakePrimaryPid);
+			expect(peerRow.session_id).toBe("primary-sess");
+			expect(peerRow.agent_state).toBe("idle");
+		} finally {
+			dbPeerCheck.close();
+		}
+
+		// 6. updateQueueConfig rejects empty todo_file and path traversal, and refreshes peers.role on target_branch change
+		expect(() => updateQueueConfig(mainDir, { todo_file: "" })).toThrow(/todo_file|不能为空/);
+		expect(() => updateQueueConfig(mainDir, { todo_file: "   " })).toThrow(/todo_file|不能为空/);
+		expect(() => updateQueueConfig(mainDir, { todo_file: "../escape.md" })).toThrow(/越界|todo_file/);
+		expect(() => updateQueueConfig(mainDir, { todo_file: path.resolve(tmp, "abs.md") })).toThrow(/相对|绝对/);
+
+		updateQueueConfig(mainDir, { target_branch: "feat/a" });
+		const summaryAfterTarget = getQueueSummary(mainDir);
+		expect(summaryAfterTarget.peers.find(p => p.branch === "feat/a")?.role).toBe("main");
+		expect(summaryAfterTarget.peers.find(p => p.branch === "main")?.role).toBe("dev");
 	});
 });

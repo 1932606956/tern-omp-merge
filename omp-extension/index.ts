@@ -3,6 +3,7 @@ import {
 	type QueueConfigPatch,
 	type TodoStatusResult,
 	claimNextRequest,
+	clearMainWakeBackoff,
 	currentBranchAndHead,
 	executeLocalMerge,
 	finalizeVerification,
@@ -75,7 +76,7 @@ function tokenizeArgs(raw: string): string[] {
 	for (let i = 0; i < raw.length; i++) {
 		const ch = raw[i]!;
 		if (quote) {
-			if (ch === "\\" && i + 1 < raw.length) {
+			if (ch === "\\" && i + 1 < raw.length && raw[i + 1] === quote) {
 				cur += raw[++i]!;
 			} else if (ch === quote) {
 				quote = null;
@@ -168,8 +169,7 @@ function parseConfigArgs(raw: string): QueueConfigPatch {
 	return patch;
 }
 
-function formatSummaryMarkdown(cwd: string): string {
-	const snap = getQueueSummary(cwd);
+function formatSummaryMarkdown(snap: ReturnType<typeof getQueueSummary>): string {
 	if (!snap.initialized || !snap.meta) {
 		return "当前仓库尚未初始化 OMP 合入队列。可执行 `/merge-init [验证命令]` 初始化（例如 `/merge-init cmake --build build --config Release`）。";
 	}
@@ -283,6 +283,20 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 	pi.setLabel("OMP Merge Queue");
 
 	let lastHeartbeatAt = 0;
+	let wakeTimer: ReturnType<typeof setInterval> | null = null;
+
+	function clearWakeTimer(ctx?: ExtensionContext) {
+		if (wakeTimer === null) return;
+		const timer = wakeTimer;
+		wakeTimer = null;
+		try {
+			if (typeof (ctx as any)?.clearInterval === "function") {
+				(ctx as any).clearInterval(timer);
+			} else {
+				clearInterval(timer);
+			}
+		} catch {}
+	}
 
 	function tryAutoWake(ctx: ExtensionContext) {
 		if (ctx.agent.kind !== "main") return;
@@ -303,6 +317,11 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 		if (!res.shouldWake || !res.prompt) return;
 
 		const rollback = () => {
+			if (res.role === "main") {
+				try {
+					clearMainWakeBackoff(ctx.cwd);
+				} catch {}
+			}
 			if (res.signalIds && res.signalIds.length > 0) {
 				try {
 					unconsumeWakeSignals(ctx.cwd, res.signalIds);
@@ -328,9 +347,13 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 			lastHeartbeatAt = Date.now();
 		} catch {}
 
-		ctx.setInterval?.(() => {
+		clearWakeTimer(ctx);
+		const timer = ctx.setInterval?.(() => {
 			tryAutoWake(ctx);
 		}, 2500);
+		if (timer !== undefined && timer !== null) {
+			wakeTimer = timer;
+		}
 	});
 
 	pi.on("turn_start", async (_event, ctx) => {
@@ -351,6 +374,7 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 
 	pi.on("session_shutdown", async (_event, ctx) => {
 		if (ctx.agent.kind !== "main") return;
+		clearWakeTimer(ctx);
 		try {
 			updateHeartbeat(ctx.cwd, "offline", ctx.sessionManager?.getSessionId?.());
 		} catch {}
@@ -381,7 +405,7 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 		description: "查看当前仓库 OMP 串行合入队列、看板任务关联与在线工作树状态",
 		handler: async (_args, ctx) => {
 			try {
-				showEphemeralNotice(pi, formatSummaryMarkdown(ctx.cwd));
+				showEphemeralNotice(pi, formatSummaryMarkdown(getQueueSummary(ctx.cwd)));
 			} catch (err) {
 				ctx.ui.notify(errText(err), "error");
 			}
@@ -718,7 +742,7 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 			try {
 				const snap = getQueueSummary(ctx.cwd);
 				return {
-					content: [{ type: "text", text: formatSummaryMarkdown(ctx.cwd) }],
+					content: [{ type: "text", text: formatSummaryMarkdown(snap) }],
 					details: snap,
 				};
 			} catch (err) {

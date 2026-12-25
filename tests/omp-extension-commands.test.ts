@@ -5,11 +5,13 @@ import * as os from "node:os";
 import * as path from "node:path";
 import ompMergeQueueExtension from "../omp-extension/index";
 import {
+	getQueueSummary,
 	initQueue,
 	openDb,
 	resetPollBackoffState,
 	resolveRepoPaths,
 	setPausedState,
+	submitMergeRequest,
 	todoAdd,
 	updateHeartbeat,
 } from "../omp-extension/store";
@@ -63,11 +65,15 @@ interface MockHarness {
 	events: Map<string, Array<(event: any, ctx: any) => Promise<void> | void>>;
 	notices: string[];
 	userMessages: Array<{ text: string; opts: any }>;
-	setSendUserMessageImpl: (fn: (text: string, opts: any) => void) => void;
-	makeCtx: (cwd: string) => {
+	setSendUserMessageImpl: (fn: (text: string, opts: any) => any) => void;
+	makeCtx: (
+		cwd: string,
+		overrides?: { agentKind?: string },
+	) => {
 		ctx: any;
 		notifications: Array<{ msg: string; level: string }>;
 		intervals: Array<() => void>;
+		clearedTimers: any[];
 	};
 }
 
@@ -78,7 +84,7 @@ function createHarness(): MockHarness {
 	const notices: string[] = [];
 	const userMessages: Array<{ text: string; opts: any }> = [];
 
-	let sendUserMessageImpl = (text: string, opts: any) => {
+	let sendUserMessageImpl: (text: string, opts: any) => any = (text: string, opts: any) => {
 		userMessages.push({ text, opts });
 	};
 
@@ -115,18 +121,23 @@ function createHarness(): MockHarness {
 		setSendUserMessageImpl: fn => {
 			sendUserMessageImpl = fn;
 		},
-		makeCtx: (cwd: string) => {
+		makeCtx: (cwd: string, overrides?: { agentKind?: string }) => {
 			const notifications: Array<{ msg: string; level: string }> = [];
 			const intervals: Array<() => void> = [];
+			const clearedTimers: any[] = [];
+			let nextTimerId = 100;
 			const ctx = {
 				cwd,
-				agent: { kind: "main" },
+				agent: { kind: overrides?.agentKind ?? "main" },
 				isIdle: () => true,
 				hasPendingMessages: () => false,
 				sessionManager: { getSessionId: () => "mock-session" },
 				setInterval: (fn: () => void, _ms: number) => {
 					intervals.push(fn);
-					return 1;
+					return ++nextTimerId;
+				},
+				clearInterval: (id: any) => {
+					clearedTimers.push(id);
 				},
 				ui: {
 					notify: (msg: string, level = "info") => {
@@ -134,7 +145,7 @@ function createHarness(): MockHarness {
 					},
 				},
 			};
-			return { ctx, notifications, intervals };
+			return { ctx, notifications, intervals, clearedTimers };
 		},
 	};
 }
@@ -440,5 +451,293 @@ describe("OMP extension commands and tools contracts", () => {
 		dev.intervals[0]!();
 		expect(h.userMessages.length).toBe(1);
 		expect(h.userMessages[0]!.text).toContain("测试唤醒失败回滚");
+	});
+
+	test("covers remaining slash commands: /merge-init, /merge-ready, /merge-pause, /merge-resume, /merge-rework, /todo-dispatch, /todo-sync --init-board, /merge-config Windows backslash & edge cases", async () => {
+		const h = createHarness();
+		const main = h.makeCtx(mainDir);
+		const devA = h.makeCtx(devADir);
+
+		// 1. /merge-init on a fresh repo
+		const freshDir = path.join(tmp, "fresh-repo");
+		fs.mkdirSync(freshDir, { recursive: true });
+		git(freshDir, "init", "-q", "-b", "main");
+		git(freshDir, "config", "user.name", "Test Engineer");
+		git(freshDir, "config", "user.email", "engineer@example.com");
+		commitFile(freshDir, "init.txt", "init\n", "init");
+		const fresh = h.makeCtx(freshDir);
+		await h.commands.get("merge-init")!.handler("cmake --build build", fresh.ctx);
+		expect(h.notices[h.notices.length - 1]!).toContain("cmake --build build");
+		expect(getQueueSummary(freshDir).initialized).toBe(true);
+
+		// 2. /merge-ready on devA (submit + duplicate)
+		commitFile(devADir, "cmd-ready.ts", "export const r = 1;\n", "cmd ready");
+		await h.commands.get("merge-ready")!.handler("命令行提单", devA.ctx);
+		expect(h.notices[h.notices.length - 1]!).toContain("#1");
+		await h.commands.get("merge-ready")!.handler("重复提单", devA.ctx);
+		expect(h.notices[h.notices.length - 1]!).toContain("duplicate");
+
+		// 3. /merge-pause & /merge-resume (resume triggers auto wake on pending MR)
+		await h.commands.get("merge-pause")!.handler("例行维护", main.ctx);
+		expect(getQueueSummary(mainDir).meta?.paused).toBe(true);
+		expect(getQueueSummary(mainDir).meta?.pause_reason).toBe("例行维护");
+
+		const msgsBeforeResume = h.userMessages.length;
+		await h.commands.get("merge-resume")!.handler("", main.ctx);
+		expect(getQueueSummary(mainDir).meta?.paused).toBe(false);
+		expect(h.userMessages.length).toBe(msgsBeforeResume + 1);
+		expect(h.userMessages[h.userMessages.length - 1]!.text).toContain("#1");
+
+		// 4. /merge-rework (missing args warning + valid rework order)
+		await h.commands.get("merge-rework")!.handler("feat/a", main.ctx);
+		expect(main.notifications[main.notifications.length - 1]!.level).toBe("warning");
+		await h.commands.get("merge-rework")!.handler("feat/a 请补充边界检查", main.ctx);
+		expect(h.notices[h.notices.length - 1]!).toContain("CHANGES_REQUESTED");
+
+		// 5. /todo-sync --init-board creates standard 4-column board
+		await h.commands.get("todo-sync")!.handler("--init-board", main.ctx);
+		expect(fs.existsSync(path.join(mainDir, "TODO.md"))).toBe(true);
+		expect(h.notices[h.notices.length - 1]!).toContain("已初始化标准四列模板");
+
+		// 6. /todo-dispatch: no args (coordinator prompt), invalid ID, missing branch, and T<id> branch note
+		const added = todoAdd(mainDir, "定向派发任务", "");
+		const msgsBeforeDispatch = h.userMessages.length;
+		await h.commands.get("todo-dispatch")!.handler("", main.ctx);
+		expect(h.userMessages.length).toBe(msgsBeforeDispatch + 1);
+		expect(h.userMessages[h.userMessages.length - 1]!.text).toContain("todo_list_board");
+
+		await h.commands.get("todo-dispatch")!.handler("T1", main.ctx);
+		expect(main.notifications[main.notifications.length - 1]!.level).toBe("warning");
+
+		await h.commands.get("todo-dispatch")!.handler("badid feat/b", main.ctx);
+		expect(main.notifications[main.notifications.length - 1]!.level).toBe("warning");
+
+		await h.commands.get("todo-dispatch")!.handler(`T${added.task.id} feat/b 请优先处理`, main.ctx);
+		expect(h.notices[h.notices.length - 1]!).toContain(`feat/b`);
+
+		// 7. /merge-config: Windows backslash preservation, clearing verify_cmd=, unclosed quote, missing '='
+		await h.commands.get("merge-config")!.handler('verify_cmd="C:\\build\\run.bat"', main.ctx);
+		expect(getQueueSummary(mainDir).meta?.verify_cmd).toBe("C:\\build\\run.bat");
+		expect(h.notices[h.notices.length - 1]!).toContain("C:\\build\\run.bat");
+
+		await h.commands.get("merge-config")!.handler("verify_cmd=", main.ctx);
+		expect(getQueueSummary(mainDir).meta?.verify_cmd).toBe("");
+
+		const errBefore1 = main.notifications.length;
+		await h.commands.get("merge-config")!.handler('verify_cmd="C:\\unclosed', main.ctx);
+		expect(main.notifications.length).toBe(errBefore1 + 1);
+		expect(main.notifications[main.notifications.length - 1]!.level).toBe("error");
+		expect(main.notifications[main.notifications.length - 1]!.msg).toContain("未闭合");
+
+		const errBefore2 = main.notifications.length;
+		await h.commands.get("merge-config")!.handler("verify_cmd_no_equals", main.ctx);
+		expect(main.notifications.length).toBe(errBefore2 + 1);
+		expect(main.notifications[main.notifications.length - 1]!.level).toBe("error");
+		expect(main.notifications[main.notifications.length - 1]!.msg).toContain("key=value");
+	});
+
+	test("covers remaining LLM tools: merge_queue_status, merge_review_verdict, merge_issue_rework, partial todo_create_and_assign, card_line assign, unbind(false), and claim edge cases", async () => {
+		const h = createHarness();
+		const main = h.makeCtx(mainDir);
+
+		// 1. merge_claim_next when queue is empty (!claimed)
+		const emptyClaim = await h.tools.get("merge_claim_next")!.execute("c0", {}, undefined, undefined, main.ctx);
+		expect(emptyClaim.details.claimed).toBe(false);
+		expect(emptyClaim.content[0].text).toContain("未认领到可执行单据");
+
+		// 2. merge_queue_status
+		const stRes = await h.tools.get("merge_queue_status")!.execute("s1", {}, undefined, undefined, main.ctx);
+		expect(stRes.details.initialized).toBe(true);
+		expect(stRes.content[0].text).toContain("OMP 串行合入队列");
+
+		// 3. merge_claim_next with broken external review_provider -> blocked guidance text
+		commitFile(devADir, "prov.ts", "export const p = 1;\n", "prov commit");
+		const sub = submitMergeRequest(devADir, "prov mr", "");
+		process.env.OMP_MERGE_CONFIG = path.join(tmp, "nonexistent-omp-merge.json");
+		let blockedClaim: any;
+		try {
+			blockedClaim = await h.tools.get("merge_claim_next")!.execute("c1", {}, undefined, undefined, main.ctx);
+		} finally {
+			process.env.OMP_MERGE_CONFIG = "off";
+		}
+		expect(blockedClaim.details.claimed).toBe(true);
+		expect(blockedClaim.details.request.diff_review?.mode).toBe("blocked");
+		expect(blockedClaim.content[0].text).toContain("审校已阻断");
+		expect(blockedClaim.content[0].text).toContain("不得提交 approved");
+
+		// 4. merge_review_verdict (changes_requested)
+		const verdRes = await h.tools.get("merge_review_verdict")!.execute(
+			"v1",
+			{ request_id: sub.request.id, verdict: "changes_requested", feedback: "补单测" },
+			undefined,
+			undefined,
+			main.ctx,
+		);
+		expect(verdRes.details.request.status).toBe("CHANGES_REQUESTED");
+		expect(verdRes.content[0].text).toContain("CHANGES_REQUESTED");
+		expect(verdRes.content[0].text).toContain(String(process.pid));
+
+		// 5. merge_issue_rework to feat/b
+		commitFile(devBDir, "b-work.ts", "export const b = 1;\n", "b work");
+		const rwRes = await h.tools.get("merge_issue_rework")!.execute(
+			"rw1",
+			{ source_branch: "feat/b", feedback: "修复内存泄漏" },
+			undefined,
+			undefined,
+			main.ctx,
+		);
+		expect(rwRes.details.request.status).toBe("CHANGES_REQUESTED");
+		expect(rwRes.content[0].text).toContain("返工单");
+		expect(rwRes.content[0].text).toContain(String(process.pid));
+
+		// Clear active MRs so feat/a & feat/b are eligible for TODO dispatch tests
+		await h.commands.get("merge-reject")!.handler(`${sub.request.id} clear`, main.ctx);
+		await h.commands.get("merge-reject")!.handler(`${rwRes.details.request.id} clear`, main.ctx);
+
+		// 6. todo_create_and_assign: mixed assign/no-assign + partial success / partial failure
+		const mixedRes = await h.tools.get("todo_create_and_assign")!.execute(
+			"ta1",
+			{
+				items: [
+					{ title: "直接派发A", branch: "feat/a", assign: true },
+					{ title: "仅入待做列", assign: false },
+					{ title: "派发不存在分支", branch: "feat/does-not-exist", assign: true },
+				],
+			},
+			undefined,
+			undefined,
+			main.ctx,
+		);
+		expect(mixedRes.details.ok).toBe(false);
+		expect(mixedRes.details.results.length).toBe(2);
+		expect(mixedRes.details.errors.length).toBe(1);
+		expect(mixedRes.content[0].text).toContain("已派发至 `feat/a`");
+		expect(mixedRes.content[0].text).toContain("状态 PENDING");
+		expect(mixedRes.content[0].text).toContain("失败");
+
+		// 7. todo_assign_existing using hand-written card_line
+		const todoPath = path.join(mainDir, "TODO.md");
+		const curBoard = fs.readFileSync(todoPath, "utf-8");
+		const injected = curBoard.replace("## 待做\n", "## 待做\n- [ ] 手填待做卡片行号派发\n");
+		fs.writeFileSync(todoPath, injected, "utf-8");
+		const cardLine = injected.split(/\r?\n/).findIndex(l => l.includes("手填待做卡片行号派发")) + 1;
+		expect(cardLine).toBeGreaterThan(0);
+
+		const lineAssign = await h.tools.get("todo_assign_existing")!.execute(
+			"ta2",
+			{ card_line: cardLine, branch: "feat/b", note: "按行号派发" },
+			undefined,
+			undefined,
+			main.ctx,
+		);
+		expect(lineAssign.details.ok).toBe(true);
+		expect(lineAssign.details.task.assigned_branch).toBe("feat/b");
+		expect(lineAssign.details.task.title).toBe("手填待做卡片行号派发");
+
+		// 8. todo_unbind with requeue_board=false -> CANCELLED & frees worktree
+		const unbindCancel = await h.tools.get("todo_unbind")!.execute(
+			"tu1",
+			{ task_id: lineAssign.details.task.id, requeue_board: false, note: "取消托管" },
+			undefined,
+			undefined,
+			main.ctx,
+		);
+		expect(unbindCancel.details.task.status).toBe("CANCELLED");
+		expect(unbindCancel.content[0].text).toContain("已取消托管");
+	});
+
+	test("lifecycle hooks: turn_start, agent_end, session_shutdown interval cleanup, non-main agent ignored, and Promise reject rolls back signals + mainWakeBackoff", async () => {
+		const h = createHarness();
+		const main = h.makeCtx(mainDir);
+		const subagent = h.makeCtx(mainDir, { agentKind: "subagent" });
+		const paths = resolveRepoPaths(mainDir)!;
+
+		// 1. Non-main agent kind is ignored by all lifecycle hooks
+		for (const ev of ["session_start", "turn_start", "agent_end", "session_shutdown"]) {
+			for (const fn of h.events.get(ev) ?? []) {
+				await fn({}, subagent.ctx);
+			}
+		}
+		expect(subagent.intervals.length).toBe(0);
+
+		// 2. Main agent lifecycle transitions: session_start -> turn_start -> agent_end -> session_shutdown
+		for (const fn of h.events.get("session_start") ?? []) {
+			await fn({}, main.ctx);
+		}
+		expect(main.intervals.length).toBe(1);
+
+		for (const fn of h.events.get("turn_start") ?? []) {
+			await fn({}, main.ctx);
+		}
+		let db = openDb(paths.dbPath, false);
+		try {
+			const p = db.query("SELECT agent_state FROM peers WHERE branch = 'main'").get() as any;
+			expect(p.agent_state).toBe("working");
+		} finally {
+			db.close();
+		}
+
+		for (const fn of h.events.get("agent_end") ?? []) {
+			await fn({}, main.ctx);
+		}
+		db = openDb(paths.dbPath, false);
+		try {
+			const p = db.query("SELECT agent_state FROM peers WHERE branch = 'main'").get() as any;
+			expect(p.agent_state).toBe("idle");
+		} finally {
+			db.close();
+		}
+
+		// 3. Promise reject in sendUserMessage rolls back BOTH wake_signals and mainWakeBackoff so next tick retries immediately
+		commitFile(devADir, "async-rej.ts", "export const x = 1;\n", "async rej");
+		const sub = submitMergeRequest(devADir, "async rej", "");
+
+		h.setSendUserMessageImpl(() => Promise.reject(new Error("async transport reject")));
+		main.intervals[0]!();
+		// Flush rejected promise microtask queue
+		await new Promise(resolve => setTimeout(resolve, 10));
+
+		db = openDb(paths.dbPath, false);
+		try {
+			const unconsumed = db
+				.query("SELECT COUNT(*) AS cnt FROM wake_signals WHERE target_role = 'main' AND request_id = ? AND consumed_at IS NULL")
+				.get(sub.request.id) as { cnt: number };
+			expect(unconsumed.cnt).toBeGreaterThan(0);
+		} finally {
+			db.close();
+		}
+
+		// Verify pure mainWakeBackoff rollback even when no wake_signals exist
+		db = openDb(paths.dbPath, false);
+		try {
+			db.query("DELETE FROM wake_signals").run();
+		} finally {
+			db.close();
+		}
+		h.setSendUserMessageImpl(() => Promise.reject(new Error("async reject without signal")));
+		main.intervals[0]!();
+		await new Promise(resolve => setTimeout(resolve, 10));
+
+		// Next immediate tick must succeed (NOT suppressed by 15s mainWakeBackoff!)
+		h.setSendUserMessageImpl((text, opts) => {
+			h.userMessages.push({ text, opts });
+		});
+		main.intervals[0]!();
+		expect(h.userMessages.length).toBe(1);
+		expect(h.userMessages[0]!.text).toContain(`#${sub.request.id}`);
+
+		// 4. session_shutdown clears saved interval and marks main offline
+		for (const fn of h.events.get("session_shutdown") ?? []) {
+			await fn({}, main.ctx);
+		}
+		expect(main.clearedTimers.length).toBe(1);
+		db = openDb(paths.dbPath, false);
+		try {
+			const p = db.query("SELECT omp_pid, agent_state FROM peers WHERE branch = 'main'").get() as any;
+			expect(p.omp_pid).toBeNull();
+			expect(p.agent_state).toBe("offline");
+		} finally {
+			db.close();
+		}
 	});
 });

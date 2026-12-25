@@ -276,4 +276,120 @@ describe("cross-engine TS + Python TODO.md lifecycle", () => {
 		expect(unbound.task.status).toBe("PENDING");
 		expect(unbound.task.assigned_branch).toBe("");
 	});
+
+	test("rework resubmit sets board_dirty=1 without touching TODO.md and main poll refreshes #MR tag", () => {
+		const added = todoAdd(mainDir, "返工重提刷新MR号", "", "feat/a", true);
+		expect(added.task.id).toBe(1);
+		const todoPath = path.join(mainDir, "TODO.md");
+
+		// Round 1 submit -> claim -> changes_requested -> TODO.md shows #MR1
+		commitFile(devADir, "rw.ts", "export const v = 1;\n", "rw v1");
+		const sub1 = submitMergeRequest(devADir, "rw v1", "");
+		expect(sub1.request.id).toBe(1);
+		claimNextRequest(mainDir);
+		recordVerdict(mainDir, sub1.request.id, "changes_requested", "need v2");
+		expect(fs.readFileSync(todoPath, "utf-8")).toContain("#MR1");
+
+		// Round 2 rework resubmit on dev branch: sets board_dirty=1 and merge_request_id=2, NEVER touches TODO.md
+		const todoBeforeText = fs.readFileSync(todoPath, "utf-8");
+		const todoBeforeMtime = fs.statSync(todoPath).mtimeMs;
+		commitFile(devADir, "rw.ts", "export const v = 2;\n", "rw v2");
+		const sub2 = submitMergeRequest(devADir, "rw v2", "");
+		expect(sub2.request.id).toBe(2);
+		expect(sub2.request.todo_task_id).toBe(1);
+		expect(fs.readFileSync(todoPath, "utf-8")).toBe(todoBeforeText);
+		expect(fs.statSync(todoPath).mtimeMs).toBe(todoBeforeMtime);
+
+		const paths = resolveRepoPaths(mainDir)!;
+		const dbBefore = openDb(paths.dbPath, false);
+		try {
+			const row = dbBefore.query("SELECT merge_request_id, board_dirty FROM todo_tasks WHERE id = 1").get() as any;
+			expect(row.merge_request_id).toBe(2);
+			expect(row.board_dirty).toBe(1);
+		} finally {
+			dbBefore.close();
+		}
+
+		// Main branch poll flushes board_dirty=1 and refreshes #MR2 in TODO.md
+		const pollRes = pollWakeAndPendingWork(mainDir);
+		expect(pollRes.todoSyncWarning).toBeUndefined();
+		const boardAfter = fs.readFileSync(todoPath, "utf-8");
+		expect(boardAfter).toContain("#MR2");
+		expect(boardAfter).not.toContain("#MR1");
+
+		const dbAfter = openDb(paths.dbPath, false);
+		try {
+			const row = dbAfter.query("SELECT board_dirty FROM todo_tasks WHERE id = 1").get() as any;
+			expect(row.board_dirty).toBe(0);
+		} finally {
+			dbAfter.close();
+		}
+	});
+
+	test("cross-process TS -> Python CLI handles space+Chinese cwd and leading-dash option values", () => {
+		const cnMainDir = path.join(tmp, "repo main 测试");
+		const cnDevDir = path.join(tmp, "repo dev 测试");
+		fs.mkdirSync(cnMainDir, { recursive: true });
+		git(cnMainDir, "init", "-q", "-b", "main");
+		git(cnMainDir, "config", "user.name", "Test Engineer");
+		git(cnMainDir, "config", "user.email", "engineer@example.com");
+		git(cnMainDir, "config", "core.autocrlf", "false");
+		commitFile(cnMainDir, "README.md", "cn repo\n", "init cn");
+		git(cnMainDir, "worktree", "add", "-q", "-b", "feat/cn", cnDevDir);
+
+		initQueue(cnMainDir, "", "main");
+		updateHeartbeat(cnMainDir, "idle", "cn-main");
+		updateHeartbeat(cnDevDir, "idle", "cn-dev");
+
+		// --title=--assign and --body=-fix must NOT confuse Python argparse
+		const added = todoAdd(cnMainDir, "--assign", "-fix", "feat/cn", true);
+		expect(added.ok).toBe(true);
+		expect(added.task.title).toBe("--assign");
+		expect(added.task.body).toContain("-fix");
+		expect(added.task.assigned_branch).toBe("feat/cn");
+
+		const unbound = todoUnbind(cnMainDir, added.task.id, true, "--requeue-reason");
+		expect(unbound.ok).toBe(true);
+		expect(unbound.task.status).toBe("PENDING");
+
+		const reassigned = todoAssign(cnMainDir, { id: added.task.id, branch: "feat/cn", note: "-urgent-note" });
+		expect(reassigned.ok).toBe(true);
+		expect(reassigned.task.assigned_branch).toBe("feat/cn");
+
+		const boardText = fs.readFileSync(path.join(cnMainDir, "TODO.md"), "utf-8");
+		expect(boardText).toContain("--assign");
+		expect(boardText).toContain("-fix");
+	});
+
+	test("pollWakeAndPendingWork handles dev human_rejected without rework prompt and mixed human_rejected + task_assigned", () => {
+		// Case A: pure human_rejected must NOT append rework/resubmit prompt
+		commitFile(devADir, "rej1.ts", "export const a = 1;\n", "rej1");
+		const subA = submitMergeRequest(devADir, "rej1", "");
+		humanGateOverride(mainDir, subA.request.id, "reject", "需求已取消");
+
+		const wakeRej = pollWakeAndPendingWork(devADir);
+		expect(wakeRej.shouldWake).toBe(true);
+		expect(wakeRej.role).toBe("dev");
+		expect(wakeRej.kind).toBe("human_rejected");
+		expect(wakeRej.prompt).toContain("人工驳回");
+		expect(wakeRej.prompt).not.toContain("请完成修复");
+		expect(wakeRej.prompt).not.toContain("重新提单");
+		expect(wakeRej.prompt).not.toContain("merge_submit");
+
+		// Case B: mixed human_rejected + task_assigned guides dev ONLY to start the new task
+		commitFile(devBDir, "rej2.ts", "export const b = 1;\n", "rej2");
+		const subB = submitMergeRequest(devBDir, "rej2", "");
+		humanGateOverride(mainDir, subB.request.id, "reject", "旧实现废弃");
+		todoAdd(mainDir, "全新看板任务B", "  - 独立实现模块B", "feat/b", true);
+
+		const wakeMixed = pollWakeAndPendingWork(devBDir);
+		expect(wakeMixed.shouldWake).toBe(true);
+		expect(wakeMixed.role).toBe("dev");
+		expect(wakeMixed.kind).toBe("task_assigned");
+		expect(wakeMixed.prompt).toContain("全新看板任务B");
+		expect(wakeMixed.prompt).toContain("人工驳回");
+		expect(wakeMixed.prompt).toContain("新任务开工");
+		expect(wakeMixed.prompt).not.toContain("请完成修复");
+		expect(wakeMixed.prompt).not.toContain("重新提单");
+	});
 });
