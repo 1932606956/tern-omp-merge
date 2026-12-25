@@ -15,6 +15,8 @@
 	flex: none;
 	padding: 4px 12px 6px;
 	border-bottom: 1px solid var(--l1);
+	flex-wrap: wrap;
+	row-gap: 4px;
 }
 
 [data-surface='plugin.omp-merge.queue'] [data-role='omq-stats-bar'] {
@@ -48,12 +50,29 @@
 	flex: none;
 	padding: 8px 10px 6px;
 	border-bottom: 1px solid var(--l1);
+	flex-wrap: wrap;
+	row-gap: 4px;
+}
+
+[data-surface='plugin.omp-merge.queue'] [data-role='omq-todo-banner'] {
+	flex: none;
+	padding: 6px 10px;
+	border-bottom: 1px solid var(--l1);
 }
 
 [data-surface='plugin.omp-merge.queue'] [data-role='omq-detail-head'] {
 	flex: none;
 	padding: 8px 12px 6px;
 	border-bottom: 1px solid var(--l1);
+	flex-wrap: wrap;
+	row-gap: 4px;
+}
+
+[data-surface='plugin.omp-merge.queue'] [data-role='omq-task-badges'] {
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+	flex-wrap: wrap;
 }
 
 [data-surface='plugin.omp-merge.queue'] [data-role='omq-scroll'] {

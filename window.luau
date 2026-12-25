@@ -2,7 +2,7 @@
 -- OMP Merge Queue — Tern Window Runtime:
 -- 1. Palette commands & Ctrl+Alt+Shift+M shortcut to open/toggle `omp-merge.queue` (glimpse or side split).
 -- 2. Tracks active pane cwd & agent turn completions (`window_start`, `focus`, `cwd`, `agent_finished`) to keep statusbar widget live.
--- 3. Claims `tern-omp-merge:` links from the block/widget card to focus worktree agent panes or open diff review views.
+-- 3. Claims `tern-omp-merge:` links from the block/widget card to focus worktree panes, open diff views, or bridge `prompt_op` user inputs to Host.
 
 local t = tern.i18n.t
 
@@ -22,6 +22,10 @@ local function norm_key(p: string): string
 		s = string.sub(s, 1, -2)
 	end
 	return s
+end
+
+local function trim(s: string): string
+	return (string.match(s, "^%s*(.-)%s*$") or "")
 end
 
 local function url_decode(s: string): string
@@ -64,11 +68,24 @@ local function focused_cwd(cx: WindowCx): string?
 end
 
 local cached_chip: { text: string, icon: string, tone: string, is_git: boolean } = {
-	text = "OMP 合入队列",
+	text = t("widget.name"),
 	icon = "branch",
 	tone = "muted",
 	is_git = true,
 }
+
+local function apply_chip(chip: any)
+	if type(chip) ~= "table" then
+		return
+	end
+	cached_chip = {
+		text = tostring(chip.text or t("widget.name")),
+		icon = tostring(chip.icon or "branch"),
+		tone = tostring(chip.tone or "muted"),
+		is_git = (chip.is_git ~= false),
+	}
+	pcall(tern.chrome.refresh)
+end
 
 local function notify_host_cwd(cx: WindowCx, cwd: string?)
 	local dir = cwd or focused_cwd(cx)
@@ -78,13 +95,24 @@ local function notify_host_cwd(cx: WindowCx, cwd: string?)
 	pcall(function()
 		cx.hosts:send(nil, { kind = "focus_cwd", cwd = dir }, { timeout_ms = 5000 }):next(function(res: any, _err: string?, _tcx: WindowCx?)
 			if type(res) == "table" and res.ok == true then
-				cached_chip = {
-					text = tostring(res.text or t("widget.name")),
-					icon = tostring(res.icon or "branch"),
-					tone = tostring(res.tone or "muted"),
-					is_git = (res.is_git ~= false),
-				}
-				pcall(tern.chrome.refresh)
+				apply_chip(res)
+			end
+		end)
+	end)
+end
+
+local function send_prompt_result(cx: WindowCx, payload: { [string]: any })
+	pcall(function()
+		cx.hosts:send(nil, payload, { timeout_ms = 15000 }):next(function(res: any, err: string?, tcx: WindowCx?)
+			if type(res) == "table" then
+				if type(res.chip) == "table" then
+					apply_chip(res.chip)
+				end
+				if res.ok == false and tcx and type(res.error) == "string" and res.error ~= "" and res.toasted ~= true then
+					tcx:toast("error", t("queue.toast_op_failed"), res.error)
+				end
+			elseif err and tcx then
+				tcx:toast("error", t("queue.toast_op_failed"), err)
 			end
 		end)
 	end)
@@ -201,7 +229,13 @@ local function focus_worktree_pane(cx: WindowCx, worktree_path: string, source_p
 	end
 end
 
-local function open_worktree_diff(cx: WindowCx, worktree_path: string, custom_block: string?)
+local function open_worktree_diff(
+	cx: WindowCx,
+	worktree_path: string,
+	custom_block: string?,
+	base_sha: string?,
+	head_sha: string?
+)
 	if custom_block and custom_block ~= "" then
 		local has_block = false
 		for _, bt in cx.session:block_types() do
@@ -211,6 +245,7 @@ local function open_worktree_diff(cx: WindowCx, worktree_path: string, custom_bl
 			end
 		end
 		if has_block then
+			-- Keep external tern_diff_block invocation strictly single-arg for ABI backward compatibility.
 			local pane = cx:new_block(custom_block, { worktree_path }, "glimpse")
 			if pane ~= nil then
 				pcall(function()
@@ -220,9 +255,266 @@ local function open_worktree_diff(cx: WindowCx, worktree_path: string, custom_bl
 			end
 		end
 	end
+
 	pcall(function()
-		cx.git:open(worktree_path, { how = "glimpse" })
+		local opened = cx.git:open(worktree_path, { how = "glimpse" })
+		if opened and type((opened :: any).next) == "function" then
+			(opened :: any):next(function(pane: any, _err: string?, tcx: WindowCx?)
+				if pane ~= nil and tcx and base_sha and base_sha ~= "" and head_sha and head_sha ~= "" then
+					pcall(function()
+						local git_cx: any = tcx.git
+						if type(git_cx) == "table" and type(git_cx.annotate) == "function" then
+							git_cx:annotate(pane, {
+								source = {
+									kind = "range",
+									oldest = base_sha,
+									newest = head_sha,
+								},
+							})
+						end
+					end)
+				end
+			end)
+		end
 	end)
+end
+
+-- ==========================================================================
+-- Interactive Prompt / Picker Bridge (`tern-omp-merge:prompt_op`)
+-- ==========================================================================
+
+local function handle_prompt_op(cx: WindowCx, url: string)
+	local op = parse_query_param(url, "op") or ""
+	local cwd = parse_query_param(url, "cwd") or focused_cwd(cx) or ""
+	if op == "" or cwd == "" then
+		return
+	end
+
+	if op == "todo_add" then
+		cx:prompt({
+			placeholder = t("window.prompt_todo_add_ph"),
+			icon = "plus",
+			action = t("window.prompt_todo_add_act"),
+		}):next(function(text: string?, _err: string?, tcx: WindowCx?)
+			if not tcx or text == nil then
+				return
+			end
+			local title = trim(text)
+			if title == "" then
+				tcx:toast("warning", t("window.toast_empty_input"))
+				return
+			end
+			send_prompt_result(tcx, {
+				kind = "prompt_result",
+				op = "todo_add",
+				cwd = cwd,
+				title = title,
+			})
+		end)
+	elseif op == "todo_assign" then
+		local id_num = tonumber(parse_query_param(url, "id") or "")
+		local card_line_num = tonumber(parse_query_param(url, "card_line") or "")
+		local title = parse_query_param(url, "title") or ""
+		if id_num == nil and card_line_num == nil then
+			return
+		end
+		pcall(function()
+			cx.hosts:send(nil, { kind = "get_dispatchable_peers", cwd = cwd }, { timeout_ms = 8000 }):next(function(res: any, err: string?, tcx: WindowCx?)
+				if not tcx then
+					return
+				end
+				if type(res) ~= "table" or res.ok ~= true then
+					tcx:toast("error", t("queue.toast_op_failed"), err or (if type(res) == "table" then tostring(res.error or "") else ""))
+					return
+				end
+				if type(res.chip) == "table" then
+					apply_chip(res.chip)
+				end
+				local peers = res.peers
+				if type(peers) ~= "table" or #peers == 0 then
+					local detail = if type(res.reason_summary) == "string" and res.reason_summary ~= "" then res.reason_summary else nil
+					tcx:toast("warning", t("window.toast_no_dispatchable_peers"), detail)
+					return
+				end
+				local items: { PickItem } = {}
+				for _, p in peers do
+					local br = tostring(p.branch or "")
+					if br ~= "" then
+						local sha = tostring(p.short_sha or "")
+						local wt = tostring(p.worktree_path or "")
+						local detail_txt = if sha ~= "" and wt ~= "" then (sha .. " · " .. wt) elseif wt ~= "" then wt else sha
+						table.insert(items, {
+							label = br,
+							detail = detail_txt,
+							icon = "branch",
+							branch = br,
+						})
+					end
+				end
+				if #items == 0 then
+					tcx:toast("warning", t("window.toast_no_dispatchable_peers"))
+					return
+				end
+				tcx:pick({
+					items = items,
+					placeholder = t("window.pick_todo_assign_ph", { title = title }),
+					icon = "branch",
+					action = t("window.pick_todo_assign_act"),
+				}):next(function(chosen: any, _perr: string?, pcx: WindowCx?)
+					if not pcx or type(chosen) ~= "table" or type(chosen.branch) ~= "string" or chosen.branch == "" then
+						return
+					end
+					send_prompt_result(pcx, {
+						kind = "prompt_result",
+						op = "todo_assign",
+						cwd = cwd,
+						id = id_num,
+						card_line = card_line_num,
+						branch = chosen.branch,
+					})
+				end)
+			end)
+		end)
+	elseif op == "todo_unbind" then
+		local id_str = parse_query_param(url, "id") or ""
+		local id_num = tonumber(id_str)
+		if id_num == nil then
+			return
+		end
+		cx:pick({
+			items = {
+				{
+					label = t("window.pick_unbind_requeue"),
+					detail = t("window.pick_unbind_requeue_desc"),
+					icon = "undo",
+					requeue_board = true,
+				},
+				{
+					label = t("window.pick_unbind_cancel"),
+					detail = t("window.pick_unbind_cancel_desc"),
+					icon = "x",
+					requeue_board = false,
+				},
+			},
+			placeholder = t("window.pick_todo_unbind_ph", { id = id_str }),
+			icon = "branch",
+			action = t("window.pick_todo_unbind_act"),
+		}):next(function(chosen: any, _err: string?, tcx: WindowCx?)
+			if not tcx or type(chosen) ~= "table" then
+				return
+			end
+			send_prompt_result(tcx, {
+				kind = "prompt_result",
+				op = "todo_unbind",
+				cwd = cwd,
+				id = id_num,
+				requeue_board = (chosen.requeue_board == true),
+			})
+		end)
+	elseif op == "approve_pick" then
+		local id_str = parse_query_param(url, "id") or ""
+		local id_num = tonumber(id_str)
+		local branch = parse_query_param(url, "branch") or ""
+		if id_num == nil then
+			return
+		end
+		cx:pick({
+			items = {
+				{
+					label = t("window.pick_approve_queued"),
+					detail = t("window.pick_approve_queued_desc"),
+					icon = "check",
+					direct_merge = false,
+				},
+				{
+					label = t("window.pick_approve_direct"),
+					detail = t("window.pick_approve_direct_desc"),
+					icon = "branch",
+					direct_merge = true,
+				},
+			},
+			placeholder = t("window.pick_approve_ph", { id = id_str, branch = branch }),
+			icon = "check",
+			action = t("window.pick_approve_act"),
+		}):next(function(chosen: any, _err: string?, tcx: WindowCx?)
+			if not tcx or type(chosen) ~= "table" then
+				return
+			end
+			send_prompt_result(tcx, {
+				kind = "prompt_result",
+				op = "approve_pick",
+				cwd = cwd,
+				id = id_num,
+				direct_merge = (chosen.direct_merge == true),
+			})
+		end)
+	elseif op == "reject_note" then
+		local id_str = parse_query_param(url, "id") or ""
+		local id_num = tonumber(id_str)
+		if id_num == nil then
+			return
+		end
+		cx:prompt({
+			placeholder = t("window.prompt_reject_note_ph", { id = id_str }),
+			icon = "x",
+			action = t("window.prompt_reject_note_act"),
+		}):next(function(text: string?, _err: string?, tcx: WindowCx?)
+			if not tcx or text == nil then
+				return
+			end
+			send_prompt_result(tcx, {
+				kind = "prompt_result",
+				op = "reject_note",
+				cwd = cwd,
+				id = id_num,
+				note = trim(text),
+			})
+		end)
+	elseif op == "rework_peer" then
+		local branch = parse_query_param(url, "branch") or ""
+		if branch == "" then
+			return
+		end
+		cx:prompt({
+			placeholder = t("window.prompt_rework_ph", { branch = branch }),
+			icon = "alert",
+			action = t("window.prompt_rework_act"),
+		}):next(function(text: string?, _err: string?, tcx: WindowCx?)
+			if not tcx or text == nil then
+				return
+			end
+			local feedback = trim(text)
+			if feedback == "" then
+				tcx:toast("warning", t("window.toast_empty_input"))
+				return
+			end
+			send_prompt_result(tcx, {
+				kind = "prompt_result",
+				op = "rework_peer",
+				cwd = cwd,
+				branch = branch,
+				feedback = feedback,
+			})
+		end)
+	elseif op == "config_verify" then
+		local current_cmd = parse_query_param(url, "current") or ""
+		cx:prompt({
+			value = current_cmd,
+			placeholder = t("window.prompt_config_verify_ph"),
+			icon = "terminal",
+			action = t("window.prompt_config_verify_act"),
+		}):next(function(text: string?, _err: string?, tcx: WindowCx?)
+			if not tcx or text == nil then
+				return
+			end
+			send_prompt_result(tcx, {
+				kind = "prompt_result",
+				op = "config_verify",
+				cwd = cwd,
+				verify_cmd = trim(text),
+			})
+		end)
+	end
 end
 
 -- ==========================================================================
@@ -260,8 +552,17 @@ tern.route.link(function(link: LinkRequest, cx: WindowCx): RouteDecision?
 	elseif action == "diff" then
 		local cwd = parse_query_param(url, "cwd")
 		if cwd and cwd ~= "" then
-			open_worktree_diff(cx, cwd, parse_query_param(url, "block"))
+			open_worktree_diff(
+				cx,
+				cwd,
+				parse_query_param(url, "block"),
+				parse_query_param(url, "base"),
+				parse_query_param(url, "head")
+			)
 		end
+		return { handled = true }
+	elseif action == "prompt_op" then
+		handle_prompt_op(cx, url)
 		return { handled = true }
 	end
 	return { handled = true }
@@ -363,7 +664,11 @@ local function register_chrome()
 		run = function(cx: WindowCx)
 			local cwd = focused_cwd(cx) or ""
 			pcall(function()
-				cx.hosts:send(nil, { kind = "toggle_pause", cwd = cwd }, { timeout_ms = 3000 })
+				cx.hosts:send(nil, { kind = "toggle_pause", cwd = cwd }, { timeout_ms = 5000 }):next(function(res: any, _err: string?, _tcx: WindowCx?)
+					if type(res) == "table" and type(res.chip) == "table" then
+						apply_chip(res.chip)
+					end
+				end)
 			end)
 		end,
 	})
@@ -371,7 +676,9 @@ end
 
 register_chrome()
 
-tern.on("locale", function(_ev: LocaleEvent, _cx: WindowCx)
+tern.on("locale", function(_ev: LocaleEvent, cx: WindowCx)
 	register_chrome()
+	cached_chip.text = t("widget.name")
 	pcall(tern.chrome.refresh)
+	notify_host_cwd(cx, nil)
 end)

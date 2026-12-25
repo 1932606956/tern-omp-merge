@@ -1,8 +1,8 @@
 --!strict
 -- OMP Merge Queue — Tern Host Runtime:
 -- 1. Offers statusbar widget `omp-merge/queue` with 4ms pure memory render & quick action hover card.
--- 2. Defines native Chinese split-view block `omp-merge.queue` for serial review/merge queue observability & human gate controls.
--- 3. Calls `scripts/merge_queue_cli.py` via Python 3.12 stdlib `sqlite3` (zero daemon, WAL + BEGIN IMMEDIATE).
+-- 2. Defines native 4-tab split-view block `omp-merge.queue` (Active / All / Kanban TODO / Worktrees) with main-worktree write routing & prompt_op bridge.
+-- 3. Calls `scripts/merge_queue_cli.py` via Python 3 stdlib `sqlite3` (zero daemon, WAL + BEGIN IMMEDIATE).
 
 local ui = tern.ui
 local t = tern.i18n.t
@@ -47,6 +47,8 @@ type PeerItem = {
 	short_sha: string,
 	dirty: boolean,
 	updated_at: number,
+	dispatchable: boolean?,
+	ineligible_reason: string?,
 }
 
 type MergeRequestItem = {
@@ -72,6 +74,7 @@ type MergeRequestItem = {
 	human_override: boolean,
 	claimed_by_pid: number?,
 	diff_cmd: string,
+	todo_task_id: number?,
 	created_at: number,
 	updated_at: number,
 }
@@ -85,6 +88,69 @@ type AuditEventItem = {
 	to_status: string?,
 	detail: string,
 	created_at: number,
+}
+
+type TodoCounts = {
+	pending: number,
+	in_progress: number,
+	in_review: number,
+	blocked: number,
+	done: number,
+	untracked: number,
+}
+
+type TodoTaskItem = {
+	id: number,
+	title: string,
+	body: string,
+	status: string,
+	source_column: string,
+	assigned_branch: string,
+	assigned_worktree: string,
+	merge_request_id: number?,
+	origin: string,
+	note: string,
+	board_dirty: any?,
+	created_at: number,
+	updated_at: number,
+	completed_at: number?,
+}
+
+type TodoCardItem = {
+	line_no: number,
+	title: string,
+	body: string,
+	column: string,
+	fingerprint: string,
+}
+
+type EligibleWorktreeItem = {
+	worktree_key: string,
+	worktree_path: string,
+	branch: string,
+	omp_pid: number?,
+	head_sha: string,
+	short_sha: string,
+}
+
+type TodoSnapshot = {
+	exists: boolean,
+	todo_file: string,
+	tracked_warning: string,
+	auto_dispatch: boolean,
+	cooldown_sec: number,
+	counts: TodoCounts?,
+	tasks: { TodoTaskItem }?,
+	untracked_cards: { TodoCardItem }?,
+	pending_cards: { TodoCardItem }?,
+	eligible_worktrees: { EligibleWorktreeItem }?,
+}
+
+type TodoListEntry = {
+	key: string,
+	kind: string, -- "task" | "card"
+	task: TodoTaskItem?,
+	card: TodoCardItem?,
 }
 
 type QueueSnapshot = {
@@ -103,20 +169,31 @@ type QueueSnapshot = {
 	peers: { PeerItem }?,
 	requests: { MergeRequestItem }?,
 	events: { AuditEventItem }?,
+	todo: TodoSnapshot?,
 	error: string?,
 }
 
 type QueueBlockState = {
 	cx: BlockCx,
 	cwd: string,
-	tab: string, -- "active" | "all" | "peers"
+	tab: string, -- "active" | "all" | "todo" | "peers"
 	selected_id: number?,
+	selected_todo_key: string?,
 	selected_peer_key: string?,
 	sizes: { number },
 	snap: QueueSnapshot?,
 	loading: boolean,
 	busy_op: boolean,
 	error_msg: string?,
+}
+
+type DirRefreshState = {
+	in_flight: boolean,
+	pending: boolean,
+	pending_cwd: string,
+	debounce_timer: boolean,
+	waiters: { (snap: QueueSnapshot?, err: string?) -> () },
+	next_waiters: { (snap: QueueSnapshot?, err: string?) -> () },
 }
 
 -- ==========================================================================
@@ -148,13 +225,50 @@ local function url_encode(s: string): string
 	end))
 end
 
-local function build_diff_href(state: QueueBlockState, worktree_path: string): string
+local function build_diff_href(
+	state: QueueBlockState,
+	worktree_path: string,
+	base_sha: string?,
+	head_sha: string?
+): string
 	local href = "tern-omp-merge:diff?cwd=" .. url_encode(worktree_path)
 	local snap = state.snap
 	if snap and type(snap.diff_block) == "string" and snap.diff_block ~= "" then
 		href = href .. "&block=" .. url_encode(snap.diff_block)
 	end
+	if type(base_sha) == "string" and base_sha ~= "" then
+		href = href .. "&base=" .. url_encode(base_sha)
+	end
+	if type(head_sha) == "string" and head_sha ~= "" then
+		href = href .. "&head=" .. url_encode(head_sha)
+	end
 	return href
+end
+
+local function build_prompt_op_href(op: string, params: { [string]: string }): string
+	local parts: { string } = { "op=" .. url_encode(op) }
+	for k, v in params do
+		if v ~= "" then
+			table.insert(parts, url_encode(k) .. "=" .. url_encode(v))
+		end
+	end
+	return "tern-omp-merge:prompt_op?" .. table.concat(parts, "&")
+end
+
+local function resolve_main_worktree_cwd_from_snap(snap: QueueSnapshot?): string?
+	if not snap or not snap.peers then
+		return nil
+	end
+	for _, p in snap.peers do
+		if p.role == "main" and type(p.worktree_path) == "string" and p.worktree_path ~= "" then
+			return p.worktree_path
+		end
+	end
+	return nil
+end
+
+local function resolve_main_worktree_cwd(state: QueueBlockState): string?
+	return resolve_main_worktree_cwd_from_snap(state.snap)
 end
 
 local function get_pref_sizes(fallback: { number }?): { number }
@@ -219,6 +333,7 @@ end
 
 local running_blocks: { [number]: QueueBlockState } = {}
 local snapshots_by_dir: { [string]: QueueSnapshot } = {}
+local dir_refresh_states: { [string]: DirRefreshState } = {}
 local active_widget_cwd: string = ""
 local active_snapshot: QueueSnapshot? = nil
 local poll_in_flight = false
@@ -233,6 +348,25 @@ local ACTIVE_SET: { [string]: boolean } = {
 	MERGING = true,
 	VERIFYING = true,
 }
+
+local function can_reject_request(status: string): boolean
+	return status ~= "MERGED"
+		and status ~= "REJECTED"
+		and status ~= "SUPERSEDED"
+		and status ~= "MERGING"
+		and status ~= "VERIFYING"
+end
+
+local function can_unbind_todo_task(task: TodoTaskItem): boolean
+	if task.status == "DONE" or task.status == "CANCELLED" then
+		return false
+	end
+	return (type(task.assigned_branch) == "string" and task.assigned_branch ~= "") or task.status ~= "PENDING"
+end
+
+local function is_board_dirty(task: TodoTaskItem): boolean
+	return task.board_dirty == true or task.board_dirty == 1
+end
 
 local function status_tone(st: string): string
 	if st == "BLOCKED_HUMAN" or st == "REJECTED" then
@@ -257,6 +391,27 @@ local function status_label(st: string): string
 	return st
 end
 
+local function todo_status_tone(st: string): string
+	if st == "BLOCKED" then
+		return "error"
+	elseif st == "IN_PROGRESS" or st == "IN_REVIEW" then
+		return "accent"
+	elseif st == "PENDING" or st == "UNTRACKED" then
+		return "info"
+	elseif st == "DONE" then
+		return "success"
+	end
+	return "muted"
+end
+
+local function todo_status_label(st: string): string
+	local key = "queue.todo_status_" .. st
+	if tern.i18n.has(key) then
+		return t(key)
+	end
+	return st
+end
+
 local function format_ago(ms: number?): string
 	if not ms or ms <= 0 then
 		return "-"
@@ -271,6 +426,61 @@ local function format_ago(ms: number?): string
 	return tostring(secs)
 end
 
+local function get_untracked_cards(todo: TodoSnapshot?): { TodoCardItem }
+	if not todo then
+		return {}
+	end
+	if type(todo.untracked_cards) == "table" then
+		return todo.untracked_cards
+	end
+	if type(todo.pending_cards) == "table" then
+		return todo.pending_cards
+	end
+	return {}
+end
+
+local function ordered_todo_entries(snap: QueueSnapshot?): { TodoListEntry }
+	local out: { TodoListEntry } = {}
+	if not snap or not snap.todo then
+		return out
+	end
+	local todo = snap.todo
+	local active_tasks: { TodoTaskItem } = {}
+	local terminal_tasks: { TodoTaskItem } = {}
+	for _, task in (todo.tasks or {}) do
+		if task.status == "DONE" or task.status == "CANCELLED" then
+			table.insert(terminal_tasks, task)
+		else
+			table.insert(active_tasks, task)
+		end
+	end
+	for _, task in active_tasks do
+		table.insert(out, {
+			key = "task:" .. tostring(task.id),
+			kind = "task",
+			task = task,
+			card = nil,
+		})
+	end
+	for _, card in get_untracked_cards(todo) do
+		table.insert(out, {
+			key = "card:" .. tostring(card.line_no),
+			kind = "card",
+			task = nil,
+			card = card,
+		})
+	end
+	for _, task in terminal_tasks do
+		table.insert(out, {
+			key = "task:" .. tostring(task.id),
+			kind = "task",
+			task = task,
+			card = nil,
+		})
+	end
+	return out
+end
+
 local function filtered_requests(snap: QueueSnapshot?, tab: string): { MergeRequestItem }
 	local out: { MergeRequestItem } = {}
 	if not snap or not snap.requests then
@@ -282,6 +492,30 @@ local function filtered_requests(snap: QueueSnapshot?, tab: string): { MergeRequ
 		end
 	end
 	return out
+end
+
+local function find_request_by_id(snap: QueueSnapshot?, req_id: number?): MergeRequestItem?
+	if not snap or not snap.requests or req_id == nil then
+		return nil
+	end
+	for _, r in snap.requests do
+		if r.id == req_id then
+			return r
+		end
+	end
+	return nil
+end
+
+local function find_todo_task_by_id(snap: QueueSnapshot?, task_id: number?): TodoTaskItem?
+	if not snap or not snap.todo or not snap.todo.tasks or task_id == nil then
+		return nil
+	end
+	for _, task in snap.todo.tasks do
+		if task.id == task_id then
+			return task
+		end
+	end
+	return nil
 end
 
 local function sync_selection(state: QueueBlockState)
@@ -306,6 +540,25 @@ local function sync_selection(state: QueueBlockState)
 			state.selected_id = list[1].id
 		end
 	end
+
+	local todo_entries = ordered_todo_entries(snap)
+	if #todo_entries == 0 then
+		state.selected_todo_key = nil
+	else
+		local tfound = false
+		if state.selected_todo_key ~= nil then
+			for _, entry in todo_entries do
+				if entry.key == state.selected_todo_key then
+					tfound = true
+					break
+				end
+			end
+		end
+		if not tfound then
+			state.selected_todo_key = todo_entries[1].key
+		end
+	end
+
 	local peers = snap.peers or {}
 	if #peers == 0 then
 		state.selected_peer_key = nil
@@ -326,13 +579,16 @@ local function sync_selection(state: QueueBlockState)
 end
 
 local function find_selected_request(state: QueueBlockState): MergeRequestItem?
-	local snap = state.snap
-	if not snap or not snap.requests or state.selected_id == nil then
+	return find_request_by_id(state.snap, state.selected_id)
+end
+
+local function find_selected_todo(state: QueueBlockState): TodoListEntry?
+	if state.selected_todo_key == nil then
 		return nil
 	end
-	for _, r in snap.requests do
-		if r.id == state.selected_id then
-			return r
+	for _, entry in ordered_todo_entries(state.snap) do
+		if entry.key == state.selected_todo_key then
+			return entry
 		end
 	end
 	return nil
@@ -433,24 +689,98 @@ local function broadcast_snapshot(cwd: string, snap: QueueSnapshot)
 	ensure_poll_loop()
 end
 
-local function refresh_dir(cwd: string, on_done: ((snap: QueueSnapshot?, err: string?) -> ())?)
+local function get_dir_refresh_state(dkey: string, cwd: string): DirRefreshState
+	local st = dir_refresh_states[dkey]
+	if st == nil then
+		st = {
+			in_flight = false,
+			pending = false,
+			pending_cwd = cwd,
+			debounce_timer = false,
+			waiters = {},
+			next_waiters = {},
+		}
+		dir_refresh_states[dkey] = st
+	end
+	return st
+end
+
+local refresh_dir: (cwd: string, on_done: ((snap: QueueSnapshot?, err: string?) -> ())?, debounce_ms: number?) -> ()
+
+refresh_dir = function(cwd: string, on_done: ((snap: QueueSnapshot?, err: string?) -> ())?, debounce_ms: number?)
 	if cwd == "" then
 		if on_done then
 			on_done(nil, "empty cwd")
 		end
 		return
 	end
-	run_cli(cwd, { "status", "--limit", "60" }, function(ok, data, err)
-		if not ok or type(data) ~= "table" then
-			if on_done then
-				on_done(nil, err)
-			end
+	local dkey = norm_key(cwd)
+	local st = get_dir_refresh_state(dkey, cwd)
+
+	if debounce_ms and debounce_ms > 0 then
+		st.pending_cwd = cwd
+		if on_done then
+			table.insert(st.next_waiters, on_done)
+		end
+		if st.in_flight then
+			st.pending = true
 			return
 		end
-		local snap = data :: QueueSnapshot
-		broadcast_snapshot(cwd, snap)
+		if st.debounce_timer then
+			return
+		end
+		st.debounce_timer = true
+		tern.timer(debounce_ms, function()
+			st.debounce_timer = false
+			local queued_waiters = st.next_waiters
+			st.next_waiters = {}
+			refresh_dir(st.pending_cwd, function(snap, err)
+				for _, fn in queued_waiters do
+					pcall(fn, snap, err)
+				end
+			end, nil)
+		end)
+		return
+	end
+
+	if st.in_flight then
+		st.pending = true
+		st.pending_cwd = cwd
 		if on_done then
-			on_done(snap, nil)
+			table.insert(st.next_waiters, on_done)
+		end
+		return
+	end
+
+	st.in_flight = true
+	if on_done then
+		table.insert(st.waiters, on_done)
+	end
+
+	run_cli(cwd, { "status", "--limit", "60" }, function(ok, data, err)
+		st.in_flight = false
+		local snap: QueueSnapshot? = nil
+		if ok and type(data) == "table" then
+			snap = data :: QueueSnapshot
+			broadcast_snapshot(cwd, snap)
+		end
+
+		local done_waiters = st.waiters
+		st.waiters = {}
+		for _, fn in done_waiters do
+			pcall(fn, snap, if snap then nil else err)
+		end
+
+		if st.pending then
+			st.pending = false
+			local follow_cwd = st.pending_cwd
+			local follow_waiters = st.next_waiters
+			st.next_waiters = {}
+			refresh_dir(follow_cwd, function(next_snap, next_err)
+				for _, fn in follow_waiters do
+					pcall(fn, next_snap, next_err)
+				end
+			end, nil)
 		end
 	end)
 end
@@ -488,7 +818,7 @@ ensure_poll_loop = function()
 		refresh_dir(target_cwd, function()
 			poll_in_flight = false
 			ensure_poll_loop()
-		end)
+		end, nil)
 	end)
 end
 
@@ -559,9 +889,12 @@ local function build_widget_card(snap: QueueSnapshot): { WidgetCardRow }
 					{ id = "reject:" .. tostring(r.id), label = t("widget.card_btn_reject") },
 				}
 			end
+			local req_label = if r.todo_task_id
+				then string.format("#%d [T%d] %s", r.id, r.todo_task_id, r.source_branch)
+				else string.format("#%d %s", r.id, r.source_branch)
 			table.insert(rows, {
 				id = "req_" .. tostring(r.id),
-				label = string.format("#%d %s", r.id, r.source_branch),
+				label = req_label,
 				text = string.format("%s · R%d/%d · %s", status_label(r.status), r.round, r.max_rounds, r.short_sha),
 				href = "tern-omp-merge:focus?cwd=" .. url_encode(r.source_worktree),
 				tone = row_tone,
@@ -606,7 +939,7 @@ local function compute_status_chip(snap: QueueSnapshot?): (string, string, strin
 	if not snap.initialized or not snap.meta or not snap.counts then
 		local wt_cnt = if snap.worktrees then #snap.worktrees else 1
 		if wt_cnt > 1 then
-			return string.format("合入队列 (%d工作树)", wt_cnt), "branch", "info"
+			return t("widget.uninit_chip", { count = wt_cnt }), "branch", "info"
 		end
 		return t("widget.name"), "branch", "muted"
 	end
@@ -641,43 +974,57 @@ local function compute_status_chip(snap: QueueSnapshot?): (string, string, strin
 	return text, icon, tone
 end
 
+local function make_chip_payload(snap: QueueSnapshot?): { [string]: any }
+	local text, icon, tone = compute_status_chip(snap)
+	return {
+		is_git = if snap then snap.is_git else false,
+		text = text,
+		icon = icon,
+		tone = tone,
+	}
+end
+
 local function build_uninit_widget_card(snap: QueueSnapshot): { WidgetCardRow }
 	local wt_cnt = if snap.worktrees then #snap.worktrees else 1
 	return {
 		{
 			id = "uninit_ctrl",
 			label = snap.repo_name or t("widget.card_heading"),
-			text = string.format("尚未初始化 (%d 个工作树)", wt_cnt),
+			text = t("widget.card_uninit_desc", { count = wt_cnt }),
 			tone = "muted",
 			actions = {
-				{ id = "init_default", label = "一键初始化" },
-				{ id = "init_gate", label = "构建门禁预设" },
+				{ id = "init_default", label = t("widget.card_btn_init") },
+				{ id = "init_gate", label = t("widget.card_btn_init_gate") },
 			},
 		},
 	}
 end
 
-tern.chrome.widget("queue", {
-	name = t("widget.name"),
-	description = t("widget.description"),
-	icon = "branch",
-	styles = { "text" },
-	render = function(_pane: StatusPaneInfo?): WidgetView?
-		local snap = active_snapshot
-		if not snap or not snap.is_git then
-			return nil
-		end
-		local text, icon, tone = compute_status_chip(snap)
-		local card = if snap.initialized then build_widget_card(snap) else build_uninit_widget_card(snap)
-		return {
-			text = text,
-			icon = icon,
-			tone = tone,
-			command = "plugin.omp-merge.toggle",
-			card = card,
-		}
-	end,
-})
+local function register_widget()
+	tern.chrome.widget("queue", {
+		name = t("widget.name"),
+		description = t("widget.description"),
+		icon = "branch",
+		styles = { "text" },
+		render = function(_pane: StatusPaneInfo?): WidgetView?
+			local snap = active_snapshot
+			if not snap or not snap.is_git then
+				return nil
+			end
+			local text, icon, tone = compute_status_chip(snap)
+			local card = if snap.initialized then build_widget_card(snap) else build_uninit_widget_card(snap)
+			return {
+				text = text,
+				icon = icon,
+				tone = tone,
+				command = "plugin.omp-merge.toggle",
+				card = card,
+			}
+		end,
+	})
+end
+
+register_widget()
 
 tern.on("widget_action", function(ev: WidgetActionEvent, cx: EffectCx)
 	if ev.widget ~= "queue" or active_widget_cwd == "" then
@@ -688,7 +1035,7 @@ tern.on("widget_action", function(ev: WidgetActionEvent, cx: EffectCx)
 		run_cli(active_widget_cwd, { "init" }, function(ok, _, err)
 			if ok then
 				cx:toast("success", t("queue.toast_inited"))
-				refresh_dir(active_widget_cwd, nil)
+				refresh_dir(active_widget_cwd, nil, nil)
 			else
 				cx:toast("error", t("queue.toast_op_failed"), err)
 			end
@@ -697,7 +1044,7 @@ tern.on("widget_action", function(ev: WidgetActionEvent, cx: EffectCx)
 		run_cli(active_widget_cwd, { "init", "--verify-cmd", "cmake --build build --config Release" }, function(ok, _, err)
 			if ok then
 				cx:toast("success", t("queue.toast_inited"))
-				refresh_dir(active_widget_cwd, nil)
+				refresh_dir(active_widget_cwd, nil, nil)
 			else
 				cx:toast("error", t("queue.toast_op_failed"), err)
 			end
@@ -706,7 +1053,7 @@ tern.on("widget_action", function(ev: WidgetActionEvent, cx: EffectCx)
 		run_cli(active_widget_cwd, { "pause" }, function(ok, _, err)
 			if ok then
 				cx:toast("info", t("queue.toast_paused"))
-				refresh_dir(active_widget_cwd, nil)
+				refresh_dir(active_widget_cwd, nil, nil)
 			else
 				cx:toast("error", t("queue.toast_op_failed"), err)
 			end
@@ -715,29 +1062,32 @@ tern.on("widget_action", function(ev: WidgetActionEvent, cx: EffectCx)
 		run_cli(active_widget_cwd, { "resume" }, function(ok, _, err)
 			if ok then
 				cx:toast("success", t("queue.toast_resumed"))
-				refresh_dir(active_widget_cwd, nil)
+				refresh_dir(active_widget_cwd, nil, nil)
 			else
 				cx:toast("error", t("queue.toast_op_failed"), err)
 			end
 		end)
 	elseif act == "refresh" then
-		refresh_dir(active_widget_cwd, nil)
+		refresh_dir(active_widget_cwd, nil, nil)
 	elseif string.sub(act, 1, 8) == "approve:" then
+		-- Hover card keeps single-click normal approve (QUEUED) to prevent accidental direct merge.
 		local id_str = string.sub(act, 9)
-		run_cli(active_widget_cwd, { "approve", "--id", id_str }, function(ok, _, err)
+		local target_cwd = resolve_main_worktree_cwd_from_snap(active_snapshot) or active_widget_cwd
+		run_cli(target_cwd, { "approve", "--id", id_str }, function(ok, _, err)
 			if ok then
 				cx:toast("success", t("queue.toast_approved", { id = id_str }))
-				refresh_dir(active_widget_cwd, nil)
+				refresh_dir(active_widget_cwd, nil, nil)
 			else
 				cx:toast("error", t("queue.toast_op_failed"), err)
 			end
 		end)
 	elseif string.sub(act, 1, 7) == "reject:" then
 		local id_str = string.sub(act, 8)
-		run_cli(active_widget_cwd, { "reject", "--id", id_str }, function(ok, _, err)
+		local target_cwd = resolve_main_worktree_cwd_from_snap(active_snapshot) or active_widget_cwd
+		run_cli(target_cwd, { "reject", "--id", id_str }, function(ok, _, err)
 			if ok then
 				cx:toast("info", t("queue.toast_rejected", { id = id_str }))
-				refresh_dir(active_widget_cwd, nil)
+				refresh_dir(active_widget_cwd, nil, nil)
 			else
 				cx:toast("error", t("queue.toast_op_failed"), err)
 			end
@@ -749,18 +1099,271 @@ end)
 -- Host Hooks & Window Messages
 -- ==========================================================================
 
+tern.on("locale", function(_ev: LocaleEvent)
+	register_widget()
+	pcall(tern.chrome.refresh)
+	prune_dead_blocks()
+	for _, bstate in running_blocks do
+		pcall(function()
+			bstate.cx:render()
+		end)
+	end
+end)
+
 tern.on("cwd", function(ev: CwdEvent, _cx: EffectCx)
 	if ev.path and ev.path ~= "" then
 		active_widget_cwd = ev.path
-		refresh_dir(ev.path, nil)
+		refresh_dir(ev.path, nil, 150)
 	end
 end)
 
 tern.on("command_finished", function(ev: CommandFinishedEvent, _cx: EffectCx)
 	if active_widget_cwd ~= "" and (string.find(ev.line, "git ", 1, true) or string.find(ev.line, "omp", 1, true) or string.find(ev.line, "cmake ", 1, true)) then
-		refresh_dir(active_widget_cwd, nil)
+		refresh_dir(active_widget_cwd, nil, 350)
 	end
 end)
+
+local function collect_dispatchable_peers(snap: QueueSnapshot?): ({ { [string]: any } }, string)
+	local out: { { [string]: any } } = {}
+	local reasons: { string } = {}
+	if not snap then
+		return out, ""
+	end
+	if type(snap.peers) == "table" then
+		for _, p in snap.peers do
+			if p.dispatchable == true then
+				table.insert(out, {
+					worktree_key = p.worktree_key,
+					worktree_path = p.worktree_path,
+					branch = p.branch,
+					omp_pid = p.omp_pid,
+					head_sha = p.head_sha,
+					short_sha = p.short_sha,
+				})
+			elseif p.role ~= "main" and type(p.ineligible_reason) == "string" and p.ineligible_reason ~= "" then
+				if #reasons < 4 then
+					table.insert(reasons, p.branch .. ": " .. p.ineligible_reason)
+				end
+			end
+		end
+	end
+	if #out == 0 and snap.todo and type(snap.todo.eligible_worktrees) == "table" then
+		for _, ew in snap.todo.eligible_worktrees do
+			table.insert(out, {
+				worktree_key = ew.worktree_key,
+				worktree_path = ew.worktree_path,
+				branch = ew.branch,
+				omp_pid = ew.omp_pid,
+				head_sha = ew.head_sha,
+				short_sha = ew.short_sha,
+			})
+		end
+	end
+	return out, table.concat(reasons, "; ")
+end
+
+local function handle_prompt_result(ev: HostMessage, cx: EffectCx, data: { [string]: any })
+	local op = tostring(data.op or "")
+	local cwd = if type(data.cwd) == "string" and data.cwd ~= "" then data.cwd else active_widget_cwd
+	if op == "" or cwd == "" then
+		pcall(function()
+			ev:reply({ ok = false, error = "missing op or cwd" })
+		end)
+		return
+	end
+
+	local function run_with_snap(snap: QueueSnapshot?)
+		local target_cwd = cwd
+		local cli_args: { string } = {}
+		local ok_toast = ""
+
+		if op == "todo_add" then
+			local main_cwd = resolve_main_worktree_cwd_from_snap(snap)
+			if not main_cwd then
+				local msg = t("queue.toast_no_main_worktree")
+				cx:toast("error", msg)
+				pcall(function()
+					ev:reply({ ok = false, error = msg, toasted = true })
+				end)
+				return
+			end
+			local title = tostring(data.title or "")
+			if title == "" then
+				pcall(function()
+					ev:reply({ ok = false, error = "empty title" })
+				end)
+				return
+			end
+			target_cwd = main_cwd
+			cli_args = { "todo", "add", "--title", title }
+			ok_toast = t("queue.toast_todo_added", { title = title })
+		elseif op == "todo_assign" then
+			local main_cwd = resolve_main_worktree_cwd_from_snap(snap)
+			if not main_cwd then
+				local msg = t("queue.toast_no_main_worktree")
+				cx:toast("error", msg)
+				pcall(function()
+					ev:reply({ ok = false, error = msg, toasted = true })
+				end)
+				return
+			end
+			local branch = tostring(data.branch or "")
+			if branch == "" then
+				pcall(function()
+					ev:reply({ ok = false, error = "missing branch" })
+				end)
+				return
+			end
+			target_cwd = main_cwd
+			if data.id ~= nil then
+				cli_args = { "todo", "assign", "--id", tostring(data.id), "--branch", branch }
+			elseif data.card_line ~= nil then
+				cli_args = { "todo", "assign", "--card-line", tostring(data.card_line), "--branch", branch }
+			else
+				pcall(function()
+					ev:reply({ ok = false, error = "missing id or card_line" })
+				end)
+				return
+			end
+			ok_toast = t("queue.toast_todo_assigned", { branch = branch })
+		elseif op == "todo_unbind" then
+			local main_cwd = resolve_main_worktree_cwd_from_snap(snap)
+			if not main_cwd then
+				local msg = t("queue.toast_no_main_worktree")
+				cx:toast("error", msg)
+				pcall(function()
+					ev:reply({ ok = false, error = msg, toasted = true })
+				end)
+				return
+			end
+			if data.id == nil then
+				pcall(function()
+					ev:reply({ ok = false, error = "missing id" })
+				end)
+				return
+			end
+			target_cwd = main_cwd
+			cli_args = { "todo", "unbind", "--id", tostring(data.id) }
+			if data.requeue_board == true then
+				table.insert(cli_args, "--requeue-board")
+			end
+			ok_toast = t("queue.toast_todo_unbound", { id = tostring(data.id) })
+		elseif op == "approve_pick" then
+			if data.id == nil then
+				pcall(function()
+					ev:reply({ ok = false, error = "missing id" })
+				end)
+				return
+			end
+			target_cwd = resolve_main_worktree_cwd_from_snap(snap) or cwd
+			cli_args = { "approve", "--id", tostring(data.id) }
+			if data.direct_merge == true then
+				table.insert(cli_args, "--direct-merge")
+				ok_toast = t("queue.toast_approved_direct", { id = tostring(data.id) })
+			else
+				ok_toast = t("queue.toast_approved", { id = tostring(data.id) })
+			end
+		elseif op == "reject_note" then
+			if data.id == nil then
+				pcall(function()
+					ev:reply({ ok = false, error = "missing id" })
+				end)
+				return
+			end
+			local req_id = tonumber(data.id)
+			local req = find_request_by_id(snap, req_id)
+			if req and not can_reject_request(req.status) then
+				local msg = t("queue.toast_reject_forbidden")
+				cx:toast("warning", msg)
+				pcall(function()
+					ev:reply({ ok = false, error = msg, toasted = true })
+				end)
+				return
+			end
+			target_cwd = resolve_main_worktree_cwd_from_snap(snap) or cwd
+			cli_args = { "reject", "--id", tostring(data.id) }
+			local note = tostring(data.note or "")
+			if note ~= "" then
+				table.insert(cli_args, "--note")
+				table.insert(cli_args, note)
+			end
+			ok_toast = t("queue.toast_rejected", { id = tostring(data.id) })
+		elseif op == "rework_peer" then
+			local main_cwd = resolve_main_worktree_cwd_from_snap(snap)
+			if not main_cwd then
+				local msg = t("queue.toast_no_main_worktree")
+				cx:toast("error", msg)
+				pcall(function()
+					ev:reply({ ok = false, error = msg, toasted = true })
+				end)
+				return
+			end
+			local branch = tostring(data.branch or "")
+			local feedback = tostring(data.feedback or "")
+			if branch == "" or feedback == "" then
+				pcall(function()
+					ev:reply({ ok = false, error = "missing branch or feedback" })
+				end)
+				return
+			end
+			target_cwd = main_cwd
+			cli_args = { "rework", "--branch", branch, "--feedback", feedback }
+			ok_toast = t("queue.toast_rework_sent", { branch = branch })
+		elseif op == "config_verify" then
+			local main_cwd = resolve_main_worktree_cwd_from_snap(snap)
+			if not main_cwd then
+				local msg = t("queue.toast_no_main_worktree")
+				cx:toast("error", msg)
+				pcall(function()
+					ev:reply({ ok = false, error = msg, toasted = true })
+				end)
+				return
+			end
+			local verify_cmd = tostring(data.verify_cmd or "")
+			target_cwd = main_cwd
+			cli_args = { "config", "--verify-cmd", verify_cmd }
+			ok_toast = t("queue.toast_config_updated")
+		else
+			pcall(function()
+				ev:reply({ ok = false, error = "unknown op: " .. op })
+			end)
+			return
+		end
+
+		run_cli(target_cwd, cli_args, function(ok, cli_data, err)
+			if not ok then
+				cx:toast("error", t("queue.toast_op_failed"), err)
+				pcall(function()
+					ev:reply({ ok = false, error = err, toasted = true })
+				end)
+				return
+			end
+			if ok_toast ~= "" then
+				cx:toast("success", ok_toast)
+			end
+			if type(cli_data) == "table" and type(cli_data.todo_sync_warning) == "string" and cli_data.todo_sync_warning ~= "" then
+				cx:toast("warning", cli_data.todo_sync_warning)
+			end
+			refresh_dir(cwd, function(new_snap, _)
+				pcall(function()
+					ev:reply({
+						ok = true,
+						chip = make_chip_payload(new_snap),
+					})
+				end)
+			end, nil)
+		end)
+	end
+
+	local cached = snapshots_by_dir[norm_key(cwd)] or active_snapshot
+	if cached then
+		run_with_snap(cached)
+	else
+		refresh_dir(cwd, function(fresh_snap, _)
+			run_with_snap(fresh_snap)
+		end, nil)
+	end
+end
 
 tern.on("message", function(ev: HostMessage, cx: EffectCx): any
 	local data = ev.data
@@ -775,17 +1378,12 @@ tern.on("message", function(ev: HostMessage, cx: EffectCx): any
 			pcall(tern.chrome.refresh)
 		end
 		refresh_dir(data.cwd, function(snap, _)
-			local text, icon, tone = compute_status_chip(snap)
+			local chip = make_chip_payload(snap)
+			chip.ok = true
 			pcall(function()
-				ev:reply({
-					ok = true,
-					is_git = if snap then snap.is_git else false,
-					text = text,
-					icon = icon,
-					tone = tone,
-				})
+				ev:reply(chip)
 			end)
-		end)
+		end, nil)
 		return nil
 	elseif data.kind == "toggle_pause" then
 		local cwd = if type(data.cwd) == "string" and data.cwd ~= "" then data.cwd else active_widget_cwd
@@ -798,12 +1396,48 @@ tern.on("message", function(ev: HostMessage, cx: EffectCx): any
 		run_cli(cwd, { subcmd }, function(ok, _, err)
 			if ok then
 				cx:toast("info", if is_paused then t("queue.toast_resumed") else t("queue.toast_paused"))
-				refresh_dir(cwd, nil)
+				refresh_dir(cwd, function(new_snap, _)
+					pcall(function()
+						ev:reply({
+							ok = true,
+							chip = make_chip_payload(new_snap),
+						})
+					end)
+				end, nil)
 			else
 				cx:toast("error", t("queue.toast_op_failed"), err)
+				pcall(function()
+					ev:reply({ ok = false, error = err })
+				end)
 			end
 		end)
-		return { ok = true }
+		return nil
+	elseif data.kind == "get_dispatchable_peers" then
+		local cwd = if type(data.cwd) == "string" and data.cwd ~= "" then data.cwd else active_widget_cwd
+		if cwd == "" then
+			return { ok = false, error = "no active repository", peers = {} }
+		end
+		refresh_dir(cwd, function(snap, err)
+			if not snap then
+				pcall(function()
+					ev:reply({ ok = false, error = err or "refresh failed", peers = {} })
+				end)
+				return
+			end
+			local peers, reason_summary = collect_dispatchable_peers(snap)
+			pcall(function()
+				ev:reply({
+					ok = true,
+					peers = peers,
+					reason_summary = reason_summary,
+					chip = make_chip_payload(snap),
+				})
+			end)
+		end, nil)
+		return nil
+	elseif data.kind == "prompt_result" then
+		handle_prompt_result(ev, cx, data)
+		return nil
 	end
 	return nil
 end)
@@ -812,13 +1446,28 @@ end)
 -- Block UI Builders (`omp-merge.queue`)
 -- ==========================================================================
 
-local function execute_block_op(state: QueueBlockState, args: { string }, ok_toast: string?)
+local function execute_block_op(state: QueueBlockState, args: { string }, ok_toast: string?, require_main: boolean?)
 	if state.busy_op then
 		return
 	end
+	local target_cwd = state.cwd
+	if require_main == true then
+		local main_cwd = resolve_main_worktree_cwd(state)
+		if not main_cwd then
+			state.cx:toast("error", t("queue.toast_no_main_worktree"))
+			return
+		end
+		target_cwd = main_cwd
+	else
+		local main_cwd = resolve_main_worktree_cwd(state)
+		if main_cwd then
+			target_cwd = main_cwd
+		end
+	end
+
 	state.busy_op = true
 	state.cx:render()
-	run_cli(state.cwd, args, function(ok, _, err)
+	run_cli(target_cwd, args, function(ok, cli_data, err)
 		state.busy_op = false
 		if not ok then
 			state.cx:toast("error", t("queue.toast_op_failed"), err)
@@ -828,9 +1477,12 @@ local function execute_block_op(state: QueueBlockState, args: { string }, ok_toa
 		if ok_toast and ok_toast ~= "" then
 			state.cx:toast("success", ok_toast)
 		end
+		if type(cli_data) == "table" and type(cli_data.todo_sync_warning) == "string" and cli_data.todo_sync_warning ~= "" then
+			state.cx:toast("warning", cli_data.todo_sync_warning)
+		end
 		refresh_dir(state.cwd, function()
 			state.cx:render()
-		end)
+		end, nil)
 	end)
 end
 
@@ -840,6 +1492,7 @@ local function build_toolbar(state: QueueBlockState): Node
 		then snap.repo_name
 		else repo_short_name(state.cwd)
 	local target_br = if snap and snap.meta then snap.meta.target_branch else "main"
+	local auto_on = if snap and snap.todo then (snap.todo.auto_dispatch == true) else false
 
 	local left_items: { Node } = {
 		ui.node("text", {
@@ -858,6 +1511,9 @@ local function build_toolbar(state: QueueBlockState): Node
 		else
 			table.insert(left_items, ui.badge(t("widget.card_state_running"), "success"))
 		end
+		if auto_on then
+			table.insert(left_items, ui.badge(t("queue.badge_auto_on"), "info"))
+		end
 		if snap.meta.verify_cmd ~= "" then
 			table.insert(left_items, ui.badge(snap.meta.verify_cmd, "muted"))
 		end
@@ -865,10 +1521,38 @@ local function build_toolbar(state: QueueBlockState): Node
 
 	local right_items: { Node } = {}
 	if snap and snap.initialized and snap.meta then
+		table.insert(right_items, ui.button(t("queue.btn_todo_add"), {
+			keys = { "n" },
+			size = "sm",
+			busy = state.busy_op,
+			actions = { click = "todo_add" },
+		}))
+		table.insert(right_items, ui.button(
+			if auto_on then t("queue.btn_auto_off") else t("queue.btn_auto_on"),
+			{
+				keys = { "t" },
+				size = "sm",
+				on = auto_on,
+				variant = if auto_on then "primary" else "default",
+				busy = state.busy_op,
+				actions = { click = "toggle_auto" },
+			}
+		))
+		table.insert(right_items, ui.button(t("queue.btn_todo_sync"), {
+			size = "sm",
+			busy = state.busy_op,
+			actions = { click = "todo_sync" },
+		}))
+		table.insert(right_items, ui.button(t("queue.btn_config_verify"), {
+			size = "sm",
+			busy = state.busy_op,
+			actions = { click = "config_verify" },
+		}))
 		table.insert(right_items, ui.button(
 			if snap.meta.paused then t("queue.btn_resume") else t("queue.btn_pause"),
 			{
 				keys = { "p" },
+				size = "sm",
 				variant = if snap.meta.paused then "primary" else "default",
 				busy = state.busy_op,
 				actions = { click = "toggle_pause" },
@@ -877,6 +1561,7 @@ local function build_toolbar(state: QueueBlockState): Node
 	end
 	table.insert(right_items, ui.button(t("queue.btn_refresh"), {
 		keys = { "r" },
+		size = "sm",
 		busy = state.loading,
 		actions = { click = "refresh" },
 	}))
@@ -944,10 +1629,78 @@ local function build_onboarding(state: QueueBlockState): Node
 	return ui.node("col", { key = "onboard", role = "omq-onboard", gap = "md", grow = 1 }, body)
 end
 
+local function build_todo_table(state: QueueBlockState, snap: QueueSnapshot): Node
+	local entries = ordered_todo_entries(snap)
+	local cols: { Col } = {
+		{ id = "id", head = t("queue.col_id"), mono = true },
+		{ id = "title", head = t("queue.col_task_title"), grow = 2 },
+		{ id = "link", head = t("queue.col_task_link"), priority = 1 },
+		{ id = "status", head = t("queue.col_status") },
+	}
+	local rows: { { Cell } | TableRow } = {}
+	for _, entry in entries do
+		if entry.kind == "task" and entry.task then
+			local task = entry.task
+			local tone = todo_status_tone(task.status)
+			local link_parts: { string } = {}
+			if type(task.assigned_branch) == "string" and task.assigned_branch ~= "" then
+				table.insert(link_parts, task.assigned_branch)
+			end
+			if task.merge_request_id ~= nil then
+				table.insert(link_parts, "#MR" .. tostring(task.merge_request_id))
+			end
+			local link_txt = if #link_parts > 0 then table.concat(link_parts, " · ") else "-"
+			table.insert(rows, {
+				id = "todo:" .. entry.key,
+				title = task.title,
+				cells = {
+					"[T" .. tostring(task.id) .. "]",
+					{ text = task.title, dot = tone },
+					link_txt,
+					{ badge = { text = todo_status_label(task.status), tone = tone } },
+				},
+			})
+		elseif entry.kind == "card" and entry.card then
+			local card = entry.card
+			table.insert(rows, {
+				id = "todo:" .. entry.key,
+				title = card.title,
+				cells = {
+					"L" .. tostring(card.line_no),
+					{ text = card.title, dot = "info" },
+					card.column,
+					{ badge = { text = todo_status_label("UNTRACKED"), tone = "info" } },
+				},
+			})
+		end
+	end
+
+	local sel_row = if state.selected_todo_key then ("todo:" .. state.selected_todo_key) else nil
+	local tbl = ui.table(cols, rows, {
+		selectable = true,
+		selected = sel_row,
+		empty = t("queue.empty_todo"),
+	})
+
+	if snap.todo and type(snap.todo.tracked_warning) == "string" and snap.todo.tracked_warning ~= "" then
+		return ui.node("col", { key = "todo-table-wrap", gap = "xs" }, {
+			ui.node("row", { key = "todo-warn-banner", role = "omq-todo-banner" }, {
+				ui.card(t("queue.todo_tracked_warning_title"), {
+					ui.text(snap.todo.tracked_warning),
+				}, { icon = "alert", tone = "error" }),
+			}),
+			tbl,
+		})
+	end
+
+	return tbl
+end
+
 local function build_left_pane(state: QueueBlockState, snap: QueueSnapshot): Node
 	local c = snap.counts
 	local active_cnt = if c then c.active else 0
 	local total_cnt = if c then c.total else 0
+	local todo_cnt = #ordered_todo_entries(snap)
 	local peers_cnt = if c then c.worktrees else 0
 
 	local tab_bar = ui.node("row", { key = "tabs", role = "omq-tabs", gap = "xs" }, {
@@ -965,8 +1718,15 @@ local function build_left_pane(state: QueueBlockState, snap: QueueSnapshot): Nod
 			variant = if state.tab == "all" then "primary" else "default",
 			actions = { click = "tab=all" },
 		}),
-		ui.button(t("queue.filter_peers", { count = peers_cnt }), {
+		ui.button(t("queue.filter_todo", { count = todo_cnt }), {
 			keys = { "3" },
+			size = "sm",
+			on = (state.tab == "todo"),
+			variant = if state.tab == "todo" then "primary" else "default",
+			actions = { click = "tab=todo" },
+		}),
+		ui.button(t("queue.filter_peers", { count = peers_cnt }), {
+			keys = { "4" },
 			size = "sm",
 			on = (state.tab == "peers"),
 			variant = if state.tab == "peers" then "primary" else "default",
@@ -975,11 +1735,14 @@ local function build_left_pane(state: QueueBlockState, snap: QueueSnapshot): Nod
 	})
 
 	local content_node: Node
-	if state.tab == "peers" then
+	if state.tab == "todo" then
+		content_node = build_todo_table(state, snap)
+	elseif state.tab == "peers" then
 		local cols: { Col } = {
 			{ id = "branch", head = t("queue.col_branch"), grow = 2 },
-			{ id = "role", head = "角色", priority = 1 },
+			{ id = "role", head = t("queue.col_role"), priority = 1 },
 			{ id = "sha", head = t("queue.col_sha"), mono = true },
+			{ id = "dispatch", head = t("queue.col_dispatchable"), priority = 1 },
 			{ id = "state", head = t("queue.col_status") },
 		}
 		local rows: { { Cell } | TableRow } = {}
@@ -988,6 +1751,14 @@ local function build_left_pane(state: QueueBlockState, snap: QueueSnapshot): Nod
 				then t("queue.peer_online", { pid = tostring(p.omp_pid or 0) })
 				else t("queue.peer_offline")
 			local st_tone = if p.online then "success" else "muted"
+			local disp_cell: Cell
+			if p.role == "main" then
+				disp_cell = "-"
+			elseif p.dispatchable == true then
+				disp_cell = { badge = { text = t("queue.peer_dispatchable_yes"), tone = "success" } }
+			else
+				disp_cell = { badge = { text = t("queue.peer_dispatchable_no"), tone = "muted" } }
+			end
 			table.insert(rows, {
 				id = "peer:" .. p.worktree_key,
 				title = p.worktree_path,
@@ -995,6 +1766,7 @@ local function build_left_pane(state: QueueBlockState, snap: QueueSnapshot): Nod
 					{ text = p.branch, icon = "branch", tone = if p.role == "main" then "accent" else "info" },
 					if p.role == "main" then t("queue.peer_role_main") else t("queue.peer_role_dev"),
 					p.short_sha,
+					disp_cell,
 					{ badge = { text = st_txt, tone = st_tone } },
 				},
 			})
@@ -1018,11 +1790,14 @@ local function build_left_pane(state: QueueBlockState, snap: QueueSnapshot): Nod
 		local rows: { { Cell } | TableRow } = {}
 		for _, r in list do
 			local tone = status_tone(r.status)
+			local id_cell = if r.todo_task_id ~= nil
+				then string.format("#%d [T%d]", r.id, r.todo_task_id)
+				else "#" .. tostring(r.id)
 			table.insert(rows, {
 				id = "req:" .. tostring(r.id),
 				title = r.summary,
 				cells = {
-					"#" .. tostring(r.id),
+					id_cell,
 					{ text = r.source_branch, dot = tone },
 					r.short_sha,
 					string.format("R%d/%d", r.round, r.max_rounds),
@@ -1047,6 +1822,202 @@ local function build_left_pane(state: QueueBlockState, snap: QueueSnapshot): Nod
 	})
 end
 
+local function build_todo_board_summary(snap: QueueSnapshot): string
+	local todo = snap.todo
+	if not todo then
+		return "TODO.md"
+	end
+	local eligible_cnt = if type(todo.eligible_worktrees) == "table" then #todo.eligible_worktrees else 0
+	return t("queue.todo_board_summary", {
+		file = if type(todo.todo_file) == "string" and todo.todo_file ~= "" then todo.todo_file else "TODO.md",
+		auto = if todo.auto_dispatch then t("queue.todo_auto_enabled") else t("queue.todo_auto_disabled"),
+		cooldown = tostring(todo.cooldown_sec or 20),
+		eligible = tostring(eligible_cnt),
+	})
+end
+
+local function build_todo_detail(state: QueueBlockState, snap: QueueSnapshot): Node
+	local entry = find_selected_todo(state)
+	if not entry then
+		return ui.node("col", { key = "right-todo-empty", role = "omq-right-pane", grow = 1 }, {
+			ui.node("empty", {
+				icon = "branch",
+				title = t("queue.todo_head"),
+				text = t("queue.todo_detail_none"),
+			}),
+		})
+	end
+
+	local board_summary = build_todo_board_summary(snap)
+
+	if entry.kind == "card" and entry.card then
+		local card = entry.card
+		local card_title = tostring(card.title or "")
+		local card_col = if type(card.column) == "string" and card.column ~= "" then card.column else "-"
+		local head_bar = ui.node("row", { key = "todo-card-head", role = "omq-detail-head", justify = "between", align = "center" }, {
+			ui.node("row", { key = "tch-left", role = "omq-task-badges", gap = "sm", align = "center" }, {
+				ui.node("text", {
+					spans = {
+						ui.span("L" .. tostring(card.line_no) .. "  ", "mono accent"),
+						ui.span(card_title, "strong"),
+					},
+					wrap = "none",
+				}),
+				ui.badge(todo_status_label("UNTRACKED"), "info"),
+			}),
+			ui.node("row", { key = "tch-acts", gap = "xs", align = "center" }, {
+				ui.button(t("queue.btn_todo_assign"), {
+					keys = { "g" },
+					size = "sm",
+					variant = "primary",
+					busy = state.busy_op,
+					actions = { click = "todo_assign" },
+				}),
+				ui.button(t("queue.btn_todo_sync"), {
+					size = "sm",
+					busy = state.busy_op,
+					actions = { click = "todo_sync" },
+				}),
+			}),
+		})
+
+		local kv_rows: { { Spans } } = {
+			{ t("queue.kv_todo_column"), card_col },
+			{ t("queue.kv_todo_board"), ui.span(board_summary, "muted") },
+		}
+
+		local sections: { Node } = {
+			ui.kv(kv_rows),
+		}
+		if type(card.body) == "string" and card.body ~= "" then
+			table.insert(sections, ui.section(t("queue.kv_todo_body"), {
+				ui.md(card.body, { run = false }),
+			}))
+		end
+
+		return ui.node("col", { key = "right-todo-card", role = "omq-right-pane", grow = 1 }, {
+			head_bar,
+			ui.node("scroll", { key = "right-scroll", role = "omq-scroll", grow = 1 }, {
+				ui.node("col", { key = "todo-detail-stack", gap = "sm" }, sections),
+			}),
+		})
+	end
+
+	local task = entry.task
+	if not task then
+		return ui.node("col", { key = "right-todo-nil", role = "omq-right-pane", grow = 1 }, {})
+	end
+
+	local left_badges: { Node } = {
+		ui.node("text", {
+			spans = {
+				ui.span("[T" .. tostring(task.id) .. "]  ", "mono accent"),
+				ui.span(task.title, "strong"),
+			},
+			wrap = "none",
+		}),
+		ui.badge(todo_status_label(task.status), todo_status_tone(task.status)),
+	}
+	if task.merge_request_id ~= nil then
+		table.insert(left_badges, ui.badge("#MR" .. tostring(task.merge_request_id), "info"))
+	end
+	if is_board_dirty(task) then
+		table.insert(left_badges, ui.badge(t("queue.badge_board_dirty"), "warning"))
+	end
+
+	local acts: { Node } = {}
+	if task.status == "PENDING" then
+		table.insert(acts, ui.button(t("queue.btn_todo_assign"), {
+			keys = { "g" },
+			size = "sm",
+			variant = "primary",
+			busy = state.busy_op,
+			actions = { click = "todo_assign" },
+		}))
+	end
+	if type(task.assigned_worktree) == "string" and task.assigned_worktree ~= "" then
+		table.insert(acts, ui.button(t("queue.btn_focus_pane"), {
+			keys = { "enter" },
+			size = "sm",
+			actions = { click = "focus_todo=" .. task.assigned_worktree },
+		}))
+		table.insert(acts, ui.button(t("queue.btn_open_diff"), {
+			keys = { "d" },
+			size = "sm",
+			actions = { click = "diff_todo=" .. task.assigned_worktree },
+		}))
+	end
+	if can_unbind_todo_task(task) then
+		table.insert(acts, ui.button(t("queue.btn_todo_unbind"), {
+			keys = { "x" },
+			size = "sm",
+			variant = "danger",
+			busy = state.busy_op,
+			actions = { click = "todo_unbind" },
+		}))
+	end
+
+	local head_bar = ui.node("row", { key = "todo-task-head", role = "omq-detail-head", justify = "between", align = "center" }, {
+		ui.node("row", { key = "tth-left", role = "omq-task-badges", gap = "sm", align = "center" }, left_badges),
+		ui.node("row", { key = "tth-acts", gap = "xs", align = "center" }, acts),
+	})
+
+	local mr_cell: Spans = "-"
+	if task.merge_request_id ~= nil then
+		local linked_mr = find_request_by_id(snap, task.merge_request_id)
+		if linked_mr then
+			mr_cell = ui.span(
+				string.format("#MR%d · %s", linked_mr.id, status_label(linked_mr.status)),
+				status_tone(linked_mr.status)
+			)
+		else
+			mr_cell = ui.span("#MR" .. tostring(task.merge_request_id), "mono info")
+		end
+	end
+
+	local kv_rows: { { Spans } } = {
+		{
+			t("queue.kv_todo_column"),
+			if type(task.source_column) == "string" and task.source_column ~= "" then task.source_column else "-",
+		},
+		{
+			t("queue.kv_todo_branch"),
+			if type(task.assigned_branch) == "string" and task.assigned_branch ~= ""
+				then ui.span(task.assigned_branch, "mono accent")
+				else "-",
+		},
+		{
+			t("queue.kv_source"),
+			if type(task.assigned_worktree) == "string" and task.assigned_worktree ~= ""
+				then ui.span(task.assigned_worktree, "mono")
+				else "-",
+		},
+		{ t("queue.kv_todo_mr"), mr_cell },
+		{ t("queue.kv_todo_origin"), if type(task.origin) == "string" and task.origin ~= "" then task.origin else "-" },
+		{ t("queue.kv_todo_updated"), format_ago(task.updated_at) },
+		{ t("queue.kv_todo_board"), ui.span(board_summary, "muted") },
+	}
+	if type(task.note) == "string" and task.note ~= "" then
+		table.insert(kv_rows, { t("queue.kv_todo_note"), task.note })
+	end
+
+	local sections: { Node } = {
+		ui.kv(kv_rows),
+	}
+	if type(task.body) == "string" and task.body ~= "" then
+		table.insert(sections, ui.section(t("queue.kv_todo_body"), {
+			ui.md(task.body, { run = false }),
+		}))
+	end
+
+	return ui.node("col", { key = "right-todo-task", role = "omq-right-pane", grow = 1 }, {
+		head_bar,
+		ui.node("scroll", { key = "right-scroll", role = "omq-scroll", grow = 1 }, {
+			ui.node("col", { key = "todo-detail-stack", gap = "sm" }, sections),
+		}),
+	})
+end
+
 local function build_peer_detail(state: QueueBlockState, snap: QueueSnapshot): Node
 	local sel_peer: PeerItem? = nil
 	for _, p in (snap.peers or {}) do
@@ -1060,6 +2031,28 @@ local function build_peer_detail(state: QueueBlockState, snap: QueueSnapshot): N
 			ui.node("empty", { icon = "branch", title = t("queue.peers_head"), text = t("queue.detail_none") }),
 		})
 	end
+
+	local peer_acts: { Node } = {
+		ui.button(t("queue.btn_focus_pane"), {
+			keys = { "enter" },
+			size = "sm",
+			variant = "primary",
+			actions = { click = "focus_peer=" .. sel_peer.worktree_path },
+		}),
+		ui.button(t("queue.btn_open_diff"), {
+			keys = { "d" },
+			size = "sm",
+			actions = { click = "diff_peer=" .. sel_peer.worktree_path },
+		}),
+	}
+	if sel_peer.role ~= "main" then
+		table.insert(peer_acts, ui.button(t("queue.btn_rework"), {
+			size = "sm",
+			busy = state.busy_op,
+			actions = { click = "rework_peer=" .. sel_peer.branch },
+		}))
+	end
+
 	local head_bar = ui.node("row", { key = "peer-head", role = "omq-detail-head", justify = "between", align = "center" }, {
 		ui.node("text", {
 			spans = {
@@ -1067,26 +2060,35 @@ local function build_peer_detail(state: QueueBlockState, snap: QueueSnapshot): N
 				ui.span("  " .. sel_peer.short_sha, "mono muted"),
 			},
 		}),
-		ui.node("row", { key = "peer-acts", gap = "xs" }, {
-			ui.button(t("queue.btn_focus_pane"), {
-				keys = { "enter" },
-				size = "sm",
-				variant = "primary",
-				actions = { click = "focus_peer=" .. sel_peer.worktree_path },
-			}),
-			ui.button(t("queue.btn_open_diff"), {
-				keys = { "d" },
-				size = "sm",
-				actions = { click = "diff_peer=" .. sel_peer.worktree_path },
-			}),
-		}),
+		ui.node("row", { key = "peer-acts", gap = "xs" }, peer_acts),
 	})
+
+	local dispatch_span: Spans
+	if sel_peer.role == "main" then
+		dispatch_span = ui.span(t("queue.peer_role_main"), "muted")
+	elseif sel_peer.dispatchable == true then
+		dispatch_span = ui.span(t("queue.peer_dispatchable_yes"), "success")
+	else
+		local reason = if type(sel_peer.ineligible_reason) == "string" and sel_peer.ineligible_reason ~= ""
+			then (t("queue.peer_dispatchable_no") .. " · " .. sel_peer.ineligible_reason)
+			else t("queue.peer_dispatchable_no")
+		dispatch_span = ui.span(reason, "warning")
+	end
 
 	local kv_rows: { { Spans } } = {
 		{ t("queue.kv_source"), ui.span(sel_peer.worktree_path, "mono") },
-		{ "角色", if sel_peer.role == "main" then t("queue.peer_role_main") else t("queue.peer_role_dev") },
-		{ "工作区状态", if sel_peer.dirty then ui.span(t("queue.peer_dirty"), "warning") else ui.span(t("queue.peer_clean"), "success") },
-		{ "OMP 实例", if sel_peer.online then t("queue.peer_online", { pid = tostring(sel_peer.omp_pid or 0) }) else t("queue.peer_offline") },
+		{ t("queue.kv_role"), if sel_peer.role == "main" then t("queue.peer_role_main") else t("queue.peer_role_dev") },
+		{
+			t("queue.kv_worktree_state"),
+			if sel_peer.dirty then ui.span(t("queue.peer_dirty"), "warning") else ui.span(t("queue.peer_clean"), "success"),
+		},
+		{
+			t("queue.kv_omp_instance"),
+			if sel_peer.online
+				then t("queue.peer_online", { pid = tostring(sel_peer.omp_pid or 0) })
+				else t("queue.peer_offline"),
+		},
+		{ t("queue.kv_dispatchable"), dispatch_span },
 	}
 
 	return ui.node("col", { key = "right-peer", role = "omq-right-pane", grow = 1 }, {
@@ -1100,6 +2102,9 @@ local function build_peer_detail(state: QueueBlockState, snap: QueueSnapshot): N
 end
 
 local function build_right_pane(state: QueueBlockState, snap: QueueSnapshot): Node
+	if state.tab == "todo" then
+		return build_todo_detail(state, snap)
+	end
 	if state.tab == "peers" then
 		return build_peer_detail(state, snap)
 	end
@@ -1137,7 +2142,7 @@ local function build_right_pane(state: QueueBlockState, snap: QueueSnapshot): No
 			actions = { click = "approve_req" },
 		}))
 	end
-	if req.status ~= "MERGED" and req.status ~= "REJECTED" and req.status ~= "SUPERSEDED" then
+	if can_reject_request(req.status) then
 		table.insert(action_btns, ui.button(t("queue.btn_reject"), {
 			keys = { "x" },
 			size = "sm",
@@ -1155,16 +2160,21 @@ local function build_right_pane(state: QueueBlockState, snap: QueueSnapshot): No
 		}))
 	end
 
-	local head_bar = ui.node("row", { key = "detail-head", role = "omq-detail-head", justify = "between", align = "center" }, {
-		ui.node("row", { key = "dh-left", gap = "sm", align = "center" }, {
-			ui.node("text", {
-				spans = {
-					ui.span(t("queue.detail_head", { id = req.id, branch = req.source_branch }), "strong"),
-				},
-				wrap = "none",
-			}),
-			ui.badge(status_label(req.status), status_tone(req.status)),
+	local head_left_nodes: { Node } = {
+		ui.node("text", {
+			spans = {
+				ui.span(t("queue.detail_head", { id = req.id, branch = req.source_branch }), "strong"),
+			},
+			wrap = "none",
 		}),
+		ui.badge(status_label(req.status), status_tone(req.status)),
+	}
+	if req.todo_task_id ~= nil then
+		table.insert(head_left_nodes, ui.badge("[T" .. tostring(req.todo_task_id) .. "]", "info"))
+	end
+
+	local head_bar = ui.node("row", { key = "detail-head", role = "omq-detail-head", justify = "between", align = "center" }, {
+		ui.node("row", { key = "dh-left", role = "omq-task-badges", gap = "sm", align = "center" }, head_left_nodes),
 		ui.node("row", { key = "dh-acts", gap = "xs", align = "center" }, action_btns),
 	})
 
@@ -1184,12 +2194,19 @@ local function build_right_pane(state: QueueBlockState, snap: QueueSnapshot): No
 	local kv_items: { { Spans } } = {
 		{ t("queue.kv_source"), ui.span(req.source_worktree, "mono") },
 		{ t("queue.kv_commit"), ui.span(req.head_sha, "mono accent") },
-		{ t("queue.kv_round"), string.format("第 %d / %d 轮", req.round, req.max_rounds) },
+		{ t("queue.kv_round"), t("queue.round_fmt", { round = req.round, max = req.max_rounds }) },
 		{ t("queue.kv_conflict"), conflict_span },
 		{ t("queue.kv_verify_cmd"), ui.span(verify_cmd, "mono") },
 	}
-	if req.merged_sha ~= "" then
-		table.insert(kv_items, { "合入后提交", ui.span(req.merged_sha, "mono success") })
+	if req.todo_task_id ~= nil then
+		local linked_task = find_todo_task_by_id(snap, req.todo_task_id)
+		local task_text = if linked_task
+			then string.format("[T%d] %s", linked_task.id, linked_task.title)
+			else "[T" .. tostring(req.todo_task_id) .. "]"
+		table.insert(kv_items, { t("queue.kv_todo_task"), ui.span(task_text, "info") })
+	end
+	if type(req.merged_sha) == "string" and req.merged_sha ~= "" then
+		table.insert(kv_items, { t("queue.kv_merged_sha"), ui.span(req.merged_sha, "mono success") })
 	end
 
 	local sections: { Node } = {
@@ -1290,8 +2307,12 @@ local function build_dock(): Node
 				ui.span("Enter", "key"), ui.span(" " .. t("queue.hint_focus") .. "  ", "muted"),
 				ui.span("d", "key"), ui.span(" " .. t("queue.hint_diff") .. "  ", "muted"),
 				ui.span("a/x", "key"), ui.span(" " .. t("queue.hint_approve") .. "  ", "muted"),
+				ui.span("u", "key"), ui.span(" " .. t("queue.hint_requeue") .. "  ", "muted"),
+				ui.span("n", "key"), ui.span(" " .. t("queue.hint_todo_add") .. "  ", "muted"),
+				ui.span("g", "key"), ui.span(" " .. t("queue.hint_todo_assign") .. "  ", "muted"),
+				ui.span("t", "key"), ui.span(" " .. t("queue.hint_todo_auto") .. "  ", "muted"),
 				ui.span("p", "key"), ui.span(" " .. t("queue.hint_pause") .. "  ", "muted"),
-				ui.span("1/2/3", "key"), ui.span(" " .. t("queue.hint_tab") .. "  ", "muted"),
+				ui.span("1-4", "key"), ui.span(" " .. t("queue.hint_tab") .. "  ", "muted"),
 				ui.span("r", "key"), ui.span(" " .. t("queue.hint_refresh") .. "  ", "muted"),
 				ui.span("q", "key"), ui.span(" " .. t("queue.hint_close"), "muted"),
 			},
@@ -1309,6 +2330,25 @@ local function move_selection(state: QueueBlockState, delta: number): boolean
 	local snap = state.snap
 	if not snap or not snap.initialized then
 		return false
+	end
+	if state.tab == "todo" then
+		local entries = ordered_todo_entries(snap)
+		if #entries == 0 then
+			return false
+		end
+		local idx = 1
+		for i, entry in entries do
+			if entry.key == state.selected_todo_key then
+				idx = i
+				break
+			end
+		end
+		local next_idx = math.clamp(idx + delta, 1, #entries)
+		if entries[next_idx].key == state.selected_todo_key then
+			return false
+		end
+		state.selected_todo_key = entries[next_idx].key
+		return true
 	end
 	if state.tab == "peers" then
 		local peers = snap.peers or {}
@@ -1354,6 +2394,13 @@ local function current_target_worktree(state: QueueBlockState): string?
 	if not snap then
 		return nil
 	end
+	if state.tab == "todo" then
+		local entry = find_selected_todo(state)
+		if entry and entry.kind == "task" and entry.task and type(entry.task.assigned_worktree) == "string" and entry.task.assigned_worktree ~= "" then
+			return entry.task.assigned_worktree
+		end
+		return nil
+	end
 	if state.tab == "peers" then
 		for _, p in (snap.peers or {}) do
 			if p.worktree_key == state.selected_peer_key then
@@ -1366,6 +2413,65 @@ local function current_target_worktree(state: QueueBlockState): string?
 	return if req then req.source_worktree else nil
 end
 
+local function open_href(cx: BlockCx, href: string, win: any?)
+	if win ~= nil then
+		cx:open(href, { window = win })
+	else
+		cx:open(href)
+	end
+end
+
+local function trigger_todo_assign(state: QueueBlockState, cx: BlockCx, win: any?): boolean
+	local entry = find_selected_todo(state)
+	if not entry then
+		return false
+	end
+	if entry.kind == "card" and entry.card then
+		open_href(cx, build_prompt_op_href("todo_assign", {
+			cwd = state.cwd,
+			card_line = tostring(entry.card.line_no),
+			title = tostring(entry.card.title or ""),
+		}), win)
+		return true
+	elseif entry.kind == "task" and entry.task and entry.task.status == "PENDING" then
+		open_href(cx, build_prompt_op_href("todo_assign", {
+			cwd = state.cwd,
+			id = tostring(entry.task.id),
+			title = tostring(entry.task.title or ""),
+		}), win)
+		return true
+	end
+	return false
+end
+
+local function trigger_todo_unbind(state: QueueBlockState, cx: BlockCx, win: any?): boolean
+	local entry = find_selected_todo(state)
+	if not entry or entry.kind ~= "task" or not entry.task or not can_unbind_todo_task(entry.task) then
+		return false
+	end
+	open_href(cx, build_prompt_op_href("todo_unbind", {
+		cwd = state.cwd,
+		id = tostring(entry.task.id),
+		title = tostring(entry.task.title or ""),
+	}), win)
+	return true
+end
+
+local function trigger_toggle_auto(state: QueueBlockState): boolean
+	if not state.snap or not state.snap.initialized then
+		return false
+	end
+	local auto_on = if state.snap.todo then (state.snap.todo.auto_dispatch == true) else false
+	local flag = if auto_on then "--off" else "--on"
+	execute_block_op(
+		state,
+		{ "todo", "auto", flag },
+		if auto_on then t("queue.toast_auto_off") else t("queue.toast_auto_on"),
+		true
+	)
+	return true
+end
+
 -- ==========================================================================
 -- Block Registration (`omp-merge.queue`)
 -- ==========================================================================
@@ -1375,7 +2481,8 @@ tern.block.define("queue", {
 
 	init = function(cx: BlockCx, args: { string }, saved: any): QueueBlockState
 		local cwd = (args and args[1] and args[1] ~= "" and args[1]) or cx.cwd or "."
-		local saved_tab = if type(saved) == "table" and (saved.tab == "active" or saved.tab == "all" or saved.tab == "peers")
+		local saved_tab = if type(saved) == "table"
+			and (saved.tab == "active" or saved.tab == "all" or saved.tab == "todo" or saved.tab == "peers")
 			then saved.tab
 			else "active"
 		local saved_sizes = if type(saved) == "table" and type(saved.sizes) == "table" and #saved.sizes == 2
@@ -1387,6 +2494,7 @@ tern.block.define("queue", {
 			cwd = cwd,
 			tab = saved_tab,
 			selected_id = nil,
+			selected_todo_key = nil,
 			selected_peer_key = nil,
 			sizes = get_pref_sizes(saved_sizes),
 			snap = snapshots_by_dir[norm_key(cwd)],
@@ -1408,7 +2516,7 @@ tern.block.define("queue", {
 					cx:render()
 				end)
 			end
-		end)
+		end, nil)
 		ensure_poll_loop()
 		return state
 	end,
@@ -1457,7 +2565,7 @@ tern.block.define("queue", {
 			return {
 				main = ui.node("col", { key = "load-root", role = "omq-root", gap = "sm", grow = 1 }, {
 					build_toolbar(state),
-					ui.progress(nil, "正在读取合入队列状态…"),
+					ui.progress(nil, t("queue.loading")),
 				}),
 				dock = build_dock(),
 			}
@@ -1513,6 +2621,16 @@ tern.block.define("queue", {
 						end
 					end
 				end
+			elseif string.sub(ev.item, 1, 5) == "todo:" then
+				state.selected_todo_key = string.sub(ev.item, 6)
+				if ev.ev == "activate" then
+					local wt = current_target_worktree(state)
+					if wt then
+						cx:open("tern-omp-merge:focus?cwd=" .. url_encode(wt), { window = ev.window })
+					else
+						trigger_todo_assign(state, cx, ev.window)
+					end
+				end
 			elseif string.sub(ev.item, 1, 5) == "peer:" then
 				state.selected_peer_key = string.sub(ev.item, 6)
 				if ev.ev == "activate" then
@@ -1536,24 +2654,39 @@ tern.block.define("queue", {
 			refresh_dir(state.cwd, function()
 				state.loading = false
 				cx:render()
-			end)
+			end, nil)
 		elseif act == "init_default" then
-			execute_block_op(state, { "init" }, t("queue.toast_inited"))
+			execute_block_op(state, { "init" }, t("queue.toast_inited"), false)
 		elseif act == "init_gate" then
 			execute_block_op(
 				state,
 				{ "init", "--verify-cmd", "cmake --build build --config Release" },
-				t("queue.toast_inited")
+				t("queue.toast_inited"),
+				false
 			)
 		elseif act == "toggle_pause" then
 			local is_paused = if state.snap and state.snap.meta then state.snap.meta.paused else false
 			execute_block_op(
 				state,
 				{ if is_paused then "resume" else "pause" },
-				if is_paused then t("queue.toast_resumed") else t("queue.toast_paused")
+				if is_paused then t("queue.toast_resumed") else t("queue.toast_paused"),
+				false
 			)
+		elseif act == "toggle_auto" then
+			trigger_toggle_auto(state)
+		elseif act == "todo_sync" then
+			execute_block_op(state, { "todo", "sync" }, t("queue.toast_todo_synced"), true)
+		elseif act == "todo_add" then
+			cx:open(build_prompt_op_href("todo_add", { cwd = state.cwd }), { window = ev.window })
+		elseif act == "todo_assign" then
+			trigger_todo_assign(state, cx, ev.window)
+		elseif act == "todo_unbind" then
+			trigger_todo_unbind(state, cx, ev.window)
+		elseif act == "config_verify" then
+			local cur_cmd = if state.snap and state.snap.meta then state.snap.meta.verify_cmd else ""
+			cx:open(build_prompt_op_href("config_verify", { cwd = state.cwd, current = cur_cmd }), { window = ev.window })
 		elseif act == "tab" and type(val) == "string" then
-			if val == "active" or val == "all" or val == "peers" then
+			if val == "active" or val == "all" or val == "todo" or val == "peers" then
 				state.tab = val
 				sync_selection(state)
 			end
@@ -1565,37 +2698,48 @@ tern.block.define("queue", {
 		elseif act == "diff_req" then
 			local req = find_selected_request(state)
 			if req then
-				cx:open(build_diff_href(state, req.source_worktree), { window = ev.window })
+				cx:open(build_diff_href(state, req.source_worktree, req.base_sha, req.head_sha), { window = ev.window })
 			end
+		elseif act == "focus_todo" and type(val) == "string" then
+			cx:open("tern-omp-merge:focus?cwd=" .. url_encode(val), { window = ev.window })
+		elseif act == "diff_todo" and type(val) == "string" then
+			cx:open(build_diff_href(state, val, nil, nil), { window = ev.window })
 		elseif act == "focus_peer" and type(val) == "string" then
 			cx:open("tern-omp-merge:focus?cwd=" .. url_encode(val), { window = ev.window })
 		elseif act == "diff_peer" and type(val) == "string" then
-			cx:open(build_diff_href(state, val), { window = ev.window })
+			cx:open(build_diff_href(state, val, nil, nil), { window = ev.window })
+		elseif act == "rework_peer" and type(val) == "string" and val ~= "" then
+			cx:open(build_prompt_op_href("rework_peer", { cwd = state.cwd, branch = val }), { window = ev.window })
 		elseif act == "approve_req" then
 			local req = find_selected_request(state)
-			if req then
-				execute_block_op(
-					state,
-					{ "approve", "--id", tostring(req.id) },
-					t("queue.toast_approved", { id = tostring(req.id) })
-				)
+			if req and (req.status == "BLOCKED_HUMAN" or req.status == "CHANGES_REQUESTED") then
+				cx:open(build_prompt_op_href("approve_pick", {
+					cwd = state.cwd,
+					id = tostring(req.id),
+					branch = req.source_branch,
+				}), { window = ev.window })
 			end
 		elseif act == "reject_req" then
 			local req = find_selected_request(state)
 			if req then
-				execute_block_op(
-					state,
-					{ "reject", "--id", tostring(req.id) },
-					t("queue.toast_rejected", { id = tostring(req.id) })
-				)
+				if not can_reject_request(req.status) then
+					cx:toast("warning", t("queue.toast_reject_forbidden"))
+					return
+				end
+				cx:open(build_prompt_op_href("reject_note", {
+					cwd = state.cwd,
+					id = tostring(req.id),
+					branch = req.source_branch,
+				}), { window = ev.window })
 			end
 		elseif act == "requeue_req" then
 			local req = find_selected_request(state)
-			if req then
+			if req and (req.status == "REJECTED" or req.status == "REVIEWING") then
 				execute_block_op(
 					state,
 					{ "requeue", "--id", tostring(req.id) },
-					t("queue.toast_requeued", { id = tostring(req.id) })
+					t("queue.toast_requeued", { id = tostring(req.id) }),
+					false
 				)
 			end
 		end
@@ -1625,6 +2769,13 @@ tern.block.define("queue", {
 			sync_selection(state)
 			return true
 		elseif k == "3" then
+			if state.tab == "todo" then
+				return false
+			end
+			state.tab = "todo"
+			sync_selection(state)
+			return true
+		elseif k == "4" then
 			if state.tab == "peers" then
 				return false
 			end
@@ -1636,7 +2787,7 @@ tern.block.define("queue", {
 			refresh_dir(state.cwd, function()
 				state.loading = false
 				cx:render()
-			end)
+			end, nil)
 			return true
 		elseif k == "p" then
 			if state.snap and state.snap.initialized then
@@ -1644,42 +2795,72 @@ tern.block.define("queue", {
 				execute_block_op(
 					state,
 					{ if is_paused then "resume" else "pause" },
-					if is_paused then t("queue.toast_resumed") else t("queue.toast_paused")
+					if is_paused then t("queue.toast_resumed") else t("queue.toast_paused"),
+					false
 				)
 				return true
+			end
+			return false
+		elseif k == "n" then
+			if state.snap and state.snap.initialized then
+				cx:open(build_prompt_op_href("todo_add", { cwd = state.cwd }))
+				return true
+			end
+			return false
+		elseif k == "t" then
+			return trigger_toggle_auto(state)
+		elseif k == "g" then
+			if state.tab == "todo" then
+				return trigger_todo_assign(state, cx, nil)
 			end
 			return false
 		elseif k == "a" then
-			local req = find_selected_request(state)
-			if req and (req.status == "BLOCKED_HUMAN" or req.status == "CHANGES_REQUESTED") then
-				execute_block_op(
-					state,
-					{ "approve", "--id", tostring(req.id) },
-					t("queue.toast_approved", { id = tostring(req.id) })
-				)
-				return true
+			if state.tab == "active" or state.tab == "all" then
+				local req = find_selected_request(state)
+				if req and (req.status == "BLOCKED_HUMAN" or req.status == "CHANGES_REQUESTED") then
+					cx:open(build_prompt_op_href("approve_pick", {
+						cwd = state.cwd,
+						id = tostring(req.id),
+						branch = req.source_branch,
+					}))
+					return true
+				end
 			end
 			return false
 		elseif k == "x" then
-			local req = find_selected_request(state)
-			if req and req.status ~= "MERGED" and req.status ~= "REJECTED" and req.status ~= "SUPERSEDED" then
-				execute_block_op(
-					state,
-					{ "reject", "--id", tostring(req.id) },
-					t("queue.toast_rejected", { id = tostring(req.id) })
-				)
-				return true
+			if state.tab == "todo" then
+				return trigger_todo_unbind(state, cx, nil)
+			elseif state.tab == "active" or state.tab == "all" then
+				local req = find_selected_request(state)
+				if req then
+					if req.status == "MERGING" or req.status == "VERIFYING" then
+						cx:toast("warning", t("queue.toast_reject_forbidden"))
+						return true
+					end
+					if not can_reject_request(req.status) then
+						return false
+					end
+					cx:open(build_prompt_op_href("reject_note", {
+						cwd = state.cwd,
+						id = tostring(req.id),
+						branch = req.source_branch,
+					}))
+					return true
+				end
 			end
 			return false
 		elseif k == "u" then
-			local req = find_selected_request(state)
-			if req and (req.status == "REJECTED" or req.status == "REVIEWING") then
-				execute_block_op(
-					state,
-					{ "requeue", "--id", tostring(req.id) },
-					t("queue.toast_requeued", { id = tostring(req.id) })
-				)
-				return true
+			if state.tab == "active" or state.tab == "all" then
+				local req = find_selected_request(state)
+				if req and (req.status == "REJECTED" or req.status == "REVIEWING") then
+					execute_block_op(
+						state,
+						{ "requeue", "--id", tostring(req.id) },
+						t("queue.toast_requeued", { id = tostring(req.id) }),
+						false
+					)
+					return true
+				end
 			end
 			return false
 		elseif k == "enter" then
@@ -1690,9 +2871,17 @@ tern.block.define("queue", {
 			end
 			return false
 		elseif k == "d" then
+			if state.tab == "active" or state.tab == "all" then
+				local req = find_selected_request(state)
+				if req then
+					cx:open(build_diff_href(state, req.source_worktree, req.base_sha, req.head_sha))
+					return true
+				end
+				return false
+			end
 			local wt = current_target_worktree(state)
 			if wt then
-				cx:open(build_diff_href(state, wt))
+				cx:open(build_diff_href(state, wt, nil, nil))
 				return true
 			end
 			return false
