@@ -846,7 +846,7 @@ def sync_todo_task_on_mr_change(
         return None
 
     cur_task_status = str(task_row["status"])
-    if cur_task_status in ("DONE", "CANCELLED"):
+    if cur_task_status in ("DONE", "CANCELLED", "REJECTED"):
         return None
 
     status_map = {
@@ -1159,31 +1159,52 @@ def cmd_heartbeat(args: argparse.Namespace) -> dict[str, Any]:
         wkey = worktree_key(paths["toplevel"])
         ts = now_ms()
         state_val = args.state or "idle"
-        pid_val = None if state_val == "offline" else args.pid
-        conn.execute(
-            "INSERT INTO peers(worktree_key, worktree_path, branch, role, omp_pid, session_id, tern_pane, agent_state, head_sha, dirty, updated_at) "
-            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
-            "ON CONFLICT(worktree_key) DO UPDATE SET "
-            "worktree_path = excluded.worktree_path, branch = excluded.branch, role = excluded.role, "
-            "omp_pid = CASE WHEN excluded.agent_state = 'offline' THEN NULL ELSE COALESCE(excluded.omp_pid, peers.omp_pid) END, "
-            "session_id = CASE WHEN excluded.agent_state = 'offline' THEN NULL ELSE COALESCE(excluded.session_id, peers.session_id) END, "
-            "tern_pane = COALESCE(excluded.tern_pane, peers.tern_pane), "
-            "agent_state = excluded.agent_state, head_sha = excluded.head_sha, "
-            "dirty = excluded.dirty, updated_at = excluded.updated_at",
-            (
-                wkey,
-                paths["toplevel"],
-                branch,
-                role,
-                pid_val,
-                None if state_val == "offline" else args.session_id,
-                args.pane,
-                state_val,
-                head_sha,
-                1 if dirty else 0,
-                ts,
-            ),
-        )
+        if state_val == "offline":
+            existing = conn.execute(
+                "SELECT omp_pid FROM peers WHERE worktree_key = ?",
+                (wkey,),
+            ).fetchone()
+            existing_pid = int(existing["omp_pid"]) if (existing and existing["omp_pid"] is not None) else None
+            should_clear = (args.pid is None) or (existing_pid is None) or (int(args.pid) == existing_pid)
+            if existing is None:
+                conn.execute(
+                    "INSERT INTO peers(worktree_key, worktree_path, branch, role, omp_pid, session_id, tern_pane, agent_state, head_sha, dirty, updated_at) "
+                    "VALUES(?, ?, ?, ?, NULL, NULL, ?, 'offline', ?, ?, ?)",
+                    (wkey, paths["toplevel"], branch, role, args.pane, head_sha, 1 if dirty else 0, ts),
+                )
+            elif should_clear:
+                conn.execute(
+                    "UPDATE peers SET worktree_path = ?, branch = ?, role = ?, "
+                    "omp_pid = NULL, session_id = NULL, tern_pane = COALESCE(?, tern_pane), "
+                    "agent_state = 'offline', head_sha = ?, dirty = ?, updated_at = ? "
+                    "WHERE worktree_key = ?",
+                    (paths["toplevel"], branch, role, args.pane, head_sha, 1 if dirty else 0, ts, wkey),
+                )
+        else:
+            conn.execute(
+                "INSERT INTO peers(worktree_key, worktree_path, branch, role, omp_pid, session_id, tern_pane, agent_state, head_sha, dirty, updated_at) "
+                "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(worktree_key) DO UPDATE SET "
+                "worktree_path = excluded.worktree_path, branch = excluded.branch, role = excluded.role, "
+                "omp_pid = COALESCE(excluded.omp_pid, peers.omp_pid), "
+                "session_id = COALESCE(excluded.session_id, peers.session_id), "
+                "tern_pane = COALESCE(excluded.tern_pane, peers.tern_pane), "
+                "agent_state = excluded.agent_state, head_sha = excluded.head_sha, "
+                "dirty = excluded.dirty, updated_at = excluded.updated_at",
+                (
+                    wkey,
+                    paths["toplevel"],
+                    branch,
+                    role,
+                    args.pid,
+                    args.session_id,
+                    args.pane,
+                    state_val,
+                    head_sha,
+                    1 if dirty else 0,
+                    ts,
+                ),
+            )
         conn.execute("COMMIT")
         return {
             "ok": True,
@@ -1245,7 +1266,7 @@ def cmd_submit(args: argparse.Namespace) -> dict[str, Any]:
         # Check if exact same SHA is already active
         same_sha_row = conn.execute(
             "SELECT * FROM merge_requests WHERE source_branch = ? AND head_sha = ? "
-            "AND status IN ('QUEUED','REVIEWING','BLOCKED_HUMAN','APPROVED','MERGING','VERIFYING') "
+            "AND status IN ('QUEUED','REVIEWING','CHANGES_REQUESTED','BLOCKED_HUMAN','APPROVED','MERGING','VERIFYING') "
             "ORDER BY id DESC LIMIT 1",
             (branch, head_sha),
         ).fetchone()
@@ -1357,7 +1378,7 @@ def cmd_submit(args: argparse.Namespace) -> dict[str, Any]:
             else:
                 conn.execute(
                     "UPDATE todo_tasks SET status = CASE WHEN status = 'ASSIGNED' THEN 'IN_PROGRESS' ELSE status END, "
-                    "merge_request_id = ?, updated_at = ? WHERE id = ?",
+                    "merge_request_id = ?, board_dirty = 1, updated_at = ? WHERE id = ?",
                     (req_id, ts, linked_task_id),
                 )
         log_event(
@@ -1486,6 +1507,10 @@ def cmd_claim(args: argparse.Namespace) -> dict[str, Any]:
                 "UPDATE merge_requests SET status = ?, base_sha = ?, conflict_status = 'clean', "
                 "changed_files_json = ?, claimed_by_pid = ?, updated_at = ? WHERE id = ?",
                 (new_status, base_sha, json.dumps(changed_files, ensure_ascii=False), args.pid, ts, req_id),
+            )
+            conn.execute(
+                "UPDATE wake_signals SET consumed_at = ? WHERE consumed_at IS NULL AND target_role = 'main'",
+                (ts,),
             )
             sync_todo_task_on_mr_change(conn, req_id, new_status, int(row["round"] or 1))
             log_event(conn, req_id, "main", "claim", row["status"], new_status, f"PID {args.pid or '-'} 认领审校")
@@ -1806,6 +1831,8 @@ def cmd_human_gate(args: argparse.Namespace, action: str) -> dict[str, Any]:
         elif action == "reject":
             if old_st == "MERGED":
                 raise RuntimeError(f"单据 #{args.id} 已完成合入，不能直接驳回。")
+            if old_st == "SUPERSEDED":
+                raise RuntimeError(f"单据 #{args.id} 已被更新的提交取代 (SUPERSEDED)，不能驳回过期旧单。")
             if old_st in ("MERGING", "VERIFYING"):
                 raise RuntimeError(
                     f"单据 #{args.id} 正处于 {old_st} 阶段，禁止直接驳回以免主树残留合入提交；请先执行 finish-verify --passed 0 触发 git reset --keep 回滚。"
@@ -1829,6 +1856,8 @@ def cmd_human_gate(args: argparse.Namespace, action: str) -> dict[str, Any]:
         elif action == "requeue":
             if old_st == "MERGED":
                 raise RuntimeError(f"单据 #{args.id} 已合入，无需重新入队。")
+            if old_st == "SUPERSEDED":
+                raise RuntimeError(f"单据 #{args.id} 已被更新的提交取代 (SUPERSEDED)，不能将过期旧单重新入队。")
             if old_st in ("MERGING", "VERIFYING"):
                 raise RuntimeError(
                     f"单据 #{args.id} 正处于 {old_st} 阶段，禁止直接重新入队以免主树残留合入提交；请先执行 finish-verify --passed 0 回滚主树。"
@@ -1877,6 +1906,8 @@ def cmd_rework(args: argparse.Namespace) -> dict[str, Any]:
     fb = (args.feedback or "").strip()
     if not target_br or not fb:
         raise RuntimeError("下发返工单须提供目标开发分支名 (--branch) 与具体返工说明 (--feedback)。")
+    if target_br == "(detached)":
+        raise RuntimeError("不能向游离 HEAD 状态的工作树下发返工单，请先切换到具体开发分支。")
 
     worktrees = list_git_worktrees(args.cwd)
     wt = next((w for w in worktrees if w.get("branch") == target_br), None)
@@ -2038,8 +2069,11 @@ def cmd_config(args: argparse.Namespace) -> dict[str, Any]:
     try:
         conn.execute("BEGIN IMMEDIATE")
         updates: dict[str, str] = {}
-        if args.target_branch:
-            updates["target_branch"] = args.target_branch.strip()
+        if args.target_branch is not None:
+            new_target = args.target_branch.strip()
+            if not new_target:
+                raise RuntimeError("target_branch 不能为空。")
+            updates["target_branch"] = new_target
         if args.verify_cmd is not None:
             updates["verify_cmd"] = args.verify_cmd.strip()
         if args.max_rounds is not None:
@@ -2049,12 +2083,47 @@ def cmd_config(args: argparse.Namespace) -> dict[str, Any]:
         if args.blocked_globs is not None:
             globs = [g.strip() for g in args.blocked_globs.split(",") if g.strip()]
             updates["blocked_globs"] = json.dumps(globs, ensure_ascii=False)
+        if args.todo_auto is not None:
+            low = str(args.todo_auto).strip().lower()
+            if low in ("1", "true", "on", "yes"):
+                updates["todo_auto_dispatch"] = "1"
+            elif low in ("0", "false", "off", "no"):
+                updates["todo_auto_dispatch"] = "0"
+            else:
+                raise RuntimeError(f"todo_auto_dispatch 仅支持 on/off/true/false/1/0，收到: {args.todo_auto}")
+        if args.todo_cooldown is not None:
+            cd = int(args.todo_cooldown)
+            if cd < 0:
+                raise RuntimeError("todo_cooldown_sec 必须为 >= 0 的整数。")
+            updates["todo_cooldown_sec"] = str(cd)
+        if args.todo_file is not None:
+            tf = args.todo_file.strip()
+            if not tf:
+                raise RuntimeError("todo_file 路径不能为空。")
+            tb = _load_todo_board()
+            tb.resolve_todo_file_path(paths["toplevel"], tf)
+            updates["todo_file"] = tb._norm_rel_todo_file(tf)
+        if args.stale_lock_ttl is not None:
+            ttl = int(args.stale_lock_ttl)
+            if ttl < 1:
+                raise RuntimeError("stale_lock_ttl_sec 必须为 >= 1 的正整数。")
+            updates["stale_lock_ttl_sec"] = str(ttl)
         if updates:
             set_meta(conn, updates)
+            if "target_branch" in updates:
+                conn.execute(
+                    "UPDATE peers SET role = CASE WHEN branch = ? THEN 'main' ELSE 'dev' END",
+                    (updates["target_branch"],),
+                )
             log_event(conn, None, "human", "config_update", None, None, json.dumps(updates, ensure_ascii=False))
         meta = get_meta(conn)
         conn.execute("COMMIT")
         sync_policy_file(paths["policy_path"], meta)
+        if "todo_file" in updates:
+            try:
+                _load_todo_board().ensure_todo_excluded(paths["common_dir"], meta["todo_file"])
+            except Exception:
+                pass
         return {"ok": True, "meta": meta}
     finally:
         conn.close()
@@ -2191,6 +2260,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp_cfg.add_argument("--max-rounds", type=int, default=None)
     sp_cfg.add_argument("--blocked-globs", default=None)
     sp_cfg.add_argument("--merge-strategy", choices=["ff-first", "no-ff", "ff-only"], default=None)
+    sp_cfg.add_argument("--todo-auto", default=None)
+    sp_cfg.add_argument("--todo-cooldown", type=int, default=None)
+    sp_cfg.add_argument("--todo-file", default=None)
+    sp_cfg.add_argument("--stale-lock-ttl", type=int, default=None)
 
     sp_cw = sub.add_parser("consume-wakes", help="原子消费待处理的跨进程唤醒信号")
     _add_common_flags(sp_cw)

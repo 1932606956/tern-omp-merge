@@ -71,7 +71,9 @@ def _pre_replace_hook(todo_path: Path) -> None:
 
 
 def _norm_rel_todo_file(todo_file: str) -> str:
-    cleaned = mq._norm_rel_path(todo_file or mq.DEFAULT_TODO_FILE)
+    if todo_file is None or not str(todo_file).strip():
+        raise RuntimeError("todo_file 路径不能为空。")
+    cleaned = mq._norm_rel_path(todo_file)
     if not cleaned:
         raise RuntimeError("todo_file 路径不能为空。")
     return cleaned
@@ -79,15 +81,22 @@ def _norm_rel_todo_file(todo_file: str) -> str:
 
 def resolve_todo_file_path(main_toplevel: str, todo_file: str) -> Path:
     """将 todo_file 解析为主工作树内的安全绝对路径，禁止路径穿越。"""
-    rel = _norm_rel_todo_file(todo_file)
-    if os.path.isabs(todo_file) or re.match(r"^[A-Za-z]:", todo_file):
+    raw = str(todo_file or "").strip()
+    if not raw:
+        raise RuntimeError("todo_file 路径不能为空。")
+    if os.path.isabs(raw) or raw.startswith(("/", "\\")) or re.match(r"^[A-Za-z]:", raw):
         raise RuntimeError(f"todo_file 必须为相对主工作树的路径，不允许绝对路径: {todo_file}")
+    rel = _norm_rel_todo_file(raw)
+    if ".." in [seg for seg in rel.split("/") if seg]:
+        raise RuntimeError(f"todo_file 禁止包含路径穿越段 '..': {todo_file}")
     root = Path(main_toplevel).resolve()
     target = (root / rel).resolve()
     try:
         target.relative_to(root)
     except ValueError as exc:
         raise RuntimeError(f"todo_file 越界主工作树根目录: {todo_file}") from exc
+    if target == root:
+        raise RuntimeError(f"todo_file 必须指向主工作树内的具体文件: {todo_file}")
     return target
 
 

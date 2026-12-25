@@ -465,6 +465,321 @@ class MergeQueueCliTests(unittest.TestCase):
         finally:
             c2.close()
 
+    def test_unsafe_rollback_blocks_reset_and_pauses_queue(self) -> None:
+        st_init = run_cli(self.main_wt, "init", "--verify-cmd", "echo verify")
+        db_path = st_init["db_path"]
+
+        # Scenario 1: dirty tracked change in main worktree during VERIFYING
+        (self.agent_a_wt / "dirty_rb.cpp").write_text("int d() { return 1; }\n", encoding="utf-8")
+        run_git(self.agent_a_wt, "add", "dirty_rb.cpp")
+        run_git(self.agent_a_wt, "commit", "-m", "feat: dirty rollback")
+
+        now_ts = int(time.time() * 1000)
+        conn = sqlite3.connect(db_path)
+        try:
+            cur = conn.execute(
+                "INSERT INTO todo_tasks(title, body, status, source_column, assigned_branch, assigned_worktree, origin, created_at, updated_at, completed_at) "
+                "VALUES('dirty rollback task', '', 'IN_PROGRESS', 'todo', 'feat/agent-a', ?, 'board', ?, ?, 0)",
+                (str(self.agent_a_wt), now_ts, now_ts),
+            )
+            task1_id = int(cur.lastrowid)
+            conn.commit()
+        finally:
+            conn.close()
+
+        sub1 = run_cli(self.agent_a_wt, "submit", "--summary", "dirty rollback test")
+        mr1 = sub1["request"]["id"]
+        run_cli(self.main_wt, "claim")
+        run_cli(self.main_wt, "verdict", "--id", str(mr1), "--verdict", "approved")
+        run_cli(self.main_wt, "begin-merge", "--id", str(mr1))
+        merged_head_1 = run_git(self.main_wt, "rev-parse", "HEAD")
+
+        # Introduce dirty tracked edit on main worktree during verification
+        (self.main_wt / "app.cpp").write_text("int main() { return 99; }\n", encoding="utf-8")
+
+        fv1 = run_cli(self.main_wt, "finish-verify", "--id", str(mr1), "--passed", "0", "--log", "build fail dirty")
+        self.assertEqual(fv1["request"]["status"], "BLOCKED_HUMAN")
+        self.assertIn("未执行自动 reset", fv1["rollback_note"])
+        # Main HEAD must NOT be reset and dirty edit must remain intact
+        self.assertEqual(run_git(self.main_wt, "rev-parse", "HEAD"), merged_head_1)
+        self.assertIn("return 99;", (self.main_wt / "app.cpp").read_text(encoding="utf-8"))
+
+        st1 = run_cli(self.main_wt, "status")
+        self.assertTrue(st1["meta"]["paused"])
+        self.assertIn(f"#{mr1}", st1["meta"]["pause_reason"])
+        conn = sqlite3.connect(db_path)
+        try:
+            t1_status = conn.execute("SELECT status FROM todo_tasks WHERE id = ?", (task1_id,)).fetchone()[0]
+            self.assertEqual(t1_status, "BLOCKED")
+        finally:
+            conn.close()
+
+        # Clean main worktree & resume queue for Scenario 2
+        run_git(self.main_wt, "checkout", "--", "app.cpp")
+        run_cli(self.main_wt, "resume")
+
+        # Scenario 2: extra commit on main worktree during VERIFYING
+        (self.agent_b_wt / "extra_commit_rb.cpp").write_text("int e() { return 2; }\n", encoding="utf-8")
+        run_git(self.agent_b_wt, "add", "extra_commit_rb.cpp")
+        run_git(self.agent_b_wt, "commit", "-m", "feat: extra commit rollback")
+
+        conn = sqlite3.connect(db_path)
+        try:
+            cur = conn.execute(
+                "INSERT INTO todo_tasks(title, body, status, source_column, assigned_branch, assigned_worktree, origin, created_at, updated_at, completed_at) "
+                "VALUES('extra commit task', '', 'IN_PROGRESS', 'todo', 'feat/agent-b', ?, 'board', ?, ?, 0)",
+                (str(self.agent_b_wt), now_ts, now_ts),
+            )
+            task2_id = int(cur.lastrowid)
+            conn.commit()
+        finally:
+            conn.close()
+
+        sub2 = run_cli(self.agent_b_wt, "submit", "--summary", "extra commit test")
+        mr2 = sub2["request"]["id"]
+        run_cli(self.main_wt, "claim")
+        run_cli(self.main_wt, "verdict", "--id", str(mr2), "--verdict", "approved")
+        run_cli(self.main_wt, "begin-merge", "--id", str(mr2))
+
+        # Add an extra commit on main during verification
+        (self.main_wt / "manual_hotfix.cpp").write_text("int hotfix() { return 1; }\n", encoding="utf-8")
+        run_git(self.main_wt, "add", "manual_hotfix.cpp")
+        run_git(self.main_wt, "commit", "-m", "manual hotfix during verify")
+        extra_head_2 = run_git(self.main_wt, "rev-parse", "HEAD")
+
+        fv2 = run_cli(self.main_wt, "finish-verify", "--id", str(mr2), "--passed", "0", "--log", "build fail extra commit")
+        self.assertEqual(fv2["request"]["status"], "BLOCKED_HUMAN")
+        self.assertIn("未执行自动 reset", fv2["rollback_note"])
+        self.assertEqual(run_git(self.main_wt, "rev-parse", "HEAD"), extra_head_2)
+
+        st2 = run_cli(self.main_wt, "status")
+        self.assertTrue(st2["meta"]["paused"])
+        self.assertIn(f"#{mr2}", st2["meta"]["pause_reason"])
+        conn = sqlite3.connect(db_path)
+        try:
+            t2_status = conn.execute("SELECT status FROM todo_tasks WHERE id = ?", (task2_id,)).fetchone()[0]
+            self.assertEqual(t2_status, "BLOCKED")
+        finally:
+            conn.close()
+
+    def test_merge_strategies_ff_only_no_ff_conflict_abort_and_no_verify(self) -> None:
+        run_cli(self.main_wt, "init", "--verify-cmd", "", "--merge-strategy", "ff-only")
+
+        # Advance main so feat/agent-a cannot fast-forward
+        (self.main_wt / "main_only.cpp").write_text("int m() { return 1; }\n", encoding="utf-8")
+        run_git(self.main_wt, "add", "main_only.cpp")
+        run_git(self.main_wt, "commit", "-m", "main diverge")
+        main_sha_before = run_git(self.main_wt, "rev-parse", "HEAD")
+
+        (self.agent_a_wt / "a_feat.cpp").write_text("int a() { return 1; }\n", encoding="utf-8")
+        run_git(self.agent_a_wt, "add", "a_feat.cpp")
+        run_git(self.agent_a_wt, "commit", "-m", "feat: a")
+        mr1 = run_cli(self.agent_a_wt, "submit", "--summary", "non-ff")["request"]["id"]
+        run_cli(self.main_wt, "claim")
+        run_cli(self.main_wt, "verdict", "--id", str(mr1), "--verdict", "approved")
+
+        # 1) ff-only non-fast-forward fails cleanly without damaging main worktree
+        bm1 = run_cli(self.main_wt, "begin-merge", "--id", str(mr1), expect_ok=False)
+        self.assertFalse(bm1["ok"])
+        self.assertEqual(bm1["request"]["status"], "CHANGES_REQUESTED")
+        self.assertEqual(run_git(self.main_wt, "rev-parse", "HEAD"), main_sha_before)
+        self.assertEqual(run_git(self.main_wt, "status", "--porcelain"), "")
+
+        # 2) Switch to no-ff + --finalize-if-no-verify -> two-parent merge commit straight to MERGED
+        run_cli(self.main_wt, "config", "--merge-strategy", "no-ff")
+        run_cli(self.main_wt, "requeue", "--id", str(mr1))
+        run_cli(self.main_wt, "claim")
+        run_cli(self.main_wt, "verdict", "--id", str(mr1), "--verdict", "approved")
+        bm2 = run_cli(self.main_wt, "begin-merge", "--id", str(mr1), "--finalize-if-no-verify")
+        self.assertTrue(bm2["ok"])
+        self.assertEqual(bm2["request"]["status"], "MERGED")
+        parents_line = run_git(self.main_wt, "rev-list", "--parents", "-n", "1", "HEAD")
+        self.assertEqual(len(parents_line.split()), 3)  # commit + 2 parents
+
+        # 3) Local merge conflict during begin-merge triggers git merge --abort and leaves main clean
+        (self.agent_b_wt / "app.cpp").write_text("int main() { return 42; }\n", encoding="utf-8")
+        run_git(self.agent_b_wt, "add", "app.cpp")
+        run_git(self.agent_b_wt, "commit", "-m", "feat: agent b edit app.cpp")
+        mr2 = run_cli(self.agent_b_wt, "submit", "--summary", "edit app.cpp")["request"]["id"]
+        run_cli(self.main_wt, "claim")
+        run_cli(self.main_wt, "verdict", "--id", str(mr2), "--verdict", "approved")
+
+        # Create conflicting commit on main AFTER claim/verdict so conflict happens during begin-merge
+        (self.main_wt / "app.cpp").write_text("int main() { return 777; }\n", encoding="utf-8")
+        run_git(self.main_wt, "add", "app.cpp")
+        run_git(self.main_wt, "commit", "-m", "main conflicting edit")
+        main_sha_conflict = run_git(self.main_wt, "rev-parse", "HEAD")
+
+        bm3 = run_cli(self.main_wt, "begin-merge", "--id", str(mr2), expect_ok=False)
+        self.assertFalse(bm3["ok"])
+        self.assertEqual(bm3["request"]["status"], "CHANGES_REQUESTED")
+        self.assertEqual(run_git(self.main_wt, "rev-parse", "HEAD"), main_sha_conflict)
+        self.assertEqual(run_git(self.main_wt, "status", "--porcelain"), "")
+        self.assertFalse((self.main_wt / ".git" / "MERGE_HEAD").exists())
+
+    def test_reconcile_merging_and_verifying_stale_locks_sync_todo_blocked(self) -> None:
+        import merge_queue_cli as mq
+
+        st_init = run_cli(self.main_wt, "init")
+        db_path = st_init["db_path"]
+
+        dead_pid = 99999999
+        self.assertFalse(mq.is_pid_alive(dead_pid))
+
+        now_ts = int(time.time() * 1000)
+        expired_ts = now_ts - 1810 * 1000
+        sha_main = run_git(self.main_wt, "rev-parse", "HEAD")
+
+        cases = [
+            ("MERGING", dead_pid, now_ts, "feat/m-dead"),
+            ("MERGING", None, expired_ts, "feat/m-ttl"),
+            ("VERIFYING", dead_pid, now_ts, "feat/v-dead"),
+            ("VERIFYING", None, expired_ts, "feat/v-ttl"),
+        ]
+
+        mr_ids: list[int] = []
+        task_ids: list[int] = []
+        conn = sqlite3.connect(db_path)
+        try:
+            for st_name, pid_val, upd_ts, br in cases:
+                cur_t = conn.execute(
+                    "INSERT INTO todo_tasks(title, body, status, source_column, assigned_branch, assigned_worktree, origin, board_dirty, created_at, updated_at, completed_at) "
+                    "VALUES(?, '', 'IN_REVIEW', 'todo', ?, ?, 'board', 0, ?, ?, 0)",
+                    (f"task {br}", br, str(self.agent_a_wt), now_ts, now_ts),
+                )
+                tid = int(cur_t.lastrowid)
+                cur_m = conn.execute(
+                    "INSERT INTO merge_requests(source_branch, source_worktree, target_branch, head_sha, base_sha, status, round, max_rounds, todo_task_id, claimed_by_pid, created_at, updated_at) "
+                    "VALUES(?, ?, 'main', ?, ?, ?, 1, 3, ?, ?, ?, ?)",
+                    (br, str(self.agent_a_wt), sha_main, sha_main, st_name, tid, pid_val, upd_ts, upd_ts),
+                )
+                mid = int(cur_m.lastrowid)
+                conn.execute("UPDATE todo_tasks SET merge_request_id = ? WHERE id = ?", (mid, tid))
+                mr_ids.append(mid)
+                task_ids.append(tid)
+            conn.commit()
+        finally:
+            conn.close()
+
+        # Trigger reconcile_stale_locks via status
+        st = run_cli(self.main_wt, "status")
+        by_id = {r["id"]: r for r in st["requests"]}
+        for mid in mr_ids:
+            self.assertEqual(by_id[mid]["status"], "BLOCKED_HUMAN")
+            self.assertIsNone(by_id[mid]["claimed_by_pid"])
+
+        conn = sqlite3.connect(db_path)
+        try:
+            for tid in task_ids:
+                row = conn.execute("SELECT status, board_dirty FROM todo_tasks WHERE id = ?", (tid,)).fetchone()
+                self.assertEqual(row, ("BLOCKED", 1))
+        finally:
+            conn.close()
+
+    def test_alignment_guards_rework_detached_claim_wakes_offline_pid_config_and_non_git_status(self) -> None:
+        st_init = run_cli(self.main_wt, "init")
+        db_path = st_init["db_path"]
+
+        # 1) Non-git directory status returns ok=False, is_git=False
+        non_git_dir = Path(self._tmp.name) / "plain_folder"
+        non_git_dir.mkdir()
+        ng = run_cli(non_git_dir, "status", expect_ok=False)
+        self.assertFalse(ng["ok"])
+        self.assertFalse(ng["is_git"])
+        self.assertFalse(ng["initialized"])
+
+        # 2) cmd_rework rejects "(detached)" branch
+        det_wt = Path(self._tmp.name) / "app_core-detached"
+        run_git(self.main_wt, "worktree", "add", "--detach", str(det_wt), "main")
+        bad_rw = run_cli(self.main_wt, "rework", "--branch", "(detached)", "--feedback", "fix it", expect_ok=False)
+        self.assertFalse(bad_rw["ok"])
+        self.assertIn("游离", bad_rw["error"])
+
+        # 3) cmd_claim clears unconsumed main wake_signals on successful claim
+        (self.agent_a_wt / "wake_test.cpp").write_text("int w() { return 1; }\n", encoding="utf-8")
+        run_git(self.agent_a_wt, "add", "wake_test.cpp")
+        run_git(self.agent_a_wt, "commit", "-m", "feat: wake test")
+        run_cli(self.agent_a_wt, "submit", "--summary", "wake check")
+
+        conn = sqlite3.connect(db_path)
+        try:
+            before_wakes = conn.execute(
+                "SELECT COUNT(*) FROM wake_signals WHERE target_role = 'main' AND consumed_at IS NULL"
+            ).fetchone()[0]
+            self.assertGreaterEqual(before_wakes, 1)
+        finally:
+            conn.close()
+
+        cl = run_cli(self.main_wt, "claim")
+        self.assertTrue(cl["claimed"])
+        conn = sqlite3.connect(db_path)
+        try:
+            after_wakes = conn.execute(
+                "SELECT COUNT(*) FROM wake_signals WHERE target_role = 'main' AND consumed_at IS NULL"
+            ).fetchone()[0]
+            self.assertEqual(after_wakes, 0)
+        finally:
+            conn.close()
+
+        # 4) cmd_heartbeat --state offline with mismatched --pid does NOT clear active omp_pid
+        my_pid = os.getpid()
+        other_pid = my_pid + 12345
+        run_cli(self.agent_a_wt, "heartbeat", "--pid", str(my_pid), "--state", "idle")
+        run_cli(self.agent_a_wt, "heartbeat", "--pid", str(other_pid), "--state", "offline")
+        st_still_on = run_cli(self.main_wt, "status")
+        peer_a = next(p for p in st_still_on["peers"] if p["branch"] == "feat/agent-a")
+        self.assertEqual(peer_a["omp_pid"], my_pid)
+        self.assertTrue(peer_a["online"])
+        self.assertEqual(peer_a["agent_state"], "idle")
+
+        # Matching --pid clears omp_pid
+        run_cli(self.agent_a_wt, "heartbeat", "--pid", str(my_pid), "--state", "offline")
+        st_off = run_cli(self.main_wt, "status")
+        peer_a2 = next(p for p in st_off["peers"] if p["branch"] == "feat/agent-a")
+        self.assertIsNone(peer_a2["omp_pid"])
+        self.assertEqual(peer_a2["agent_state"], "offline")
+
+        # 5) cmd_config supports --todo-auto, --todo-cooldown, --todo-file, --stale-lock-ttl, and refreshes peers.role
+        run_cli(self.main_wt, "heartbeat", "--pid", str(my_pid), "--state", "idle")
+        run_cli(self.agent_b_wt, "heartbeat", "--pid", str(my_pid), "--state", "idle")
+
+        # Reject empty or path-traversal --todo-file
+        for bad_tf in ("", "   ", "../evil.md", "sub/../../evil.md", "/abs.md"):
+            bad_cfg = run_cli(self.main_wt, "config", f"--todo-file={bad_tf}", expect_ok=False)
+            self.assertFalse(bad_cfg["ok"])
+
+        cfg_ok = run_cli(
+            self.main_wt,
+            "config",
+            "--todo-auto",
+            "on",
+            "--todo-cooldown",
+            "45",
+            "--todo-file",
+            "docs/BOARD.md",
+            "--stale-lock-ttl",
+            "600",
+            "--target-branch",
+            "feat/agent-b",
+        )
+        meta = cfg_ok["meta"]
+        self.assertTrue(meta["todo_auto_dispatch"])
+        self.assertEqual(meta["todo_cooldown_sec"], 45)
+        self.assertEqual(meta["todo_file"], "docs/BOARD.md")
+        self.assertEqual(meta["stale_lock_ttl_sec"], 600)
+        self.assertEqual(meta["target_branch"], "feat/agent-b")
+
+        conn = sqlite3.connect(db_path)
+        try:
+            roles = {
+                r[0]: r[1]
+                for r in conn.execute("SELECT branch, role FROM peers WHERE branch IN ('main', 'feat/agent-b')").fetchall()
+            }
+            self.assertEqual(roles["main"], "dev")
+            self.assertEqual(roles["feat/agent-b"], "main")
+        finally:
+            conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

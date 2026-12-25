@@ -609,6 +609,170 @@ class TodoBoardTests(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_bug_regressions_superseded_rejected_same_sha_leading_dash_and_unicode_spaces(self) -> None:
+        self._register_online_idle(self.agent_a_wt)
+        self._register_online_idle(self.agent_b_wt)
+        run_cli(self.main_wt, "todo", "sync", "--init-board")
+
+        # 1) --title=--leading-dash and --body=-fix via --opt=val syntax
+        dash_task = run_cli(
+            self.main_wt,
+            "todo",
+            "add",
+            "--title=--leading-dash",
+            "--body=-fix",
+        )
+        self.assertEqual(dash_task["task"]["title"], "--leading-dash")
+        self.assertEqual(dash_task["task"]["body"], "-fix")
+        md_dash = self.todo_path.read_text(encoding="utf-8")
+        self.assertIn(f"- [ ] --leading-dash [T{dash_task['task']['id']}]", md_dash)
+        self.assertIn("  -fix", md_dash)
+
+        # 2) Assign a task to feat/a -> submit -> changes_requested -> same SHA duplicate=True -> rework resubmit sets board_dirty=1 + SUPERSEDED guard
+        task_a = run_cli(
+            self.main_wt,
+            "todo",
+            "add",
+            "--title=回归验证任务A",
+            "--branch=feat/a",
+            "--assign",
+        )["task"]
+        tid_a = task_a["id"]
+
+        (self.agent_a_wt / "reg_a.cpp").write_text("int a() { return 1; }\n", encoding="utf-8")
+        run_git(self.agent_a_wt, "add", "reg_a.cpp")
+        run_git(self.agent_a_wt, "commit", "-m", "feat: reg a r1")
+        sub1 = run_cli(self.agent_a_wt, "submit", "--summary", "r1")
+        mr1 = sub1["request"]["id"]
+        self.assertFalse(sub1["duplicate"])
+
+        run_cli(self.main_wt, "claim")
+        run_cli(self.main_wt, "verdict", "--id", str(mr1), "--verdict", "changes_requested", "--feedback", "need fix")
+        # Flush board on main so board_dirty resets to 0
+        run_cli(self.main_wt, "todo", "sync")
+        todo_before_resubmit = self.todo_path.read_text(encoding="utf-8")
+
+        # Same SHA resubmit while CHANGES_REQUESTED must return duplicate=True and not increment round
+        dup = run_cli(self.agent_a_wt, "submit", "--summary", "same sha retry")
+        self.assertTrue(dup["duplicate"])
+        self.assertEqual(dup["request"]["id"], mr1)
+        self.assertEqual(dup["request"]["round"], 1)
+
+        # New commit on feat/a -> supersedes mr1, links mr2, sets board_dirty=1 WITHOUT touching TODO.md
+        (self.agent_a_wt / "reg_a.cpp").write_text("int a() { return 2; }\n", encoding="utf-8")
+        run_git(self.agent_a_wt, "add", "reg_a.cpp")
+        run_git(self.agent_a_wt, "commit", "-m", "feat: reg a r2")
+        sub2 = run_cli(self.agent_a_wt, "submit", "--summary", "r2")
+        mr2 = sub2["request"]["id"]
+        self.assertFalse(sub2["duplicate"])
+        self.assertEqual(sub2["request"]["round"], 2)
+        self.assertEqual(self.todo_path.read_text(encoding="utf-8"), todo_before_resubmit)
+
+        conn = sqlite3.connect(self.db_path)
+        try:
+            row_a = conn.execute(
+                "SELECT merge_request_id, board_dirty FROM todo_tasks WHERE id = ?",
+                (tid_a,),
+            ).fetchone()
+            self.assertEqual(row_a, (mr2, 1))
+            mr1_st = conn.execute("SELECT status FROM merge_requests WHERE id = ?", (mr1,)).fetchone()[0]
+            self.assertEqual(mr1_st, "SUPERSEDED")
+        finally:
+            conn.close()
+
+        # SUPERSEDED must block both reject and requeue
+        rej_sup = run_cli(self.main_wt, "reject", "--id", str(mr1), expect_ok=False)
+        self.assertFalse(rej_sup["ok"])
+        self.assertIn("SUPERSEDED", rej_sup["error"])
+
+        req_sup = run_cli(self.main_wt, "requeue", "--id", str(mr1), expect_ok=False)
+        self.assertFalse(req_sup["ok"])
+        self.assertIn("SUPERSEDED", req_sup["error"])
+
+        # Ensure mr1 stayed SUPERSEDED and task_a was untouched
+        conn = sqlite3.connect(self.db_path)
+        try:
+            self.assertEqual(conn.execute("SELECT status FROM merge_requests WHERE id = ?", (mr1,)).fetchone()[0], "SUPERSEDED")
+            self.assertEqual(conn.execute("SELECT status FROM todo_tasks WHERE id = ?", (tid_a,)).fetchone()[0], "IN_PROGRESS")
+        finally:
+            conn.close()
+
+        # 3) REJECTED todo_task must NOT be resurrected when its MR is requeued
+        task_b = run_cli(
+            self.main_wt,
+            "todo",
+            "add",
+            "--title=驳回防复活任务B",
+            "--branch=feat/b",
+            "--assign",
+        )["task"]
+        tid_b = task_b["id"]
+
+        (self.agent_b_wt / "reg_b.cpp").write_text("int b() { return 1; }\n", encoding="utf-8")
+        run_git(self.agent_b_wt, "add", "reg_b.cpp")
+        run_git(self.agent_b_wt, "commit", "-m", "feat: reg b")
+        mr_b = run_cli(self.agent_b_wt, "submit", "--summary", "b1")["request"]["id"]
+
+        run_cli(self.main_wt, "reject", "--id", str(mr_b), "--note", "方案废弃")
+        conn = sqlite3.connect(self.db_path)
+        try:
+            self.assertEqual(conn.execute("SELECT status FROM todo_tasks WHERE id = ?", (tid_b,)).fetchone()[0], "REJECTED")
+        finally:
+            conn.close()
+
+        # Requeue the rejected MR -> MR becomes QUEUED, but REJECTED task MUST stay REJECTED
+        run_cli(self.main_wt, "requeue", "--id", str(mr_b), "--note", "仅重审代码")
+        conn = sqlite3.connect(self.db_path)
+        try:
+            self.assertEqual(conn.execute("SELECT status FROM todo_tasks WHERE id = ?", (tid_b,)).fetchone()[0], "REJECTED")
+        finally:
+            conn.close()
+
+        # 4) Worktrees with spaces + Chinese directory names pass full todo CLI flow
+        uni_root = Path(self._tmp.name) / "中文 空间 仓库"
+        uni_main = uni_root / "主分支 工作树"
+        uni_dev = uni_root / "开发 工作树 一号"
+        uni_main.mkdir(parents=True)
+        run_git(uni_main, "init", "-b", "main")
+        run_git(uni_main, "config", "user.name", "Test Engineer")
+        run_git(uni_main, "config", "user.email", "engineer@example.com")
+        run_git(uni_main, "config", "core.autocrlf", "false")
+        (uni_main / "main.cpp").write_text("int main() { return 0; }\n", encoding="utf-8")
+        run_git(uni_main, "add", "main.cpp")
+        run_git(uni_main, "commit", "-m", "init unicode repo")
+        run_git(uni_main, "worktree", "add", "-b", "feat/中文分支", str(uni_dev), "main")
+
+        run_cli(uni_main, "init")
+        run_cli(uni_dev, "heartbeat", "--pid", str(os.getpid()), "--state", "idle")
+        run_cli(uni_main, "todo", "sync", "--init-board")
+        u_add = run_cli(
+            uni_main,
+            "todo",
+            "add",
+            "--title=中文目录任务",
+            "--body=支持空格与中文路径",
+            "--branch=feat/中文分支",
+            "--assign",
+        )
+        u_tid = u_add["task"]["id"]
+        self.assertEqual(u_add["task"]["status"], "IN_PROGRESS")
+
+        u_st = run_cli(uni_main, "todo", "status")
+        self.assertTrue(u_st["ok"])
+        self.assertEqual(u_st["counts"]["in_progress"], 1)
+
+        (uni_dev / "模块.cpp").write_text("int mod() { return 1; }\n", encoding="utf-8")
+        run_git(uni_dev, "add", "模块.cpp")
+        run_git(uni_dev, "commit", "-m", "feat: unicode path module")
+        u_mr = run_cli(uni_dev, "submit", "--summary=中文提交")["request"]["id"]
+
+        run_cli(uni_main, "claim")
+        run_cli(uni_main, "verdict", "--id", str(u_mr), "--verdict", "approved")
+        u_bm = run_cli(uni_main, "begin-merge", "--id", str(u_mr), "--finalize-if-no-verify")
+        self.assertEqual(u_bm["request"]["status"], "MERGED")
+        uni_md = (uni_main / "TODO.md").read_text(encoding="utf-8")
+        self.assertIn(f"- [x] 中文目录任务 [T{u_tid} @feat/中文分支 #MR{u_mr}]", uni_md)
+
 
 if __name__ == "__main__":
     unittest.main()
