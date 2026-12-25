@@ -4,7 +4,11 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-export const SCHEMA_VERSION = "1";
+export const SCHEMA_VERSION = "2";
+export const EMPTY_TREE_OID = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+export const DEFAULT_TODO_FILE = "TODO.md";
+export const DEFAULT_TODO_COOLDOWN_SEC = 20;
+export const DEFAULT_STALE_LOCK_TTL_SEC = 1800;
 export const DEFAULT_BLOCKED_GLOBS = [
 	"*security*",
 	"*secrets*",
@@ -12,6 +16,13 @@ export const DEFAULT_BLOCKED_GLOBS = [
 	"*safety*",
 	"*interlock*",
 ];
+export const DEFAULT_TODO_COLUMN_ALIASES: Record<string, string[]> = {
+	todo: ["待做", "待办", "todo", "to do", "ready"],
+	in_progress: ["进行中", "处理中", "in progress", "doing"],
+	in_review: ["审校中", "待审校", "审核中", "in review", "review"],
+	done: ["已完成", "完成", "done", "completed"],
+};
+const TERMINAL_STATUSES: ReadonlyArray<MergeStatus> = ["MERGED", "SUPERSEDED", "REJECTED"];
 
 export type MergeStatus =
 	| "QUEUED"
@@ -42,7 +53,25 @@ export interface QueueMeta {
 	max_rounds: number;
 	blocked_globs: string[];
 	merge_strategy: "ff-first" | "no-ff" | "ff-only";
+	todo_auto_dispatch: boolean;
+	todo_cooldown_sec: number;
+	todo_file: string;
+	todo_columns: Record<string, string[]>;
+	stale_lock_ttl_sec: number;
 	updated_at: number;
+}
+
+export interface QueueConfigPatch {
+	target_branch?: string;
+	verify_cmd?: string;
+	max_rounds?: number;
+	blocked_globs?: string[];
+	merge_strategy?: "ff-first" | "no-ff" | "ff-only";
+	todo_auto_dispatch?: boolean;
+	todo_cooldown_sec?: number;
+	todo_file?: string;
+	todo_columns?: Record<string, string[]>;
+	stale_lock_ttl_sec?: number;
 }
 
 export interface MergeRequestRecord {
@@ -67,10 +96,112 @@ export interface MergeRequestRecord {
 	merged_sha: string;
 	human_override: boolean;
 	claimed_by_pid: number | null;
+	todo_task_id: number | null;
 	diff_cmd: string;
 	diff_review?: ReviewPlan;
 	created_at: number;
 	updated_at: number;
+}
+
+export interface TodoTaskRecord {
+	id: number;
+	title: string;
+	body: string;
+	status: string;
+	source_column: string;
+	assigned_branch: string;
+	assigned_worktree: string;
+	merge_request_id: number | null;
+	card_fingerprint: string;
+	origin: string;
+	note: string;
+	board_dirty: boolean;
+	created_at: number;
+	updated_at: number;
+	completed_at: number;
+}
+
+export interface TodoUntrackedCard {
+	line_no: number;
+	title: string;
+	body: string;
+	column: string;
+	fingerprint: string;
+}
+
+export interface TodoEligibleWorktree {
+	branch: string;
+	worktree_path: string;
+	omp_pid: number | null;
+}
+
+export interface TodoStatusResult {
+	ok: boolean;
+	initialized: boolean;
+	exists: boolean;
+	todo_file: string;
+	tracked_warning: string;
+	auto_dispatch: boolean;
+	cooldown_sec: number;
+	counts: {
+		pending: number;
+		in_progress: number;
+		in_review: number;
+		blocked: number;
+		done: number;
+		untracked: number;
+	};
+	tasks: TodoTaskRecord[];
+	untracked_cards: TodoUntrackedCard[];
+	eligible_worktrees: TodoEligibleWorktree[];
+	peers: Array<Record<string, any>>;
+	board_columns: Array<{ heading: string; role: string | null; line_no: number; card_count: number }>;
+}
+
+export interface TodoSyncResult extends TodoStatusResult {
+	sync: {
+		created: boolean;
+		updated_cards: number;
+		human_done: number[];
+		human_deleted: number[];
+	};
+}
+
+export interface TodoAddResult {
+	ok: boolean;
+	task: TodoTaskRecord;
+	dev_omp_pid: number | null;
+	wake_prompt?: string;
+}
+
+export interface TodoAssignResult {
+	ok: boolean;
+	task: TodoTaskRecord;
+	dev_omp_pid: number | null;
+	wake_prompt?: string;
+}
+
+export interface TodoUnbindResult {
+	ok: boolean;
+	task: TodoTaskRecord;
+}
+
+export interface TodoAutoResult {
+	ok: boolean;
+	auto_dispatch: boolean;
+	cooldown_sec: number;
+	meta: QueueMeta;
+}
+
+export interface PollWakeResult {
+	shouldWake: boolean;
+	role?: "main" | "dev";
+	branch?: string;
+	prompt?: string;
+	kind?: "merge" | "rework" | "task_assigned" | "todo_dispatch";
+	signalId?: number;
+	signalIds?: number[];
+	todoSyncWarning?: string;
 }
 
 export function normPath(p: string): string {
@@ -434,11 +565,92 @@ export function checkMergeConflict(cwd: string, targetRef: string, headSha: stri
 	return { status: "conflict", files };
 }
 
+function normRelPath(p: string): string {
+	let raw = String(p ?? "").trim().replace(/\\/g, "/");
+	while (raw.startsWith("./")) raw = raw.slice(2);
+	while (raw.startsWith("/")) raw = raw.slice(1);
+	return raw;
+}
+
+function parseIntMeta(rawVal: string | undefined, defaultVal: number, minVal = 0): number {
+	if (rawVal === undefined || rawVal.trim() === "") return defaultVal;
+	const parsed = Number.parseInt(rawVal.trim(), 10);
+	if (Number.isNaN(parsed)) return defaultVal;
+	return Math.max(minVal, parsed);
+}
+
+function resolveTodoFilePath(mainToplevel: string, todoFile: string): string {
+	const raw = (todoFile || DEFAULT_TODO_FILE).trim();
+	const rel = normRelPath(raw);
+	if (!rel) throw new Error("todo_file 路径不能为空。");
+	if (path.isAbsolute(raw) || /^[A-Za-z]:/.test(raw)) {
+		throw new Error(`todo_file 必须为相对主工作树的路径，不允许绝对路径: ${todoFile}`);
+	}
+	const root = path.resolve(mainToplevel);
+	const target = path.resolve(root, rel);
+	const relBack = path.relative(root, target);
+	if (relBack.startsWith("..") || path.isAbsolute(relBack)) {
+		throw new Error(`todo_file 越界主工作树根目录: ${todoFile}`);
+	}
+	return target;
+}
+
+export function ensureTodoExcluded(commonDir: string, todoFile: string): void {
+	const rel = normRelPath(todoFile || DEFAULT_TODO_FILE);
+	if (!rel) return;
+	const excludePath = path.join(commonDir, "info", "exclude");
+	fs.mkdirSync(path.dirname(excludePath), { recursive: true });
+	const existing = fs.existsSync(excludePath) ? fs.readFileSync(excludePath, "utf-8") : "";
+	const candidates = new Set([rel, `/${rel}`]);
+	for (const line of existing.split(/\r?\n/)) {
+		const trimmed = line.trim();
+		if (trimmed && !trimmed.startsWith("#") && candidates.has(trimmed)) {
+			return;
+		}
+	}
+	const prefix = existing && !existing.endsWith("\n") ? "\n" : "";
+	fs.appendFileSync(excludePath, `${prefix}${rel}\n`, "utf-8");
+}
+
+function assertMainBranch(toplevel: string, meta: QueueMeta, actionDesc: string): { branch: string; headSha: string; dirty: boolean } {
+	const info = currentBranchAndHead(toplevel);
+	if (info.branch !== meta.target_branch) {
+		throw new Error(`必须在目标集成分支 ${meta.target_branch} 工作树执行${actionDesc}（当前为 ${info.branch}）。`);
+	}
+	return info;
+}
+
+function syncPolicyFile(policyPath: string, meta: QueueMeta): void {
+	fs.mkdirSync(path.dirname(policyPath), { recursive: true });
+	fs.writeFileSync(
+		policyPath,
+		JSON.stringify(
+			{
+				schema_version: 2,
+				target_branch: meta.target_branch,
+				verify_cmd: meta.verify_cmd,
+				max_rounds: meta.max_rounds,
+				merge_strategy: meta.merge_strategy,
+				blocked_globs: meta.blocked_globs,
+				todo_auto_dispatch: meta.todo_auto_dispatch,
+				todo_cooldown_sec: meta.todo_cooldown_sec,
+				todo_file: meta.todo_file,
+				todo_columns: meta.todo_columns,
+				stale_lock_ttl_sec: meta.stale_lock_ttl_sec,
+			},
+			null,
+			2,
+		) + "\n",
+		"utf-8",
+	);
+}
+
 export function computeChangedFiles(cwd: string, targetRef: string, headSha: string): { baseSha: string; files: string[] } {
 	const mb = runGit(cwd, ["merge-base", targetRef, headSha]);
 	const baseSha = mb.status === 0 ? mb.stdout.trim() : "";
-	const range = baseSha ? `${baseSha}..${headSha}` : headSha;
-	const df = runGit(cwd, ["diff", "--name-only", range]);
+	const df = baseSha
+		? runGit(cwd, ["diff", "--name-only", `${baseSha}..${headSha}`])
+		: runGit(cwd, ["diff", "--name-only", EMPTY_TREE_OID, headSha]);
 	const files =
 		df.status === 0
 			? df.stdout
@@ -448,6 +660,30 @@ export function computeChangedFiles(cwd: string, targetRef: string, headSha: str
 			: [];
 	return { baseSha, files };
 }
+
+const TODO_SCHEMA_MIGRATION_SQL = `
+CREATE TABLE IF NOT EXISTS todo_tasks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL,
+    body TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL,
+    source_column TEXT NOT NULL DEFAULT 'todo',
+    assigned_branch TEXT NOT NULL DEFAULT '',
+    assigned_worktree TEXT NOT NULL DEFAULT '',
+    merge_request_id INTEGER,
+    card_fingerprint TEXT NOT NULL DEFAULT '',
+    origin TEXT NOT NULL DEFAULT 'board',
+    note TEXT NOT NULL DEFAULT '',
+    board_dirty INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    completed_at INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_todo_status ON todo_tasks(status, created_at);
+CREATE INDEX IF NOT EXISTS idx_todo_branch ON todo_tasks(assigned_branch, status);
+CREATE INDEX IF NOT EXISTS idx_todo_dirty ON todo_tasks(board_dirty) WHERE board_dirty = 1;
+`;
 
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS queue_meta (
@@ -490,12 +726,15 @@ CREATE TABLE IF NOT EXISTS merge_requests (
     merged_sha TEXT NOT NULL DEFAULT '',
     human_override INTEGER NOT NULL DEFAULT 0,
     claimed_by_pid INTEGER,
+    todo_task_id INTEGER,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_mr_status_created ON merge_requests(status, created_at);
 CREATE INDEX IF NOT EXISTS idx_mr_branch ON merge_requests(source_branch, updated_at);
+
+${TODO_SCHEMA_MIGRATION_SQL}
 
 CREATE TABLE IF NOT EXISTS queue_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -524,6 +763,43 @@ CREATE TABLE IF NOT EXISTS wake_signals (
 CREATE INDEX IF NOT EXISTS idx_ws_unconsumed ON wake_signals(consumed_at, target_role, target_branch);
 `;
 
+export function ensureSchemaMigrations(db: Database): void {
+	const tables = new Set(
+		(db.query("SELECT name FROM sqlite_master WHERE type='table'").all() as Array<{ name: string }>).map(r => r.name),
+	);
+	if (!tables.has("merge_requests")) return;
+
+	const mrCols = new Set(
+		(db.query("PRAGMA table_info(merge_requests)").all() as Array<{ name: string }>).map(r => r.name),
+	);
+	const hasTodoTable = tables.has("todo_tasks");
+	const hasTodoCol = mrCols.has("todo_task_id");
+	const verRow = tables.has("queue_meta")
+		? (db.query("SELECT value FROM queue_meta WHERE key = 'schema_version'").get() as { value: string } | null)
+		: null;
+	const curVer = verRow?.value ?? "";
+
+	if (hasTodoTable && hasTodoCol && curVer === SCHEMA_VERSION) return;
+
+	withImmediateTx(db, () => {
+		if (!hasTodoTable) {
+			db.exec(TODO_SCHEMA_MIGRATION_SQL);
+		} else {
+			db.exec("CREATE INDEX IF NOT EXISTS idx_todo_status ON todo_tasks(status, created_at);");
+			db.exec("CREATE INDEX IF NOT EXISTS idx_todo_branch ON todo_tasks(assigned_branch, status);");
+			db.exec("CREATE INDEX IF NOT EXISTS idx_todo_dirty ON todo_tasks(board_dirty) WHERE board_dirty = 1;");
+		}
+		if (!hasTodoCol) {
+			db.exec("ALTER TABLE merge_requests ADD COLUMN todo_task_id INTEGER;");
+		}
+		if (tables.has("queue_meta") && curVer !== SCHEMA_VERSION) {
+			db.query(
+				"INSERT INTO queue_meta(key, value) VALUES('schema_version', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+			).run(SCHEMA_VERSION);
+		}
+	});
+}
+
 export function openDb(dbPath: string, create = false): Database {
 	if (!create && !fs.existsSync(dbPath)) {
 		throw new Error(`合入队列尚未初始化 (${dbPath})，请先执行 /merge-init。`);
@@ -537,6 +813,7 @@ export function openDb(dbPath: string, create = false): Database {
 	if (create) {
 		db.exec(SCHEMA_SQL);
 	}
+	ensureSchemaMigrations(db);
 	return db;
 }
 
@@ -558,10 +835,24 @@ export function getMeta(db: Database): QueueMeta {
 	const rows = db.query("SELECT key, value FROM queue_meta").all() as Array<{ key: string; value: string }>;
 	const raw: Record<string, string> = {};
 	for (const r of rows) raw[r.key] = r.value;
-	let blocked = DEFAULT_BLOCKED_GLOBS;
+	let blocked = [...DEFAULT_BLOCKED_GLOBS];
 	try {
 		const parsed = JSON.parse(raw.blocked_globs ?? "[]");
-		if (Array.isArray(parsed)) blocked = parsed;
+		if (Array.isArray(parsed) && raw.blocked_globs !== undefined) blocked = parsed;
+	} catch {}
+	const todoColumns: Record<string, string[]> = {};
+	try {
+		const parsedCols = JSON.parse(raw.todo_columns_json || "{}");
+		if (parsedCols && typeof parsedCols === "object" && !Array.isArray(parsedCols)) {
+			for (const [k, v] of Object.entries(parsedCols as Record<string, unknown>)) {
+				if (Array.isArray(v)) {
+					const cleaned = v
+						.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+						.map(x => x.trim());
+					if (cleaned.length > 0) todoColumns[k.trim()] = cleaned;
+				}
+			}
+		}
 	} catch {}
 	const strat = raw.merge_strategy;
 	return {
@@ -570,10 +861,15 @@ export function getMeta(db: Database): QueueMeta {
 		pause_reason: raw.pause_reason ?? "",
 		target_branch: raw.target_branch ?? "main",
 		verify_cmd: raw.verify_cmd ?? "",
-		max_rounds: Number.parseInt(raw.max_rounds ?? "3", 10) || 3,
+		max_rounds: parseIntMeta(raw.max_rounds, 3, 1),
 		blocked_globs: blocked,
 		merge_strategy: strat === "no-ff" || strat === "ff-only" ? strat : "ff-first",
-		updated_at: Number.parseInt(raw.updated_at ?? "0", 10) || 0,
+		todo_auto_dispatch: raw.todo_auto_dispatch === "1",
+		todo_cooldown_sec: parseIntMeta(raw.todo_cooldown_sec, DEFAULT_TODO_COOLDOWN_SEC, 0),
+		todo_file: (raw.todo_file || DEFAULT_TODO_FILE).trim() || DEFAULT_TODO_FILE,
+		todo_columns: todoColumns,
+		stale_lock_ttl_sec: parseIntMeta(raw.stale_lock_ttl_sec, DEFAULT_STALE_LOCK_TTL_SEC, 1),
+		updated_at: parseIntMeta(raw.updated_at, 0, 0),
 	};
 }
 
@@ -642,7 +938,8 @@ export function mapRequestRow(row: any): MergeRequestRecord {
 		pre_merge_main_sha: String(row.pre_merge_main_sha ?? ""),
 		merged_sha: String(row.merged_sha ?? ""),
 		human_override: Boolean(row.human_override),
-		claimed_by_pid: row.claimed_by_pid ? Number(row.claimed_by_pid) : null,
+		claimed_by_pid: row.claimed_by_pid !== null && row.claimed_by_pid !== undefined ? Number(row.claimed_by_pid) : null,
+		todo_task_id: row.todo_task_id !== null && row.todo_task_id !== undefined ? Number(row.todo_task_id) : null,
 		// 审查命令仅在认领时按实际范围生成（claimNextRequest），列表与状态快照不做 Git/摘要探测。
 		diff_cmd: "",
 		created_at: Number(row.created_at ?? 0),
@@ -650,29 +947,228 @@ export function mapRequestRow(row: any): MergeRequestRecord {
 	};
 }
 
+export function syncTodoTaskOnMrChange(
+	db: Database,
+	reqId: number,
+	newStatus: string,
+	_roundNum = 1,
+	note = "",
+): number | null {
+	const reqRow = db.query("SELECT todo_task_id FROM merge_requests WHERE id = ?").get(reqId) as { todo_task_id: number | null } | null;
+	let taskRow: any = null;
+	if (reqRow && reqRow.todo_task_id !== null && reqRow.todo_task_id !== undefined) {
+		taskRow = db.query("SELECT * FROM todo_tasks WHERE id = ?").get(Number(reqRow.todo_task_id));
+	}
+	if (!taskRow) {
+		taskRow = db.query("SELECT * FROM todo_tasks WHERE merge_request_id = ? ORDER BY id DESC LIMIT 1").get(reqId);
+	}
+	if (!taskRow) return null;
+
+	const curTaskStatus = String(taskRow.status);
+	if (curTaskStatus === "DONE" || curTaskStatus === "CANCELLED") return null;
+
+	const statusMap: Record<string, string> = {
+		REVIEWING: "IN_REVIEW",
+		APPROVED: "IN_REVIEW",
+		MERGING: "IN_REVIEW",
+		VERIFYING: "IN_REVIEW",
+		CHANGES_REQUESTED: "IN_PROGRESS",
+		QUEUED: "IN_PROGRESS",
+		BLOCKED_HUMAN: "BLOCKED",
+		REJECTED: "REJECTED",
+		MERGED: "DONE",
+	};
+	const targetTaskStatus = statusMap[newStatus];
+	if (!targetTaskStatus) return null;
+
+	const ts = Date.now();
+	const completedAt =
+		targetTaskStatus === "DONE" || targetTaskStatus === "REJECTED" ? ts : Number(taskRow.completed_at ?? 0);
+	const cleanNote = (note || "").trim();
+	const finalNote = cleanNote ? cleanNote : String(taskRow.note ?? "");
+	db.query(
+		"UPDATE todo_tasks SET status = ?, merge_request_id = ?, note = ?, board_dirty = 1, updated_at = ?, completed_at = ? WHERE id = ?",
+	).run(targetTaskStatus, reqId, finalNote, ts, completedAt, Number(taskRow.id));
+	return Number(taskRow.id);
+}
+
+let cachedDefaultPythonBin: string | null = null;
+
+export function resolvePythonBin(): string {
+	const override = process.env.OMP_MERGE_PYTHON?.trim();
+	if (override) return override;
+	if (cachedDefaultPythonBin) return cachedDefaultPythonBin;
+	for (const candidate of ["python", "python3"]) {
+		const probe = spawnSync(candidate, ["--version"], {
+			encoding: "utf-8",
+			timeout: 5_000,
+			env: { ...process.env, PYTHONUTF8: "1" },
+		});
+		if (!probe.error && probe.status === 0) {
+			cachedDefaultPythonBin = candidate;
+			return candidate;
+		}
+	}
+	return "python";
+}
+
+export function runMergeCli<T = any>(cwd: string, args: string[], timeoutMs = 30_000): T {
+	const pythonBin = resolvePythonBin();
+	const scriptPath = path.resolve(import.meta.dir, "..", "scripts", "merge_queue_cli.py");
+	const res = spawnSync(pythonBin, ["-B", scriptPath, "--cwd", cwd, "--json", ...args], {
+		cwd,
+		encoding: "utf-8",
+		timeout: timeoutMs,
+		maxBuffer: 16 << 20,
+		env: {
+			...process.env,
+			PYTHONUTF8: "1",
+			PYTHONIOENCODING: "utf-8",
+		},
+	});
+	if (res.error) {
+		throw new Error(`调用 Python 队列引擎失败 (${pythonBin}): ${errMessage(res.error)}`);
+	}
+	const stdout = (res.stdout ?? "").toString().replace(/^\uFEFF/, "").trim();
+	const stderr = (res.stderr ?? "").toString().trim();
+	let data: any = null;
+	if (stdout) {
+		try {
+			data = JSON.parse(stdout);
+		} catch (err) {
+			throw new Error(`Python 队列引擎输出非法 JSON (${errMessage(err)}): ${stdout.slice(0, 240)}`);
+		}
+	}
+	if (res.status !== 0 || !data || data.ok === false) {
+		const errText =
+			(typeof data?.error === "string" && data.error.trim()) ||
+			stderr ||
+			stdout ||
+			`Python CLI 返回非零退出码 ${res.status}`;
+		throw new Error(errText);
+	}
+	return data as T;
+}
+
+export function todoStatus(cwd: string): TodoStatusResult {
+	return runMergeCli<TodoStatusResult>(cwd, ["todo", "status"]);
+}
+
+export function todoSync(cwd: string, initBoard = false): TodoSyncResult {
+	const args = ["todo", "sync"];
+	if (initBoard) args.push("--init-board");
+	return runMergeCli<TodoSyncResult>(cwd, args);
+}
+
+export function todoAdd(cwd: string, title: string, body = "", branch = "", assign = false): TodoAddResult {
+	const args = ["todo", "add", "--title", title];
+	if (body) args.push("--body", body);
+	if (branch) args.push("--branch", branch);
+	if (assign) args.push("--assign");
+	return runMergeCli<TodoAddResult>(cwd, args);
+}
+
+export function todoAssign(
+	cwd: string,
+	opts: { id?: number; cardLine?: number; branch: string; note?: string },
+): TodoAssignResult {
+	const args = ["todo", "assign"];
+	if (opts.id !== undefined) args.push("--id", String(opts.id));
+	if (opts.cardLine !== undefined) args.push("--card-line", String(opts.cardLine));
+	args.push("--branch", opts.branch);
+	if (opts.note) args.push("--note", opts.note);
+	return runMergeCli<TodoAssignResult>(cwd, args);
+}
+
+export function todoUnbind(cwd: string, id: number, requeueBoard = false, note = ""): TodoUnbindResult {
+	const args = ["todo", "unbind", "--id", String(id)];
+	if (requeueBoard) args.push("--requeue-board");
+	if (note) args.push("--note", note);
+	return runMergeCli<TodoUnbindResult>(cwd, args);
+}
+
+export function todoAuto(cwd: string, enabled?: boolean, cooldownSec?: number): TodoAutoResult {
+	const args = ["todo", "auto"];
+	if (enabled === true) args.push("--on");
+	else if (enabled === false) args.push("--off");
+	if (cooldownSec !== undefined) args.push("--cooldown", String(cooldownSec));
+	return runMergeCli<TodoAutoResult>(cwd, args);
+}
+
+export function tryFlushTodoBoardNonFatal(cwd: string): string | undefined {
+	try {
+		const paths = resolveRepoPaths(cwd);
+		if (!paths || !fs.existsSync(paths.dbPath)) return undefined;
+		let shouldFlush = false;
+		const db = openDb(paths.dbPath, false);
+		try {
+			const meta = getMeta(db);
+			const { branch } = currentBranchAndHead(paths.toplevel);
+			if (branch !== meta.target_branch) return undefined;
+			const dirty = db.query("SELECT 1 FROM todo_tasks WHERE board_dirty = 1 LIMIT 1").get();
+			if (!dirty) return undefined;
+			const todoPath = resolveTodoFilePath(paths.toplevel, meta.todo_file);
+			if (!fs.existsSync(todoPath)) return undefined;
+			shouldFlush = true;
+		} finally {
+			db.close();
+		}
+		if (!shouldFlush) return undefined;
+		todoSync(paths.toplevel, false);
+		return undefined;
+	} catch (err) {
+		return errMessage(err);
+	}
+}
+
 export function reconcileStaleLocks(db: Database): number {
+	const meta = getMeta(db);
+	const ttlMs = meta.stale_lock_ttl_sec * 1000;
 	const rows = db
-		.query("SELECT id, status, claimed_by_pid, source_branch FROM merge_requests WHERE status IN ('REVIEWING','MERGING','VERIFYING') AND claimed_by_pid IS NOT NULL")
-		.all() as Array<{ id: number; status: string; claimed_by_pid: number; source_branch: string }>;
+		.query("SELECT id, status, claimed_by_pid, source_branch, updated_at, round FROM merge_requests WHERE status IN ('REVIEWING','MERGING','VERIFYING')")
+		.all() as Array<{
+		id: number;
+		status: string;
+		claimed_by_pid: number | null;
+		source_branch: string;
+		updated_at: number;
+		round: number;
+	}>;
 	let recovered = 0;
 	const ts = Date.now();
 	for (const r of rows) {
-		if (r.claimed_by_pid && !isPidAlive(r.claimed_by_pid)) {
-			if (r.status === "REVIEWING") {
-				db.query("UPDATE merge_requests SET status = 'QUEUED', claimed_by_pid = NULL, updated_at = ? WHERE id = ?").run(ts, r.id);
-				logEvent(db, r.id, "system", "recover_stale_pid", r.status, "QUEUED", `原审校进程 PID ${r.claimed_by_pid} 已退出`);
-				enqueueWake(db, "main", "", r.id, "review_ready", `[合入队列] 单据 #${r.id} (${r.source_branch}) 因前序审校进程退出已重新入队。`);
-			} else {
-				const note = `原合入/验证进程 PID ${r.claimed_by_pid} 在 ${r.status} 阶段退出，转人工核对主树状态`;
-				db.query("UPDATE merge_requests SET status = 'BLOCKED_HUMAN', review_feedback = ?, claimed_by_pid = NULL, updated_at = ? WHERE id = ?").run(
-					note,
-					ts,
-					r.id,
-				);
-				logEvent(db, r.id, "system", "recover_stale_pid", r.status, "BLOCKED_HUMAN", note);
+		let staleReason = "";
+		let eventAction = "recover_stale_pid";
+		if (r.claimed_by_pid !== null && r.claimed_by_pid !== undefined) {
+			if (!isPidAlive(Number(r.claimed_by_pid))) {
+				staleReason = `原认领进程 PID ${r.claimed_by_pid} 已退出`;
 			}
-			recovered += 1;
+		} else {
+			const updatedAt = Number(r.updated_at ?? 0);
+			if (ts - updatedAt > ttlMs) {
+				eventAction = "recover_stale_lease";
+				staleReason = `无 PID 租约超过 ${meta.stale_lock_ttl_sec} 秒未更新`;
+			}
 		}
+		if (!staleReason) continue;
+
+		if (r.status === "REVIEWING") {
+			const note = `${staleReason}，自动回退为排队待审`;
+			db.query("UPDATE merge_requests SET status = 'QUEUED', claimed_by_pid = NULL, updated_at = ? WHERE id = ?").run(ts, r.id);
+			syncTodoTaskOnMrChange(db, r.id, "QUEUED", Number(r.round ?? 1), note);
+			logEvent(db, r.id, "system", eventAction, r.status, "QUEUED", note);
+			enqueueWake(db, "main", "", r.id, "review_ready", `[合入队列] 单据 #${r.id} (${r.source_branch}) 因${staleReason}已重新入队。`);
+		} else {
+			const note = `${staleReason}（原处于 ${r.status} 阶段），转人工核对主树状态`;
+			db.query("UPDATE merge_requests SET status = 'BLOCKED_HUMAN', review_feedback = ?, claimed_by_pid = NULL, updated_at = ? WHERE id = ?").run(
+				note,
+				ts,
+				r.id,
+			);
+			syncTodoTaskOnMrChange(db, r.id, "BLOCKED_HUMAN", Number(r.round ?? 1), note);
+			logEvent(db, r.id, "system", eventAction, r.status, "BLOCKED_HUMAN", note);
+		}
+		recovered += 1;
 	}
 	return recovered;
 }
@@ -704,6 +1200,11 @@ export function initQueue(cwd: string, verifyCmd?: string, targetBranch?: string
 				max_rounds: cur.max_rounds ?? "3",
 				blocked_globs: cur.blocked_globs ?? JSON.stringify(DEFAULT_BLOCKED_GLOBS),
 				merge_strategy: cur.merge_strategy ?? "ff-first",
+				todo_auto_dispatch: cur.todo_auto_dispatch ?? "0",
+				todo_cooldown_sec: cur.todo_cooldown_sec ?? String(DEFAULT_TODO_COOLDOWN_SEC),
+				todo_file: cur.todo_file ?? DEFAULT_TODO_FILE,
+				todo_columns_json: cur.todo_columns_json ?? "{}",
+				stale_lock_ttl_sec: cur.stale_lock_ttl_sec ?? String(DEFAULT_STALE_LOCK_TTL_SEC),
 			});
 			const m = getMeta(db);
 			const ts = Date.now();
@@ -717,23 +1218,83 @@ export function initQueue(cwd: string, verifyCmd?: string, targetBranch?: string
 			logEvent(db, null, "human", "init", null, null, `初始化合入队列 (-> ${m.target_branch})`);
 			return m;
 		});
-		fs.writeFileSync(
-			paths.policyPath,
-			JSON.stringify(
-				{
-					schema_version: 1,
-					target_branch: meta.target_branch,
-					verify_cmd: meta.verify_cmd,
-					max_rounds: meta.max_rounds,
-					merge_strategy: meta.merge_strategy,
-					blocked_globs: meta.blocked_globs,
-				},
-				null,
-				2,
-			) + "\n",
-			"utf-8",
-		);
+		syncPolicyFile(paths.policyPath, meta);
+		try {
+			ensureTodoExcluded(paths.commonDir, meta.todo_file);
+		} catch {}
 		return { paths, meta };
+	} finally {
+		db.close();
+	}
+}
+
+export function updateQueueConfig(cwd: string, patch: QueueConfigPatch): QueueMeta {
+	const paths = resolveRepoPaths(cwd);
+	if (!paths) throw new Error(`目录不是有效的 Git 工作树: ${cwd}`);
+	const db = openDb(paths.dbPath, false);
+	try {
+		const meta = withImmediateTx(db, () => {
+			const updates: Record<string, string> = {};
+			if (patch.target_branch !== undefined) {
+				const br = patch.target_branch.trim();
+				if (!br) throw new Error("target_branch 不能为空。");
+				updates.target_branch = br;
+			}
+			if (patch.verify_cmd !== undefined) {
+				updates.verify_cmd = patch.verify_cmd.trim();
+			}
+			if (patch.max_rounds !== undefined) {
+				if (!Number.isInteger(patch.max_rounds) || patch.max_rounds < 1) {
+					throw new Error("max_rounds 必须为 >= 1 的正整数。");
+				}
+				updates.max_rounds = String(patch.max_rounds);
+			}
+			if (patch.merge_strategy !== undefined) {
+				if (!["ff-first", "no-ff", "ff-only"].includes(patch.merge_strategy)) {
+					throw new Error(`不支持的 merge_strategy: ${patch.merge_strategy}（可选 ff-first / no-ff / ff-only）`);
+				}
+				updates.merge_strategy = patch.merge_strategy;
+			}
+			if (patch.blocked_globs !== undefined) {
+				const globs = patch.blocked_globs.map(g => g.trim()).filter(Boolean);
+				updates.blocked_globs = JSON.stringify(globs);
+			}
+			if (patch.todo_auto_dispatch !== undefined) {
+				updates.todo_auto_dispatch = patch.todo_auto_dispatch ? "1" : "0";
+			}
+			if (patch.todo_cooldown_sec !== undefined) {
+				if (!Number.isInteger(patch.todo_cooldown_sec) || patch.todo_cooldown_sec < 0) {
+					throw new Error("todo_cooldown_sec 必须为 >= 0 的整数。");
+				}
+				updates.todo_cooldown_sec = String(patch.todo_cooldown_sec);
+			}
+			if (patch.todo_file !== undefined) {
+				const tf = patch.todo_file.trim();
+				resolveTodoFilePath(paths.toplevel, tf);
+				updates.todo_file = tf;
+			}
+			if (patch.todo_columns !== undefined) {
+				updates.todo_columns_json = JSON.stringify(patch.todo_columns);
+			}
+			if (patch.stale_lock_ttl_sec !== undefined) {
+				if (!Number.isInteger(patch.stale_lock_ttl_sec) || patch.stale_lock_ttl_sec < 1) {
+					throw new Error("stale_lock_ttl_sec 必须为 >= 1 的正整数。");
+				}
+				updates.stale_lock_ttl_sec = String(patch.stale_lock_ttl_sec);
+			}
+			if (Object.keys(updates).length > 0) {
+				setMeta(db, updates);
+				logEvent(db, null, "human", "config_update", null, null, JSON.stringify(updates));
+			}
+			return getMeta(db);
+		});
+		syncPolicyFile(paths.policyPath, meta);
+		if (patch.todo_file !== undefined) {
+			try {
+				ensureTodoExcluded(paths.commonDir, meta.todo_file);
+			} catch {}
+		}
+		return meta;
 	} finally {
 		db.close();
 	}
@@ -758,7 +1319,8 @@ export function updateHeartbeat(
 					"VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) " +
 					"ON CONFLICT(worktree_key) DO UPDATE SET " +
 					"worktree_path = excluded.worktree_path, branch = excluded.branch, role = excluded.role, " +
-					"omp_pid = excluded.omp_pid, session_id = COALESCE(excluded.session_id, peers.session_id), " +
+					"omp_pid = CASE WHEN excluded.agent_state = 'offline' THEN NULL ELSE excluded.omp_pid END, " +
+					"session_id = CASE WHEN excluded.agent_state = 'offline' THEN NULL ELSE COALESCE(excluded.session_id, peers.session_id) END, " +
 					"tern_pane = COALESCE(excluded.tern_pane, peers.tern_pane), agent_state = excluded.agent_state, " +
 					"head_sha = excluded.head_sha, dirty = excluded.dirty, updated_at = excluded.updated_at",
 			).run(
@@ -767,7 +1329,7 @@ export function updateHeartbeat(
 				branch,
 				role,
 				state === "offline" ? null : process.pid,
-				sessionId ?? null,
+				state === "offline" ? null : (sessionId ?? null),
 				ternPane,
 				state,
 				headSha,
@@ -781,67 +1343,328 @@ export function updateHeartbeat(
 	}
 }
 
-export function pollWakeAndPendingWork(cwd: string): {
-	shouldWake: boolean;
-	role?: "main" | "dev";
-	prompt?: string;
-} {
+interface BackoffEntry {
+	lastKey: string;
+	attempts: number;
+	nextAllowedAt: number;
+}
+
+const mainWakeBackoff = new Map<string, BackoffEntry>();
+const dirtyFlushBackoff = new Map<string, { attempts: number; nextAllowedAt: number }>();
+
+export function resetPollBackoffState(): void {
+	mainWakeBackoff.clear();
+	dirtyFlushBackoff.clear();
+}
+
+export function unconsumeWakeSignals(cwd: string, signalIds: number[]): void {
+	if (!signalIds.length) return;
+	const paths = resolveRepoPaths(cwd);
+	if (!paths || !fs.existsSync(paths.dbPath)) return;
+	const db = openDb(paths.dbPath, false);
+	try {
+		withImmediateTx(db, () => {
+			const stmt = db.query("UPDATE wake_signals SET consumed_at = NULL WHERE id = ?");
+			for (const id of signalIds) {
+				stmt.run(id);
+			}
+		});
+	} finally {
+		db.close();
+	}
+}
+
+export function unconsumeWakeSignal(cwd: string, signalId: number): void {
+	unconsumeWakeSignals(cwd, [signalId]);
+}
+
+function quickScanPendingTodoCards(todoPath: string, customColumns: Record<string, string[]>, pendingTaskIds: Set<number>): boolean {
+	let text: string;
+	try {
+		text = fs.readFileSync(todoPath, "utf-8").replace(/^\uFEFF/, "");
+	} catch {
+		return false;
+	}
+	const todoAliases = new Set(
+		(customColumns.todo && customColumns.todo.length > 0 ? customColumns.todo : DEFAULT_TODO_COLUMN_ALIASES.todo!).map(s =>
+			s.trim().toLowerCase(),
+		),
+	);
+	const headingRe = /^##\s+(.+?)\s*$/;
+	const countSuffixRe = /\s*[(\（]\s*\d+\s*[)\）]\s*$/;
+	const uncheckedCardRe = /^\s*-\s+\[ \]\s+(.+?)\s*$/;
+	const tagRe = /\s+\[T(\d+)(?:\s+([^\]]+))?\]\s*$/;
+
+	let inTodoCol = false;
+	for (const line of text.split(/\r?\n/)) {
+		const hm = headingRe.exec(line);
+		if (hm) {
+			const normalized = hm[1]!.trim().replace(countSuffixRe, "").trim().toLowerCase();
+			inTodoCol = todoAliases.has(normalized);
+			continue;
+		}
+		if (!inTodoCol) continue;
+		const cm = uncheckedCardRe.exec(line);
+		if (!cm) continue;
+		const rest = cm[1]!;
+		const tm = tagRe.exec(rest);
+		if (!tm) {
+			return true; // Untracked hand-written pending card
+		}
+		const tid = Number.parseInt(tm[1]!, 10);
+		if (pendingTaskIds.has(tid)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+export function pollWakeAndPendingWork(cwd: string): PollWakeResult {
 	const paths = resolveRepoPaths(cwd);
 	if (!paths || !fs.existsSync(paths.dbPath)) return { shouldWake: false };
 	const brRes = runGit(paths.toplevel, ["symbolic-ref", "--quiet", "--short", "HEAD"]);
 	const branch = brRes.status === 0 ? brRes.stdout.trim() : "(detached)";
+	const repoKey = worktreeKey(paths.commonDir);
+
+	let meta!: QueueMeta;
+	let role: "main" | "dev" = "dev";
+	let hasDirtyBoard = false;
+	let todoFilePath: string | null = null;
+	let todoSyncWarning: string | undefined;
+
+	// Step 1: Reconcile stale locks & check dirty board (zero subprocesses)
+	{
+		const db = openDb(paths.dbPath, false);
+		try {
+			withImmediateTx(db, () => {
+				reconcileStaleLocks(db);
+				meta = getMeta(db);
+				role = branch === meta.target_branch ? "main" : "dev";
+				if (role === "main") {
+					const dirtyRow = db.query("SELECT 1 FROM todo_tasks WHERE board_dirty = 1 LIMIT 1").get();
+					hasDirtyBoard = Boolean(dirtyRow);
+				}
+			});
+		} finally {
+			db.close();
+		}
+	}
+
+	// Step 2: Main branch unconditional board_dirty flush (even when paused or todo_auto_dispatch=false)
+	if (role === "main" && hasDirtyBoard) {
+		try {
+			todoFilePath = resolveTodoFilePath(paths.toplevel, meta.todo_file);
+		} catch {
+			todoFilePath = null;
+		}
+		if (todoFilePath && fs.existsSync(todoFilePath)) {
+			const now = Date.now();
+			const flushEntry = dirtyFlushBackoff.get(repoKey);
+			if (!flushEntry || now >= flushEntry.nextAllowedAt) {
+				const warn = tryFlushTodoBoardNonFatal(paths.toplevel);
+				if (warn) {
+					todoSyncWarning = warn;
+					const attempts = (flushEntry?.attempts ?? 0) + 1;
+					dirtyFlushBackoff.set(repoKey, {
+						attempts,
+						nextAllowedAt: now + Math.min(60_000, 10_000 * Math.pow(2, attempts - 1)),
+					});
+				} else {
+					dirtyFlushBackoff.delete(repoKey);
+				}
+			}
+		}
+	}
+
 	const db = openDb(paths.dbPath, false);
 	try {
 		return withImmediateTx(db, () => {
-			reconcileStaleLocks(db);
-			const meta = getMeta(db);
-			const role: "main" | "dev" = branch === meta.target_branch ? "main" : "dev";
+			meta = getMeta(db);
+			role = branch === meta.target_branch ? "main" : "dev";
 
 			if (role === "main") {
-				if (meta.paused) return { shouldWake: false, role };
+				if (meta.paused) {
+					return { shouldWake: false, role, branch, ...(todoSyncWarning ? { todoSyncWarning } : {}) };
+				}
 				const busy = db
 					.query("SELECT id FROM merge_requests WHERE status IN ('REVIEWING','MERGING','VERIFYING') LIMIT 1")
 					.get() as { id: number } | null;
-				if (busy) return { shouldWake: false, role };
-
-				const signals = db
-					.query("SELECT id, message FROM wake_signals WHERE consumed_at IS NULL AND target_role = 'main' ORDER BY id ASC LIMIT 5")
-					.all() as Array<{ id: number; message: string }>;
-				const ts = Date.now();
-				for (const s of signals) {
-					db.query("UPDATE wake_signals SET consumed_at = ? WHERE id = ?").run(ts, s.id);
+				if (busy) {
+					return { shouldWake: false, role, branch, ...(todoSyncWarning ? { todoSyncWarning } : {}) };
 				}
 
+				const signals = db
+					.query("SELECT id, request_id, message FROM wake_signals WHERE consumed_at IS NULL AND target_role = 'main' ORDER BY id ASC LIMIT 5")
+					.all() as Array<{ id: number; request_id: number | null; message: string }>;
+
+				// Priority 1: Merge review queue (always preempts TODO dispatch)
 				const nextReq = db
-					.query("SELECT id, source_branch, head_sha, status, round FROM merge_requests WHERE status IN ('APPROVED','QUEUED') ORDER BY CASE WHEN status='APPROVED' THEN 0 ELSE 1 END, created_at ASC, id ASC LIMIT 1")
+					.query(
+						"SELECT id, source_branch, head_sha, status, round FROM merge_requests WHERE status IN ('APPROVED','QUEUED') ORDER BY CASE WHEN status='APPROVED' THEN 0 ELSE 1 END, created_at ASC, id ASC LIMIT 1",
+					)
 					.get() as { id: number; source_branch: string; head_sha: string; status: string; round: number } | null;
-				if (!nextReq) return { shouldWake: false, role };
+
+				const now = Date.now();
+				if (nextReq) {
+					const wakeKey = `merge:${nextReq.id}:${nextReq.status}`;
+					const prev = mainWakeBackoff.get(repoKey);
+					const hasFreshSignalForReq = signals.some(s => s.request_id === nextReq.id);
+					if (prev && prev.lastKey === wakeKey && now < prev.nextAllowedAt && !hasFreshSignalForReq) {
+						return { shouldWake: false, role, branch, ...(todoSyncWarning ? { todoSyncWarning } : {}) };
+					}
+
+					const signalIds = signals.map(s => s.id);
+					for (const s of signals) {
+						db.query("UPDATE wake_signals SET consumed_at = ? WHERE id = ?").run(now, s.id);
+					}
+					const attempts = prev && prev.lastKey === wakeKey && !hasFreshSignalForReq ? prev.attempts + 1 : 1;
+					mainWakeBackoff.set(repoKey, {
+						lastKey: wakeKey,
+						attempts,
+						nextAllowedAt: now + Math.min(60_000, 15_000 * Math.pow(2, attempts - 1)),
+					});
+
+					return {
+						shouldWake: true,
+						role,
+						branch,
+						kind: "merge",
+						signalIds,
+						signalId: signalIds[0],
+						...(todoSyncWarning ? { todoSyncWarning } : {}),
+						prompt:
+							`[OMP 合入队列自动唤醒] 待处理单据 #${nextReq.id}（来源分支 \`${nextReq.source_branch}\`，提交 \`${nextReq.head_sha.slice(0, 7)}\`，当前状态 \`${nextReq.status}\`，第 ${nextReq.round} 轮）。\n` +
+							`请按串行门禁流程执行：\n` +
+							`1. 调用 \`merge_claim_next\` 原子认领该单据并获取代码审查差异命令；\n` +
+							`2. 若状态为 \`REVIEWING\`，运行返回的 \`diff_cmd\` 审查代码变更，随后调用 \`merge_review_verdict\` 提交审校结论（通过为 \`approved\`，普通问题为 \`changes_requested\`，触碰高风险路径或需人工裁决为 \`blocked_human\`）；\n` +
+							`3. 若状态为 \`APPROVED\`，确认主工作树无未提交修改后调用 \`merge_execute_local\` 合入本地分支，按配置的 \`verify_cmd\` 执行构建验证，最后调用 \`merge_finalize_verify\` 归档结果。严禁自动执行 \`git push\`。`,
+					};
+				}
+
+				// Consume stray main signals when merge queue is empty
+				for (const s of signals) {
+					db.query("UPDATE wake_signals SET consumed_at = ? WHERE id = ?").run(now, s.id);
+				}
+
+				// Priority 2: Idle TODO auto-dispatch (zero Python subprocesses)
+				if (!meta.todo_auto_dispatch) {
+					return { shouldWake: false, role, branch, ...(todoSyncWarning ? { todoSyncWarning } : {}) };
+				}
+
+				let resolvedTodoPath: string;
+				try {
+					resolvedTodoPath = resolveTodoFilePath(paths.toplevel, meta.todo_file);
+				} catch {
+					return { shouldWake: false, role, branch, ...(todoSyncWarning ? { todoSyncWarning } : {}) };
+				}
+				if (!fs.existsSync(resolvedTodoPath)) {
+					return { shouldWake: false, role, branch, ...(todoSyncWarning ? { todoSyncWarning } : {}) };
+				}
+
+				let stat: fs.Stats;
+				try {
+					stat = fs.statSync(resolvedTodoPath);
+				} catch {
+					return { shouldWake: false, role, branch, ...(todoSyncWarning ? { todoSyncWarning } : {}) };
+				}
+
+				const cooldownMs = meta.todo_cooldown_sec * 1000;
+				if (now - stat.mtimeMs < cooldownMs) {
+					return { shouldWake: false, role, branch, ...(todoSyncWarning ? { todoSyncWarning } : {}) };
+				}
+
+				const pendingRows = db.query("SELECT id FROM todo_tasks WHERE status = 'PENDING'").all() as Array<{ id: number }>;
+				const pendingTaskIds = new Set(pendingRows.map(r => Number(r.id)));
+				if (!quickScanPendingTodoCards(resolvedTodoPath, meta.todo_columns, pendingTaskIds)) {
+					return { shouldWake: false, role, branch, ...(todoSyncWarning ? { todoSyncWarning } : {}) };
+				}
+
+				// Light SQLite eligibility check for online idle clean dev peers without active MR or active todo task
+				const devPeers = db
+					.query(
+						"SELECT branch, omp_pid, agent_state, dirty FROM peers WHERE role = 'dev' AND branch != ? AND branch != '(detached)' AND agent_state = 'idle' AND omp_pid IS NOT NULL AND dirty = 0",
+					)
+					.all(meta.target_branch) as Array<{ branch: string; omp_pid: number; agent_state: string; dirty: number }>;
+
+				const activeMrBranches = new Set(
+					(
+						db
+							.query(
+								"SELECT DISTINCT source_branch FROM merge_requests WHERE status IN ('QUEUED','REVIEWING','CHANGES_REQUESTED','BLOCKED_HUMAN','APPROVED','MERGING','VERIFYING')",
+							)
+							.all() as Array<{ source_branch: string }>
+					).map(r => r.source_branch),
+				);
+				const activeTaskBranches = new Set(
+					(
+						db
+							.query(
+								"SELECT DISTINCT assigned_branch FROM todo_tasks WHERE status IN ('ASSIGNED','IN_PROGRESS','IN_REVIEW','BLOCKED') AND assigned_branch != ''",
+							)
+							.all() as Array<{ assigned_branch: string }>
+					).map(r => r.assigned_branch),
+				);
+
+				const eligibleBranches = devPeers
+					.filter(p => isPidAlive(Number(p.omp_pid)) && !activeMrBranches.has(p.branch) && !activeTaskBranches.has(p.branch))
+					.map(p => p.branch)
+					.sort();
+
+				if (eligibleBranches.length === 0) {
+					return { shouldWake: false, role, branch, ...(todoSyncWarning ? { todoSyncWarning } : {}) };
+				}
+
+				const eligibleSig = eligibleBranches.join(",");
+				const todoWakeKey = `todo:${Math.floor(stat.mtimeMs)}:${eligibleSig}`;
+				const prev = mainWakeBackoff.get(repoKey);
+				if (prev && prev.lastKey === todoWakeKey && now < prev.nextAllowedAt) {
+					return { shouldWake: false, role, branch, ...(todoSyncWarning ? { todoSyncWarning } : {}) };
+				}
+				const attempts = prev && prev.lastKey === todoWakeKey ? prev.attempts + 1 : 1;
+				mainWakeBackoff.set(repoKey, {
+					lastKey: todoWakeKey,
+					attempts,
+					nextAllowedAt: now + Math.min(60_000, 15_000 * Math.pow(2, attempts - 1)),
+				});
 
 				return {
 					shouldWake: true,
 					role,
+					branch,
+					kind: "todo_dispatch",
+					...(todoSyncWarning ? { todoSyncWarning } : {}),
 					prompt:
-						`[OMP 合入队列自动唤醒] 待处理单据 #${nextReq.id}（来源分支 \`${nextReq.source_branch}\`，提交 \`${nextReq.head_sha.slice(0, 7)}\`，当前状态 \`${nextReq.status}\`，第 ${nextReq.round} 轮）。\n` +
-						`请按串行门禁流程执行：\n` +
-						`1. 调用 \`merge_claim_next\` 原子认领该单据并获取代码审查差异命令；\n` +
-						`2. 若状态为 \`REVIEWING\`，运行返回的 \`diff_cmd\` 审查代码变更，随后调用 \`merge_review_verdict\` 提交审校结论（通过为 \`approved\`，普通问题为 \`changes_requested\`，触碰高风险路径或需人工裁决为 \`blocked_human\`）；\n` +
-						`3. 若状态为 \`APPROVED\`，确认主工作树无未提交修改后调用 \`merge_execute_local\` 合入本地分支，按配置的 \`verify_cmd\` 执行构建验证，最后调用 \`merge_finalize_verify\` 归档结果。严禁自动执行 \`git push\`。`,
+						`[OMP 看板空闲值守唤醒] 合入队列当前空闲，\`${meta.todo_file}\` 存在待做卡片且已满 ${meta.todo_cooldown_sec}s 防草稿冷却期，候选空闲开发分支：${eligibleBranches.map(b => `\`${b}\``).join("、")}。\n` +
+						`请按主分支统筹流程执行：\n` +
+						`1. 先调用 \`todo_list_board\` 核实实时工作树干净状态（含未跟踪文件检测）与所有待做卡片；\n` +
+						`2. 结合各合格空闲分支的职责与待做任务内容，调用 \`todo_assign_existing\` 合理分配任务（单次分配数量不得超过当前 \`dispatchable=true\` 的可用工作树数量）；\n` +
+						`3. 若核实后当前无满足全部 5 条准入条件的分支，直接简短汇报原因并结束等待。`,
 				};
 			}
 
+			// Dev branch wake signals
 			const devSignals = db
-				.query("SELECT id, message FROM wake_signals WHERE consumed_at IS NULL AND target_role = 'dev' AND target_branch = ? ORDER BY id ASC LIMIT 5")
-				.all(branch) as Array<{ id: number; message: string }>;
-			if (devSignals.length === 0) return { shouldWake: false, role };
+				.query("SELECT id, kind, message FROM wake_signals WHERE consumed_at IS NULL AND target_role = 'dev' AND target_branch = ? ORDER BY id ASC LIMIT 5")
+				.all(branch) as Array<{ id: number; kind: string; message: string }>;
+			if (devSignals.length === 0) return { shouldWake: false, role, branch };
 			const ts = Date.now();
+			const signalIds = devSignals.map(s => s.id);
 			for (const s of devSignals) {
 				db.query("UPDATE wake_signals SET consumed_at = ? WHERE id = ?").run(ts, s.id);
 			}
 			const combined = devSignals.map(s => s.message).join("\n\n");
+			const allTaskAssigned = devSignals.every(s => s.kind === "task_assigned");
+			const kind = allTaskAssigned ? "task_assigned" : "rework";
 			return {
 				shouldWake: true,
 				role,
-				prompt: `${combined}\n\n请完成修复与自测、提交新的 Git Commit 后，调用 \`merge_submit\` 重新提单。`,
+				branch,
+				kind,
+				signalIds,
+				signalId: signalIds[0],
+				prompt: allTaskAssigned
+					? combined
+					: `${combined}\n\n请完成修复与自测、提交新的 Git Commit 后，调用 \`merge_submit\` 重新提单。`,
 			};
 		});
 	} finally {
@@ -881,6 +1704,15 @@ export function submitMergeRequest(
 		}
 
 		const { baseSha, files: changedFiles } = computeChangedFiles(paths.toplevel, meta.target_branch, headSha);
+		const todoFileNorm = normRelPath(meta.todo_file).toLowerCase();
+		for (const cf of changedFiles) {
+			if (normRelPath(cf).toLowerCase() === todoFileNorm) {
+				throw new Error(
+					`开发分支严禁修改或提交看板文件 ${meta.todo_file}（所有看板状态由主分支单写维护），请移除该文件改动后再提单。`,
+				);
+			}
+		}
+
 		const conflict = checkMergeConflict(paths.toplevel, meta.target_branch, headSha);
 		const sensitiveHits = matchSensitiveFiles(changedFiles, meta.blocked_globs);
 
@@ -895,16 +1727,32 @@ export function submitMergeRequest(
 			}
 
 			const prevRows = db
-				.query("SELECT id, status, round FROM merge_requests WHERE source_branch = ? AND status IN ('QUEUED','CHANGES_REQUESTED','BLOCKED_HUMAN','APPROVED') ORDER BY id DESC")
-				.all(branch) as Array<{ id: number; status: string; round: number }>;
+				.query("SELECT id, status, round, todo_task_id FROM merge_requests WHERE source_branch = ? AND status IN ('QUEUED','CHANGES_REQUESTED','BLOCKED_HUMAN','APPROVED') ORDER BY id DESC")
+				.all(branch) as Array<{ id: number; status: string; round: number; todo_task_id: number | null }>;
 			let nextRound = 1;
+			let inheritedTaskId: number | null = null;
 			const ts = Date.now();
-			// Clear any unconsumed dev rework wake signals so IRC + SQLite dual-channel never double-fires after rework is submitted
+			// Clear any unconsumed dev wake signals so IRC + SQLite dual-channel never double-fires after rework is submitted
 			db.query("UPDATE wake_signals SET consumed_at = ? WHERE consumed_at IS NULL AND target_role = 'dev' AND target_branch = ?").run(ts, branch);
 			for (const pr of prevRows) {
 				nextRound = Math.max(nextRound, pr.status === "CHANGES_REQUESTED" ? pr.round + 1 : pr.round);
+				if (inheritedTaskId === null && pr.todo_task_id !== null && pr.todo_task_id !== undefined) {
+					inheritedTaskId = Number(pr.todo_task_id);
+				}
 				db.query("UPDATE merge_requests SET status = 'SUPERSEDED', updated_at = ? WHERE id = ?").run(ts, pr.id);
 				logEvent(db, pr.id, `dev:${branch}`, "supersede", pr.status, "SUPERSEDED", `被新提交 ${headSha.slice(0, 7)} 取代`);
+			}
+
+			// Link active todo_task in SQLite ONLY (never touch TODO.md from dev branch)
+			const activeTask = db
+				.query("SELECT id, status FROM todo_tasks WHERE assigned_branch = ? AND status IN ('ASSIGNED', 'IN_PROGRESS') ORDER BY id DESC LIMIT 1")
+				.get(branch) as { id: number; status: string } | null;
+			let linkedTaskId: number | null = activeTask ? Number(activeTask.id) : null;
+			if (linkedTaskId === null && inheritedTaskId !== null) {
+				const inhRow = db
+					.query("SELECT id FROM todo_tasks WHERE id = ? AND status NOT IN ('DONE', 'CANCELLED', 'REJECTED')")
+					.get(inheritedTaskId) as { id: number } | null;
+				if (inhRow) linkedTaskId = Number(inhRow.id);
 			}
 
 			let initialStatus: MergeStatus = "QUEUED";
@@ -921,8 +1769,8 @@ export function submitMergeRequest(
 
 			const ins = db
 				.query(
-					"INSERT INTO merge_requests(source_branch, source_worktree, target_branch, head_sha, base_sha, status, round, max_rounds, summary, test_notes, changed_files_json, sensitive_hits_json, conflict_status, review_feedback, created_at, updated_at) " +
-						"VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+					"INSERT INTO merge_requests(source_branch, source_worktree, target_branch, head_sha, base_sha, status, round, max_rounds, summary, test_notes, changed_files_json, sensitive_hits_json, conflict_status, review_feedback, todo_task_id, created_at, updated_at) " +
+						"VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
 				)
 				.run(
 					branch,
@@ -939,10 +1787,24 @@ export function submitMergeRequest(
 					JSON.stringify(sensitiveHits),
 					conflict.status,
 					feedback,
+					linkedTaskId,
 					ts,
 					ts,
 				);
 			const reqId = Number(ins.lastInsertRowid);
+			if (linkedTaskId !== null) {
+				if (initialStatus === "BLOCKED_HUMAN") {
+					db.query("UPDATE todo_tasks SET status = 'BLOCKED', merge_request_id = ?, board_dirty = 1, updated_at = ? WHERE id = ?").run(
+						reqId,
+						ts,
+						linkedTaskId,
+					);
+				} else {
+					db.query(
+						"UPDATE todo_tasks SET status = CASE WHEN status = 'ASSIGNED' THEN 'IN_PROGRESS' ELSE status END, merge_request_id = ?, updated_at = ? WHERE id = ?",
+					).run(reqId, ts, linkedTaskId);
+				}
+			}
 			logEvent(db, reqId, `dev:${branch}`, "submit", null, initialStatus, `提单 ${headSha.slice(0, 7)} (第 ${nextRound} 轮, ${changedFiles.length} 个文件)`);
 			if (initialStatus === "QUEUED") {
 				enqueueWake(
@@ -969,14 +1831,23 @@ export function claimNextRequest(cwd: string, force = false): {
 	reason?: string;
 	request?: MergeRequestRecord;
 	meta?: QueueMeta;
+	todoSyncWarning?: string;
 } {
 	const paths = resolveRepoPaths(cwd);
 	if (!paths) throw new Error(`目录不是有效的 Git 工作树: ${cwd}`);
+	let out: {
+		claimed: boolean;
+		reason?: string;
+		request?: MergeRequestRecord;
+		meta?: QueueMeta;
+		todoSyncWarning?: string;
+	};
 	const db = openDb(paths.dbPath, false);
 	try {
-		return withImmediateTx(db, () => {
+		out = withImmediateTx(db, () => {
 			reconcileStaleLocks(db);
 			const meta = getMeta(db);
+			assertMainBranch(paths.toplevel, meta, "认领单据");
 			if (meta.paused && !force) return { claimed: false, reason: `队列已暂停 ${meta.pause_reason}`.trim() };
 
 			const busy = db.query("SELECT id, status FROM merge_requests WHERE status IN ('REVIEWING','MERGING','VERIFYING') LIMIT 1").get() as any;
@@ -1006,6 +1877,7 @@ export function claimNextRequest(cwd: string, force = false): {
 					ts,
 					reqId,
 				);
+				syncTodoTaskOnMrChange(db, reqId, nextSt, Number(row.round ?? 1), fb);
 				logEvent(db, reqId, "main", "conflict_precheck_failed", row.status, nextSt, fb);
 				if (nextSt === "CHANGES_REQUESTED") {
 					enqueueWake(db, "dev", row.source_branch, reqId, "changes_requested", `[合入队列] 单据 #${reqId} 冲突打回：${fb}`);
@@ -1022,6 +1894,7 @@ export function claimNextRequest(cwd: string, force = false): {
 					ts,
 					reqId,
 				);
+				syncTodoTaskOnMrChange(db, reqId, "BLOCKED_HUMAN", Number(row.round ?? 1), fb);
 				logEvent(db, reqId, "main", "sensitive_path_blocked", row.status, "BLOCKED_HUMAN", fb);
 				return { claimed: false, reason: fb, request: mapRequestRow(db.query("SELECT * FROM merge_requests WHERE id = ?").get(reqId)) };
 			}
@@ -1035,6 +1908,7 @@ export function claimNextRequest(cwd: string, force = false): {
 				ts,
 				reqId,
 			);
+			syncTodoTaskOnMrChange(db, reqId, newSt, Number(row.round ?? 1));
 			logEvent(db, reqId, "main", "claim", row.status, newSt, `PID ${process.pid} 认领处理`);
 			const claimedRequest = mapRequestRow(db.query("SELECT * FROM merge_requests WHERE id = ?").get(reqId));
 			if (newSt === "REVIEWING") {
@@ -1047,6 +1921,9 @@ export function claimNextRequest(cwd: string, force = false): {
 	} finally {
 		db.close();
 	}
+	const todoSyncWarning = tryFlushTodoBoardNonFatal(paths.toplevel);
+	if (todoSyncWarning) out.todoSyncWarning = todoSyncWarning;
+	return out;
 }
 
 function requireReadableReview(cwd: string, row: MergeRequestRecord): void {
@@ -1084,23 +1961,29 @@ export function recordVerdict(
 	requestId: number,
 	verdict: "approved" | "changes_requested" | "blocked_human",
 	feedback: string,
-): { request: MergeRequestRecord; devOmpPid: number | null } {
+): { request: MergeRequestRecord; devOmpPid: number | null; todoSyncWarning?: string } {
 	const paths = resolveRepoPaths(cwd);
 	if (!paths) throw new Error(`目录不是有效的 Git 工作树: ${cwd}`);
+	let out: { request: MergeRequestRecord; devOmpPid: number | null; todoSyncWarning?: string };
 	const db = openDb(paths.dbPath, false);
 	try {
+		const meta = getMeta(db);
+		assertMainBranch(paths.toplevel, meta, "提交审校结论");
 		let candidate: MergeRequestRecord | undefined;
 		if (verdict === "approved") {
-			const row = db.query("SELECT * FROM merge_requests WHERE id = ?").get(requestId);
+			const row = db.query("SELECT * FROM merge_requests WHERE id = ?").get(requestId) as any;
 			if (!row) throw new Error("未找到合入单据 #" + requestId);
+			if (row.status !== "REVIEWING") {
+				throw new Error(`单据 #${requestId} 当前状态为 ${row.status}，必须先 claim 进入 REVIEWING 状态后才能提交审校结论。`);
+			}
 			candidate = mapRequestRow(row);
 			requireReadableReview(paths.toplevel, candidate);
 		}
-		return withImmediateTx(db, () => {
+		out = withImmediateTx(db, () => {
 			const row = db.query("SELECT * FROM merge_requests WHERE id = ?").get(requestId) as any;
 			if (!row) throw new Error(`未找到单据 #${requestId}`);
-			if (!["REVIEWING", "QUEUED", "BLOCKED_HUMAN"].includes(row.status)) {
-				throw new Error(`单据 #${requestId} 当前状态为 ${row.status}，无法提交审校结论。`);
+			if (row.status !== "REVIEWING") {
+				throw new Error(`单据 #${requestId} 当前状态为 ${row.status}，必须处于 REVIEWING 状态才能提交审校结论。`);
 			}
 			let fb = feedback.trim();
 			let nextSt: MergeStatus;
@@ -1117,7 +2000,13 @@ export function recordVerdict(
 				}
 			}
 
-			db.query("UPDATE merge_requests SET status = ?, review_feedback = ?, updated_at = ? WHERE id = ?").run(nextSt, fb, Date.now(), requestId);
+			db.query("UPDATE merge_requests SET status = ?, review_feedback = ?, claimed_by_pid = NULL, updated_at = ? WHERE id = ?").run(
+				nextSt,
+				fb,
+				Date.now(),
+				requestId,
+			);
+			syncTodoTaskOnMrChange(db, requestId, nextSt, Number(row.round ?? 1), fb);
 			logEvent(db, requestId, "main", `verdict:${verdict}`, row.status, nextSt, fb.slice(0, 240));
 
 			let devPid: number | null = null;
@@ -1141,6 +2030,9 @@ export function recordVerdict(
 	} finally {
 		db.close();
 	}
+	const todoSyncWarning = tryFlushTodoBoardNonFatal(paths.toplevel);
+	if (todoSyncWarning) out.todoSyncWarning = todoSyncWarning;
+	return out;
 }
 
 export function executeLocalMerge(cwd: string, requestId: number): {
@@ -1148,6 +2040,7 @@ export function executeLocalMerge(cwd: string, requestId: number): {
 	verifyCmd: string;
 	request: MergeRequestRecord;
 	error?: string;
+	todoSyncWarning?: string;
 } {
 	const paths = resolveRepoPaths(cwd);
 	if (!paths) throw new Error(`目录不是有效的 Git 工作树: ${cwd}`);
@@ -1168,7 +2061,7 @@ export function executeLocalMerge(cwd: string, requestId: number): {
 			row = withImmediateTx(db, () => {
 				const r = db.query("SELECT * FROM merge_requests WHERE id = ?").get(requestId) as any;
 				if (!r) throw new Error(`未找到单据 #${requestId}`);
-				if (!["APPROVED", "REVIEWING"].includes(r.status)) {
+				if (r.status !== "APPROVED") {
 					throw new Error(`单据 #${requestId} 状态为 ${r.status}，须先通过审校 (APPROVED) 才能合入。`);
 				}
 				db.query("UPDATE merge_requests SET status = 'MERGING', pre_merge_main_sha = ?, claimed_by_pid = ?, updated_at = ? WHERE id = ?").run(
@@ -1203,14 +2096,22 @@ export function executeLocalMerge(cwd: string, requestId: number): {
 		}
 	}
 
+	let out: {
+		ok: boolean;
+		verifyCmd: string;
+		request: MergeRequestRecord;
+		error?: string;
+		todoSyncWarning?: string;
+	};
 	const db = openDb(paths.dbPath, false);
 	try {
-		return withImmediateTx(db, () => {
+		out = withImmediateTx(db, () => {
 			const ts = Date.now();
 			if (!mergeOk) {
 				const nextSt: MergeStatus = Number(row.round) >= Number(row.max_rounds) ? "BLOCKED_HUMAN" : "CHANGES_REQUESTED";
 				const fb = `本地 git merge 冲突或失败，已自动 abort 恢复主树：${mergeErr}`;
 				db.query("UPDATE merge_requests SET status = ?, review_feedback = ?, claimed_by_pid = NULL, updated_at = ? WHERE id = ?").run(nextSt, fb, ts, requestId);
+				syncTodoTaskOnMrChange(db, requestId, nextSt, Number(row.round ?? 1), fb);
 				logEvent(db, requestId, "main", "merge_failed", "MERGING", nextSt, fb.slice(0, 240));
 				if (nextSt === "CHANGES_REQUESTED") {
 					enqueueWake(db, "dev", row.source_branch, requestId, "changes_requested", `[合入队列] 单据 #${requestId} 合入失败：${fb}`);
@@ -1231,9 +2132,11 @@ export function executeLocalMerge(cwd: string, requestId: number): {
 					ts,
 					requestId,
 				);
+				syncTodoTaskOnMrChange(db, requestId, "MERGED", Number(row.round ?? 1));
 				logEvent(db, requestId, "main", "merged_no_verify", "MERGING", "MERGED", `合入提交 ${mergedHead.slice(0, 7)}`);
 			} else {
 				db.query("UPDATE merge_requests SET status = 'VERIFYING', merged_sha = ?, updated_at = ? WHERE id = ?").run(mergedHead, ts, requestId);
+				syncTodoTaskOnMrChange(db, requestId, "VERIFYING", Number(row.round ?? 1));
 				logEvent(db, requestId, "main", "enter_verifying", "MERGING", "VERIFYING", verifyCmd);
 			}
 			return {
@@ -1245,6 +2148,9 @@ export function executeLocalMerge(cwd: string, requestId: number): {
 	} finally {
 		db.close();
 	}
+	const todoSyncWarning = tryFlushTodoBoardNonFatal(paths.toplevel);
+	if (todoSyncWarning) out.todoSyncWarning = todoSyncWarning;
+	return out;
 }
 
 export function finalizeVerification(
@@ -1252,13 +2158,15 @@ export function finalizeVerification(
 	requestId: number,
 	passed: boolean,
 	logText: string,
-): { request: MergeRequestRecord; rollbackNote: string; devOmpPid: number | null } {
+): { request: MergeRequestRecord; rollbackNote: string; devOmpPid: number | null; todoSyncWarning?: string } {
 	const paths = resolveRepoPaths(cwd);
 	if (!paths) throw new Error(`目录不是有效的 Git 工作树: ${cwd}`);
 	let row: any;
 	{
 		const db = openDb(paths.dbPath, false);
 		try {
+			const meta = getMeta(db);
+			assertMainBranch(paths.toplevel, meta, "完成门禁验证");
 			row = db.query("SELECT * FROM merge_requests WHERE id = ?").get(requestId);
 			if (!row) throw new Error(`未找到单据 #${requestId}`);
 			if (!["VERIFYING", "MERGING"].includes(row.status)) {
@@ -1285,9 +2193,10 @@ export function finalizeVerification(
 		}
 	}
 
+	let out: { request: MergeRequestRecord; rollbackNote: string; devOmpPid: number | null; todoSyncWarning?: string };
 	const db = openDb(paths.dbPath, false);
 	try {
-		return withImmediateTx(db, () => {
+		out = withImmediateTx(db, () => {
 			const ts = Date.now();
 			let devPid: number | null = null;
 			if (passed) {
@@ -1298,6 +2207,7 @@ export function finalizeVerification(
 					ts,
 					requestId,
 				);
+				syncTodoTaskOnMrChange(db, requestId, "MERGED", Number(row.round ?? 1));
 				logEvent(db, requestId, "main", "verify_passed", row.status, "MERGED", `本地合入完成 (${curHead.slice(0, 7)})，待人工 git push`);
 			} else {
 				const fullFb = `门禁构建验证失败。${rollbackNote}\n${logText.trim()}`.trim();
@@ -1313,6 +2223,7 @@ export function finalizeVerification(
 					ts,
 					requestId,
 				);
+				syncTodoTaskOnMrChange(db, requestId, nextSt, Number(row.round ?? 1), fullFb);
 				logEvent(db, requestId, "main", "verify_failed", row.status, nextSt, rollbackNote);
 				if (nextSt === "CHANGES_REQUESTED") {
 					enqueueWake(
@@ -1336,6 +2247,9 @@ export function finalizeVerification(
 	} finally {
 		db.close();
 	}
+	const todoSyncWarning = tryFlushTodoBoardNonFatal(paths.toplevel);
+	if (todoSyncWarning) out.todoSyncWarning = todoSyncWarning;
+	return out;
 }
 
 export function getQueueSummary(cwd: string): {
@@ -1387,40 +2301,89 @@ export function setPausedState(cwd: string, paused: boolean, reason = ""): Queue
 	}
 }
 
-export function humanGateOverride(cwd: string, requestId: number, action: "approve" | "reject", note = ""): MergeRequestRecord {
+export function humanGateOverride(
+	cwd: string,
+	requestId: number,
+	action: "approve" | "reject" | "requeue",
+	note = "",
+	directMerge = false,
+): MergeRequestRecord & { todoSyncWarning?: string } {
 	const paths = resolveRepoPaths(cwd);
 	if (!paths) throw new Error(`目录不是有效的 Git 工作树: ${cwd}`);
+	const cleanNote = (note || "").trim();
+	let updated: MergeRequestRecord & { todoSyncWarning?: string };
 	const db = openDb(paths.dbPath, false);
 	try {
-		return withImmediateTx(db, () => {
+		updated = withImmediateTx(db, () => {
 			const row = db.query("SELECT * FROM merge_requests WHERE id = ?").get(requestId) as any;
 			if (!row) throw new Error(`未找到单据 #${requestId}`);
+			const oldSt = String(row.status) as MergeStatus;
 			const ts = Date.now();
+			let newSt: MergeStatus;
+
 			if (action === "approve") {
-				db.query("UPDATE merge_requests SET status = 'QUEUED', human_override = 1, claimed_by_pid = NULL, updated_at = ? WHERE id = ?").run(ts, requestId);
-				logEvent(db, requestId, "human", "approve", row.status, "QUEUED", note || "人工放行");
+				if (TERMINAL_STATUSES.includes(oldSt)) {
+					throw new Error(`单据 #${requestId} 已处于终态 ${oldSt}，无法放行。`);
+				}
+				if (oldSt === "MERGING" || oldSt === "VERIFYING") {
+					throw new Error(`单据 #${requestId} 正处于 ${oldSt} 阶段，请先完成验证或通过 merge_finalize_verify 回滚主树。`);
+				}
+				newSt = directMerge ? "APPROVED" : "QUEUED";
+				db.query(
+					"UPDATE merge_requests SET status = ?, human_override = 1, claimed_by_pid = NULL, review_feedback = CASE WHEN ? != '' THEN ? ELSE review_feedback END, updated_at = ? WHERE id = ?",
+				).run(newSt, cleanNote, cleanNote, ts, requestId);
+				syncTodoTaskOnMrChange(db, requestId, newSt, Number(row.round ?? 1), cleanNote);
+				logEvent(db, requestId, "human", "approve", oldSt, newSt, cleanNote || (directMerge ? "人工直通放行" : "人工放行"));
 				enqueueWake(db, "main", row.target_branch, requestId, "human_approved", `[合入队列] 单据 #${requestId} 已被人工放行，请继续处理。`);
-			} else {
+			} else if (action === "reject") {
+				if (oldSt === "MERGED") {
+					throw new Error(`单据 #${requestId} 已完成合入，不能直接驳回。`);
+				}
+				if (oldSt === "MERGING" || oldSt === "VERIFYING") {
+					throw new Error(
+						`单据 #${requestId} 正处于 ${oldSt} 阶段，禁止直接驳回以免主树残留合入提交；请先执行 merge_finalize_verify(passed=false) 触发 git reset --keep 回滚。`,
+					);
+				}
+				newSt = "REJECTED";
+				const finalNote = cleanNote || "人工驳回单据";
 				db.query("UPDATE merge_requests SET status = 'REJECTED', claimed_by_pid = NULL, review_feedback = ?, updated_at = ? WHERE id = ?").run(
-					note || "人工驳回单据",
+					finalNote,
 					ts,
 					requestId,
 				);
-				logEvent(db, requestId, "human", "reject", row.status, "REJECTED", note || "人工驳回");
-				enqueueWake(db, "dev", row.source_branch, requestId, "human_rejected", `[合入队列] 单据 #${requestId} 已被人工驳回：${note || "请核查"}`);
+				syncTodoTaskOnMrChange(db, requestId, newSt, Number(row.round ?? 1), finalNote);
+				logEvent(db, requestId, "human", "reject", oldSt, newSt, cleanNote || "人工驳回");
+				enqueueWake(db, "dev", row.source_branch, requestId, "human_rejected", `[合入队列] 单据 #${requestId} 已被人工驳回：${cleanNote || "请核查"}`);
+			} else {
+				if (oldSt === "MERGED") {
+					throw new Error(`单据 #${requestId} 已合入，无需重新入队。`);
+				}
+				if (oldSt === "MERGING" || oldSt === "VERIFYING") {
+					throw new Error(
+						`单据 #${requestId} 正处于 ${oldSt} 阶段，禁止直接重新入队以免主树残留合入提交；请先执行 merge_finalize_verify(passed=false) 回滚主树。`,
+					);
+				}
+				newSt = "QUEUED";
+				db.query("UPDATE merge_requests SET status = 'QUEUED', claimed_by_pid = NULL, updated_at = ? WHERE id = ?").run(ts, requestId);
+				syncTodoTaskOnMrChange(db, requestId, newSt, Number(row.round ?? 1), cleanNote);
+				logEvent(db, requestId, "human", "requeue", oldSt, newSt, cleanNote || "手动重新入队");
+				enqueueWake(db, "main", row.target_branch, requestId, "review_ready", `[合入队列] 单据 #${requestId} (${row.source_branch} @ ${String(row.head_sha).slice(0, 7)}) 已重新入队待审。`);
 			}
 			return mapRequestRow(db.query("SELECT * FROM merge_requests WHERE id = ?").get(requestId));
 		});
 	} finally {
 		db.close();
 	}
+	const todoSyncWarning = tryFlushTodoBoardNonFatal(paths.toplevel);
+	if (todoSyncWarning) updated.todoSyncWarning = todoSyncWarning;
+	return updated;
 }
 
 export function issueReworkOrder(
 	cwd: string,
 	sourceBranch: string,
 	feedback: string,
-): { request: MergeRequestRecord; devOmpPid: number | null } {
+): { request: MergeRequestRecord; devOmpPid: number | null; todoSyncWarning?: string } {
 	let paths = resolveRepoPaths(cwd);
 	if (!paths) throw new Error(`目录不是有效的 Git 工作树: ${cwd}`);
 	if (!fs.existsSync(paths.dbPath)) {
@@ -1437,16 +2400,19 @@ export function issueReworkOrder(
 		throw new Error(`未找到分支 ${targetBr} 对应的工作树（当前工作树分支: ${worktrees.map(w => w.branch).join(", ")}）。`);
 	}
 
+	let out: { request: MergeRequestRecord; devOmpPid: number | null; todoSyncWarning?: string };
 	const db = openDb(paths.dbPath, false);
 	try {
 		const meta = getMeta(db);
+		assertMainBranch(paths.toplevel, meta, "下发返工单");
 		if (targetBr === meta.target_branch) {
 			throw new Error(`不能向集成分支 ${meta.target_branch} 自身下发返工单。`);
 		}
 		const headSha = wt.head_sha || currentBranchAndHead(wt.path).headSha;
 		const { baseSha, files: changedFiles } = computeChangedFiles(paths.toplevel, meta.target_branch, headSha);
+		const sensitiveHits = matchSensitiveFiles(changedFiles, meta.blocked_globs);
 
-		return withImmediateTx(db, () => {
+		out = withImmediateTx(db, () => {
 			const ts = Date.now();
 			const existing = db
 				.query(
@@ -1462,26 +2428,59 @@ export function issueReworkOrder(
 			if (existing) {
 				reqId = Number(existing.id);
 				const prevRound = Number(existing.round ?? 1);
+				const maxRounds = Number(existing.max_rounds ?? meta.max_rounds);
 				roundNum = existing.status === "CHANGES_REQUESTED" && existing.head_sha !== headSha ? prevRound + 1 : prevRound;
-				if (roundNum >= Number(existing.max_rounds ?? meta.max_rounds)) {
+				if (sensitiveHits.length > 0 && !existing.human_override) {
 					nextSt = "BLOCKED_HUMAN";
-					finalFb = `[已达最大打回轮次 ${roundNum}/${existing.max_rounds}，转人工介入] ${fb}`;
+					finalFb = `[命中敏感路径保护 (${sensitiveHits.slice(0, 5).join(", ")})，转人工介入] ${fb}`;
+				} else if (roundNum > maxRounds) {
+					nextSt = "BLOCKED_HUMAN";
+					finalFb = `[已达最大打回轮次 ${roundNum}/${maxRounds}，转人工介入] ${fb}`;
 				}
 				db.query(
-					"UPDATE merge_requests SET status = ?, head_sha = ?, base_sha = ?, round = ?, changed_files_json = ?, review_feedback = ?, claimed_by_pid = NULL, updated_at = ? WHERE id = ?",
-				).run(nextSt, headSha, baseSha, roundNum, JSON.stringify(changedFiles), finalFb, ts, reqId);
+					"UPDATE merge_requests SET status = ?, head_sha = ?, base_sha = ?, round = ?, changed_files_json = ?, sensitive_hits_json = ?, review_feedback = ?, claimed_by_pid = NULL, updated_at = ? WHERE id = ?",
+				).run(nextSt, headSha, baseSha, roundNum, JSON.stringify(changedFiles), JSON.stringify(sensitiveHits), finalFb, ts, reqId);
+				syncTodoTaskOnMrChange(db, reqId, nextSt, roundNum, finalFb);
 				logEvent(db, reqId, "main", "issue_rework", existing.status, nextSt, finalFb.slice(0, 240));
 			} else {
+				if (sensitiveHits.length > 0) {
+					nextSt = "BLOCKED_HUMAN";
+					finalFb = `[命中敏感路径保护 (${sensitiveHits.slice(0, 5).join(", ")})，转人工介入] ${fb}`;
+				}
+				const activeTask = db
+					.query(
+						"SELECT id FROM todo_tasks WHERE assigned_branch = ? AND status IN ('ASSIGNED', 'IN_PROGRESS', 'IN_REVIEW', 'BLOCKED') ORDER BY id DESC LIMIT 1",
+					)
+					.get(targetBr) as { id: number } | null;
+				const linkedTaskId = activeTask ? Number(activeTask.id) : null;
 				const ins = db
 					.query(
-						"INSERT INTO merge_requests(source_branch, source_worktree, target_branch, head_sha, base_sha, status, round, max_rounds, summary, test_notes, changed_files_json, sensitive_hits_json, conflict_status, review_feedback, created_at, updated_at) " +
-							"VALUES(?, ?, ?, ?, ?, 'CHANGES_REQUESTED', 1, ?, '主分支主动下发返工单', '', ?, '[]', 'unknown', ?, ?, ?)",
+						"INSERT INTO merge_requests(source_branch, source_worktree, target_branch, head_sha, base_sha, status, round, max_rounds, summary, test_notes, changed_files_json, sensitive_hits_json, conflict_status, review_feedback, todo_task_id, created_at, updated_at) " +
+							"VALUES(?, ?, ?, ?, ?, ?, 1, ?, '主分支主动下发返工单', '', ?, ?, 'unknown', ?, ?, ?, ?)",
 					)
-					.run(targetBr, wt.path, meta.target_branch, headSha, baseSha, meta.max_rounds, JSON.stringify(changedFiles), finalFb, ts, ts);
+					.run(
+						targetBr,
+						wt.path,
+						meta.target_branch,
+						headSha,
+						baseSha,
+						nextSt,
+						meta.max_rounds,
+						JSON.stringify(changedFiles),
+						JSON.stringify(sensitiveHits),
+						finalFb,
+						linkedTaskId,
+						ts,
+						ts,
+					);
 				reqId = Number(ins.lastInsertRowid);
-				logEvent(db, reqId, "main", "issue_rework", null, "CHANGES_REQUESTED", finalFb.slice(0, 240));
+				if (linkedTaskId !== null) {
+					syncTodoTaskOnMrChange(db, reqId, nextSt, 1, finalFb);
+				}
+				logEvent(db, reqId, "main", "issue_rework", null, nextSt, finalFb.slice(0, 240));
 			}
 
+			let devPid: number | null = null;
 			if (nextSt === "CHANGES_REQUESTED") {
 				enqueueWake(
 					db,
@@ -1491,9 +2490,9 @@ export function issueReworkOrder(
 					"changes_requested",
 					`[主分支返工单 #${reqId}] 针对分支 ${targetBr} (${headSha.slice(0, 7)}，第 ${roundNum} 轮) 的返工要求：\n${finalFb}`,
 				);
+				const peer = db.query("SELECT omp_pid FROM peers WHERE branch = ? ORDER BY updated_at DESC LIMIT 1").get(targetBr) as { omp_pid: number | null } | null;
+				if (peer?.omp_pid && isPidAlive(peer.omp_pid)) devPid = Number(peer.omp_pid);
 			}
-			const peer = db.query("SELECT omp_pid FROM peers WHERE branch = ? ORDER BY updated_at DESC LIMIT 1").get(targetBr) as { omp_pid: number | null } | null;
-			const devPid = peer?.omp_pid && isPidAlive(peer.omp_pid) ? Number(peer.omp_pid) : null;
 			return {
 				request: mapRequestRow(db.query("SELECT * FROM merge_requests WHERE id = ?").get(reqId)),
 				devOmpPid: devPid,
@@ -1502,4 +2501,7 @@ export function issueReworkOrder(
 	} finally {
 		db.close();
 	}
+	const todoSyncWarning = tryFlushTodoBoardNonFatal(paths.toplevel);
+	if (todoSyncWarning) out.todoSyncWarning = todoSyncWarning;
+	return out;
 }
