@@ -298,20 +298,22 @@ class TestLuauI18nParity(unittest.TestCase):
         self.assertIn("in_flight", self.host_code)
         self.assertIn("debounce", self.host_code)
 
-        # CLI argument contracts in host.luau
+        # CLI argument contracts in host.luau (single-arg --opt=val for string/path flags)
         for cli_snippet in (
-            '"todo", "add", "--title"',
+            '"--cwd=" .. cwd',
+            '"todo", "add", "--title=" .. title',
             '"todo", "assign", "--id"',
             '"todo", "assign", "--card-line"',
+            '"--branch=" .. branch',
             '"todo", "unbind", "--id"',
             '"--requeue-board"',
             '"todo", "auto"',
             '"todo", "sync"',
-            '"rework", "--branch"',
-            '"--feedback"',
+            '"rework", "--branch=" .. branch',
+            '"--feedback=" .. feedback',
             '"--direct-merge"',
-            '"--note"',
-            '"config", "--verify-cmd"',
+            '"--note=" .. note',
+            '"config", "--verify-cmd=" .. verify_cmd',
         ):
             self.assertIn(cli_snippet, self.host_code, f"host.luau missing CLI snippet {cli_snippet}")
 
@@ -322,6 +324,70 @@ class TestLuauI18nParity(unittest.TestCase):
         # Dock hints include u / n / g / t / 1-4
         for key_hint in ('"u"', '"n"', '"g"', '"t"', '"1-4"'):
             self.assertIn(key_hint, self.host_code, f"host.luau missing dock/key hint {key_hint}")
+
+    def test_luau_bugfix_and_safety_contracts(self) -> None:
+        """Static regression guards for #28 Luau call-chain bugfixes."""
+        # 1. No two-arg CLI flags for user/path strings (prevents argparse SystemExit(2) on leading '-')
+        for forbidden_two_arg in (
+            r'"--cwd"\s*,',
+            r'"--title"\s*,',
+            r'"--note"\s*[,\)]',
+            r'"--feedback"\s*,',
+            r'"--verify-cmd"\s*,',
+            r'"--branch"\s*,',
+        ):
+            self.assertNotRegex(
+                self.host_code,
+                forbidden_two_arg,
+                f"host.luau must use '--opt=' .. val format instead of two-arg {forbidden_two_arg}",
+            )
+
+        # 2. Userdata-safe probing in window.luau (no type(git_cx/git_api) == "table")
+        self.assertNotIn('type(git_cx) == "table"', self.window_code)
+        self.assertNotIn('type(git_api) == "table"', self.window_code)
+        self.assertIn("git_cx.annotate", self.window_code)
+        self.assertIn(".button", self.window_code)
+
+        # 3. No cross-repo fallback `or active_snapshot` or statusbar hijack `or snap.initialized`
+        self.assertNotIn("or active_snapshot", self.host_code)
+        self.assertNotIn("or snap.initialized", self.host_code)
+
+        # 4. Non-git response clears active_snapshot and caches non-git marker
+        self.assertIn("is_non_git_response", self.host_code)
+        self.assertIn("active_snapshot = nil", self.host_code)
+
+        # 5. Multi-repo polling iterates deduplicated targets without single-block break
+        self.assertIn("collect_poll_targets", self.host_code)
+
+        # 6. Window IPC timeouts cover serial host CLI round-trips
+        self.assertRegex(
+            self.window_code,
+            r"send_prompt_result[\s\S]*?timeout_ms\s*=\s*28000",
+            "send_prompt_result timeout must be 28000ms",
+        )
+        self.assertRegex(
+            self.window_code,
+            r'"get_dispatchable_peers"[\s\S]*?timeout_ms\s*=\s*15000',
+            "get_dispatchable_peers timeout must be 15000ms",
+        )
+        self.assertRegex(
+            self.window_code,
+            r'"toggle_pause"[\s\S]*?timeout_ms\s*=\s*28000',
+            "toggle_pause timeout must be 28000ms",
+        )
+
+        # 7. Pre-check main worktree before prompt_op, detached guard, safe async render, case-insensitive command_finished
+        self.assertIn("ensure_main_worktree_before_prompt", self.host_code)
+        self.assertIn("safe_render_block", self.host_code)
+        self.assertIn('sel_peer.branch ~= "(detached)"', self.host_code)
+        self.assertIn("string.lower(ev.line)", self.host_code)
+        self.assertIn("git.exe", self.host_code)
+        self.assertIn("cmake.exe", self.host_code)
+        self.assertRegex(
+            self.host_code,
+            r'k == "q" or k == "escape"[\s\S]*?return true',
+            "q/escape handler must return true after closing block",
+        )
 
     def test_t_call_placeholders_match_locale_templates(self) -> None:
         """Every t('key', { ... }) call supplies all placeholders declared by the locale string."""

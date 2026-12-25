@@ -103,7 +103,7 @@ end
 
 local function send_prompt_result(cx: WindowCx, payload: { [string]: any })
 	pcall(function()
-		cx.hosts:send(nil, payload, { timeout_ms = 15000 }):next(function(res: any, err: string?, tcx: WindowCx?)
+		cx.hosts:send(nil, payload, { timeout_ms = 28000 }):next(function(res: any, err: string?, tcx: WindowCx?)
 			if type(res) == "table" then
 				if type(res.chip) == "table" then
 					apply_chip(res.chip)
@@ -174,13 +174,40 @@ local function is_dir_or_child(candidate_cwd: string, target_root: string): bool
 end
 
 local function focus_worktree_pane(cx: WindowCx, worktree_path: string, source_pane: number?)
+	local target_key = norm_key(worktree_path)
 	local target_pane: number? = nil
 	local ok_agents, agents = pcall(function()
 		return cx.agents:list()
 	end)
-	if ok_agents and type(agents) == "table" then
-		for _, ag in agents do
-			if ag.cwd and is_dir_or_child(ag.cwd, worktree_path) then
+	local agent_list: { any } = if ok_agents and type(agents) == "table" then (agents :: any) else {}
+	local panes = cx.session:panes()
+
+	-- Pass 1: exact directory match first (prevents nested .worktrees/ panes from stealing main worktree focus)
+	if target_key ~= "" then
+		for _, ag in agent_list do
+			if ag.pane ~= source_pane and ag.cwd and norm_key(ag.cwd) == target_key then
+				target_pane = ag.pane
+				break
+			end
+		end
+		if target_pane == nil then
+			for _, p in panes do
+				if p.pane ~= source_pane and p.block ~= BLOCK_KIND and p.cwd and norm_key(p.cwd) == target_key then
+					if p.kind == "agent" or p.program == "omp" then
+						target_pane = p.pane
+						break
+					elseif target_pane == nil then
+						target_pane = p.pane
+					end
+				end
+			end
+		end
+	end
+
+	-- Pass 2: fallback to child directory match
+	if target_pane == nil then
+		for _, ag in agent_list do
+			if ag.pane ~= source_pane and ag.cwd and is_dir_or_child(ag.cwd, worktree_path) then
 				target_pane = ag.pane
 				break
 			end
@@ -188,7 +215,7 @@ local function focus_worktree_pane(cx: WindowCx, worktree_path: string, source_p
 	end
 
 	if target_pane == nil then
-		for _, p in cx.session:panes() do
+		for _, p in panes do
 			if p.pane ~= source_pane and p.block ~= BLOCK_KIND and p.cwd and is_dir_or_child(p.cwd, worktree_path) then
 				if p.kind == "agent" or p.program == "omp" then
 					target_pane = p.pane
@@ -258,23 +285,33 @@ local function open_worktree_diff(
 
 	pcall(function()
 		local opened = cx.git:open(worktree_path, { how = "glimpse" })
-		if opened and type((opened :: any).next) == "function" then
-			(opened :: any):next(function(pane: any, _err: string?, tcx: WindowCx?)
-				if pane ~= nil and tcx and base_sha and base_sha ~= "" and head_sha and head_sha ~= "" then
-					pcall(function()
-						local git_cx: any = tcx.git
-						if type(git_cx) == "table" and type(git_cx.annotate) == "function" then
-							git_cx:annotate(pane, {
-								source = {
-									kind = "range",
-									oldest = base_sha,
-									newest = head_sha,
-								},
-							})
-						end
-					end)
-				end
+		if opened ~= nil then
+			local ok_next, next_fn = pcall(function()
+				return (opened :: any).next
 			end)
+			if ok_next and type(next_fn) == "function" then
+				(opened :: any):next(function(pane: any, _err: string?, tcx: WindowCx?)
+					if pane ~= nil and tcx and base_sha and base_sha ~= "" and head_sha and head_sha ~= "" then
+						pcall(function()
+							local git_cx: any = tcx.git
+							if git_cx ~= nil then
+								local ok_fn, annotate_fn = pcall(function()
+									return git_cx.annotate
+								end)
+								if ok_fn and type(annotate_fn) == "function" then
+									git_cx:annotate(pane, {
+										source = {
+											kind = "range",
+											oldest = base_sha,
+											newest = head_sha,
+										},
+									})
+								end
+							end
+						end)
+					end
+				end)
+			end
 		end
 	end)
 end
@@ -319,7 +356,7 @@ local function handle_prompt_op(cx: WindowCx, url: string)
 			return
 		end
 		pcall(function()
-			cx.hosts:send(nil, { kind = "get_dispatchable_peers", cwd = cwd }, { timeout_ms = 8000 }):next(function(res: any, err: string?, tcx: WindowCx?)
+			cx.hosts:send(nil, { kind = "get_dispatchable_peers", cwd = cwd }, { timeout_ms = 15000 }):next(function(res: any, err: string?, tcx: WindowCx?)
 				if not tcx then
 					return
 				end
@@ -623,16 +660,23 @@ local function register_chrome()
 		end,
 	})
 
-	local git_api = (tern :: any).git
-	if type(git_api) == "table" and type(git_api.button) == "function" then
-		git_api.button({
-			id = "omp_merge_queue",
-			title = t("window.files_btn_title"),
-			icon = "branch",
-			run = function(info: any, cx: WindowCx)
-				open_queue_block(cx, "beside", info.root)
-			end,
-		})
+	local ok_git, git_api = pcall(function()
+		return (tern :: any).git
+	end)
+	if ok_git and git_api ~= nil then
+		local ok_btn, btn_fn = pcall(function()
+			return (git_api :: any).button
+		end)
+		if ok_btn and type(btn_fn) == "function" then
+			btn_fn({
+				id = "omp_merge_queue",
+				title = t("window.files_btn_title"),
+				icon = "branch",
+				run = function(info: any, cx: WindowCx)
+					open_queue_block(cx, "beside", info.root)
+				end,
+			})
+		end
 	end
 
 	tern.command({
@@ -664,9 +708,16 @@ local function register_chrome()
 		run = function(cx: WindowCx)
 			local cwd = focused_cwd(cx) or ""
 			pcall(function()
-				cx.hosts:send(nil, { kind = "toggle_pause", cwd = cwd }, { timeout_ms = 5000 }):next(function(res: any, _err: string?, _tcx: WindowCx?)
-					if type(res) == "table" and type(res.chip) == "table" then
-						apply_chip(res.chip)
+				cx.hosts:send(nil, { kind = "toggle_pause", cwd = cwd }, { timeout_ms = 28000 }):next(function(res: any, err: string?, tcx: WindowCx?)
+					if type(res) == "table" then
+						if type(res.chip) == "table" then
+							apply_chip(res.chip)
+						end
+						if res.ok == false and tcx and type(res.error) == "string" and res.error ~= "" and res.toasted ~= true then
+							tcx:toast("error", t("queue.toast_op_failed"), res.error)
+						end
+					elseif err and tcx then
+						tcx:toast("error", t("queue.toast_op_failed"), err)
 					end
 				end)
 			end)

@@ -608,7 +608,7 @@ end
 
 local function run_cli(cwd: string, cli_args: { string }, cb: (ok: boolean, data: any, err: string?) -> ())
 	local py = resolve_python_exe()
-	local argv: { string } = { py, "-B", "-E", cli_script_path(), "--cwd", cwd, "--json" }
+	local argv: { string } = { py, "-B", "-E", cli_script_path(), "--cwd=" .. cwd, "--json" }
 	for _, a in cli_args do
 		table.insert(argv, a)
 	end
@@ -637,6 +637,32 @@ local function run_cli(cwd: string, cli_args: { string }, cb: (ok: boolean, data
 	end
 end
 
+local function is_non_git_response(data: any, err: string?): boolean
+	if type(data) == "table" and data.is_git == false then
+		return true
+	end
+	if type(err) == "string" and err ~= "" then
+		local low = string.lower(err)
+		if
+			string.find(low, "not a git repository", 1, true)
+			or string.find(low, "not in a git directory", 1, true)
+			or string.find(low, "outside a git", 1, true)
+		then
+			return true
+		end
+	end
+	return false
+end
+
+local function safe_render_block(state: QueueBlockState)
+	if running_blocks[state.cx.pane] ~= state then
+		return
+	end
+	pcall(function()
+		state.cx:render()
+	end)
+end
+
 local ensure_poll_loop: () -> ()
 
 local function broadcast_snapshot(cwd: string, snap: QueueSnapshot)
@@ -654,8 +680,23 @@ local function broadcast_snapshot(cwd: string, snap: QueueSnapshot)
 		end
 	end
 
-	if active_widget_cwd == "" or norm_key(active_widget_cwd) == dkey or snap.initialized then
-		active_widget_cwd = cwd
+	local active_key = norm_key(active_widget_cwd)
+	local matches_active = (active_widget_cwd == "" or active_key == dkey)
+	if not matches_active and snap.toplevel and snap.toplevel ~= "" then
+		matches_active = (norm_key(snap.toplevel) == active_key)
+	end
+	if not matches_active and snap.peers then
+		for _, p in snap.peers do
+			if norm_key(p.worktree_path) == active_key then
+				matches_active = true
+				break
+			end
+		end
+	end
+	if matches_active then
+		if active_widget_cwd == "" then
+			active_widget_cwd = cwd
+		end
 		active_snapshot = snap
 	end
 
@@ -679,9 +720,7 @@ local function broadcast_snapshot(cwd: string, snap: QueueSnapshot)
 			bstate.loading = false
 			bstate.error_msg = nil
 			sync_selection(bstate)
-			pcall(function()
-				bstate.cx:render()
-			end)
+			safe_render_block(bstate)
 		end
 	end
 
@@ -763,6 +802,18 @@ refresh_dir = function(cwd: string, on_done: ((snap: QueueSnapshot?, err: string
 		if ok and type(data) == "table" then
 			snap = data :: QueueSnapshot
 			broadcast_snapshot(cwd, snap)
+		elseif is_non_git_response(data, err) then
+			local non_git_snap: QueueSnapshot = {
+				ok = false,
+				is_git = false,
+				initialized = false,
+				error = err,
+			}
+			snapshots_by_dir[dkey] = non_git_snap
+			if norm_key(active_widget_cwd) == dkey then
+				active_snapshot = nil
+				pcall(tern.chrome.refresh)
+			end
 		end
 
 		local done_waiters = st.waiters
@@ -785,29 +836,57 @@ refresh_dir = function(cwd: string, on_done: ((snap: QueueSnapshot?, err: string
 	end)
 end
 
+local function collect_poll_targets(): { string }
+	local targets: { string } = {}
+	local seen_keys: { [string]: boolean } = {}
+	local seen_repos: { [string]: boolean } = {}
+
+	local function try_add(cwd: string, snap_hint: QueueSnapshot?)
+		if cwd == "" then
+			return
+		end
+		local dkey = norm_key(cwd)
+		if seen_keys[dkey] then
+			return
+		end
+		local cached = snap_hint or snapshots_by_dir[dkey]
+		if cached and cached.is_git == false then
+			return
+		end
+		if cached and type(cached.common_dir) == "string" and cached.common_dir ~= "" then
+			local rkey = norm_key(cached.common_dir)
+			if seen_repos[rkey] then
+				return
+			end
+			seen_repos[rkey] = true
+		end
+		seen_keys[dkey] = true
+		table.insert(targets, cwd)
+	end
+
+	for _, bstate in running_blocks do
+		try_add(bstate.cwd, bstate.snap)
+	end
+	if active_snapshot ~= nil and active_snapshot.is_git == true and active_snapshot.initialized == true and active_widget_cwd ~= "" then
+		try_add(active_widget_cwd, active_snapshot)
+	end
+	return targets
+end
+
 ensure_poll_loop = function()
 	if poll_timer_active then
 		return
 	end
 	prune_dead_blocks()
-	local has_blocks = next(running_blocks) ~= nil
-	local has_init_widget = (active_snapshot ~= nil and active_snapshot.initialized == true and active_widget_cwd ~= "")
-	if not has_blocks and not has_init_widget then
+	if #collect_poll_targets() == 0 then
 		return
 	end
 	poll_timer_active = true
 	tern.timer(3000, function()
 		poll_timer_active = false
 		prune_dead_blocks()
-		local target_cwd = ""
-		for _, bstate in running_blocks do
-			target_cwd = bstate.cwd
-			break
-		end
-		if target_cwd == "" and active_snapshot and active_snapshot.initialized then
-			target_cwd = active_widget_cwd
-		end
-		if target_cwd == "" then
+		local targets = collect_poll_targets()
+		if #targets == 0 then
 			return
 		end
 		if poll_in_flight then
@@ -815,10 +894,16 @@ ensure_poll_loop = function()
 			return
 		end
 		poll_in_flight = true
-		refresh_dir(target_cwd, function()
-			poll_in_flight = false
-			ensure_poll_loop()
-		end, nil)
+		local remaining = #targets
+		for _, target_cwd in targets do
+			refresh_dir(target_cwd, function()
+				remaining -= 1
+				if remaining <= 0 then
+					poll_in_flight = false
+					ensure_poll_loop()
+				end
+			end, nil)
+		end
 	end)
 end
 
@@ -1030,64 +1115,71 @@ tern.on("widget_action", function(ev: WidgetActionEvent, cx: EffectCx)
 	if ev.widget ~= "queue" or active_widget_cwd == "" then
 		return
 	end
+	local widget_cwd = active_widget_cwd
 	local act = ev.act
 	if act == "init_default" then
-		run_cli(active_widget_cwd, { "init" }, function(ok, _, err)
+		run_cli(widget_cwd, { "init" }, function(ok, _, err)
 			if ok then
 				cx:toast("success", t("queue.toast_inited"))
-				refresh_dir(active_widget_cwd, nil, nil)
+				refresh_dir(widget_cwd, nil, nil)
 			else
 				cx:toast("error", t("queue.toast_op_failed"), err)
 			end
 		end)
 	elseif act == "init_gate" then
-		run_cli(active_widget_cwd, { "init", "--verify-cmd", "cmake --build build --config Release" }, function(ok, _, err)
+		run_cli(widget_cwd, { "init", "--verify-cmd=cmake --build build --config Release" }, function(ok, _, err)
 			if ok then
 				cx:toast("success", t("queue.toast_inited"))
-				refresh_dir(active_widget_cwd, nil, nil)
+				refresh_dir(widget_cwd, nil, nil)
 			else
 				cx:toast("error", t("queue.toast_op_failed"), err)
 			end
 		end)
 	elseif act == "pause" then
-		run_cli(active_widget_cwd, { "pause" }, function(ok, _, err)
+		run_cli(widget_cwd, { "pause" }, function(ok, _, err)
 			if ok then
 				cx:toast("info", t("queue.toast_paused"))
-				refresh_dir(active_widget_cwd, nil, nil)
+				refresh_dir(widget_cwd, nil, nil)
 			else
 				cx:toast("error", t("queue.toast_op_failed"), err)
 			end
 		end)
 	elseif act == "resume" then
-		run_cli(active_widget_cwd, { "resume" }, function(ok, _, err)
+		run_cli(widget_cwd, { "resume" }, function(ok, _, err)
 			if ok then
 				cx:toast("success", t("queue.toast_resumed"))
-				refresh_dir(active_widget_cwd, nil, nil)
+				refresh_dir(widget_cwd, nil, nil)
 			else
 				cx:toast("error", t("queue.toast_op_failed"), err)
 			end
 		end)
 	elseif act == "refresh" then
-		refresh_dir(active_widget_cwd, nil, nil)
+		refresh_dir(widget_cwd, nil, nil)
 	elseif string.sub(act, 1, 8) == "approve:" then
 		-- Hover card keeps single-click normal approve (QUEUED) to prevent accidental direct merge.
 		local id_str = string.sub(act, 9)
-		local target_cwd = resolve_main_worktree_cwd_from_snap(active_snapshot) or active_widget_cwd
-		run_cli(target_cwd, { "approve", "--id", id_str }, function(ok, _, err)
+		local target_cwd = resolve_main_worktree_cwd_from_snap(active_snapshot) or widget_cwd
+		run_cli(target_cwd, { "approve", "--id", id_str }, function(ok, cli_data, err)
 			if ok then
 				cx:toast("success", t("queue.toast_approved", { id = id_str }))
-				refresh_dir(active_widget_cwd, nil, nil)
+				if type(cli_data) == "table" and type(cli_data.todo_sync_warning) == "string" and cli_data.todo_sync_warning ~= "" then
+					cx:toast("warning", cli_data.todo_sync_warning)
+				end
+				refresh_dir(widget_cwd, nil, nil)
 			else
 				cx:toast("error", t("queue.toast_op_failed"), err)
 			end
 		end)
 	elseif string.sub(act, 1, 7) == "reject:" then
 		local id_str = string.sub(act, 8)
-		local target_cwd = resolve_main_worktree_cwd_from_snap(active_snapshot) or active_widget_cwd
-		run_cli(target_cwd, { "reject", "--id", id_str }, function(ok, _, err)
+		local target_cwd = resolve_main_worktree_cwd_from_snap(active_snapshot) or widget_cwd
+		run_cli(target_cwd, { "reject", "--id", id_str }, function(ok, cli_data, err)
 			if ok then
 				cx:toast("info", t("queue.toast_rejected", { id = id_str }))
-				refresh_dir(active_widget_cwd, nil, nil)
+				if type(cli_data) == "table" and type(cli_data.todo_sync_warning) == "string" and cli_data.todo_sync_warning ~= "" then
+					cx:toast("warning", cli_data.todo_sync_warning)
+				end
+				refresh_dir(widget_cwd, nil, nil)
 			else
 				cx:toast("error", t("queue.toast_op_failed"), err)
 			end
@@ -1104,21 +1196,34 @@ tern.on("locale", function(_ev: LocaleEvent)
 	pcall(tern.chrome.refresh)
 	prune_dead_blocks()
 	for _, bstate in running_blocks do
-		pcall(function()
-			bstate.cx:render()
-		end)
+		safe_render_block(bstate)
 	end
 end)
 
 tern.on("cwd", function(ev: CwdEvent, _cx: EffectCx)
 	if ev.path and ev.path ~= "" then
 		active_widget_cwd = ev.path
+		local cached = snapshots_by_dir[norm_key(ev.path)]
+		if cached then
+			active_snapshot = if cached.is_git then cached else nil
+			pcall(tern.chrome.refresh)
+		end
 		refresh_dir(ev.path, nil, 150)
 	end
 end)
 
 tern.on("command_finished", function(ev: CommandFinishedEvent, _cx: EffectCx)
-	if active_widget_cwd ~= "" and (string.find(ev.line, "git ", 1, true) or string.find(ev.line, "omp", 1, true) or string.find(ev.line, "cmake ", 1, true)) then
+	if active_widget_cwd == "" or type(ev.line) ~= "string" then
+		return
+	end
+	local low = string.lower(ev.line)
+	if
+		string.find(low, "git ", 1, true)
+		or string.find(low, "git.exe", 1, true)
+		or string.find(low, "omp", 1, true)
+		or string.find(low, "cmake ", 1, true)
+		or string.find(low, "cmake.exe", 1, true)
+	then
 		refresh_dir(active_widget_cwd, nil, 350)
 	end
 end)
@@ -1195,7 +1300,7 @@ local function handle_prompt_result(ev: HostMessage, cx: EffectCx, data: { [stri
 				return
 			end
 			target_cwd = main_cwd
-			cli_args = { "todo", "add", "--title", title }
+			cli_args = { "todo", "add", "--title=" .. title }
 			ok_toast = t("queue.toast_todo_added", { title = title })
 		elseif op == "todo_assign" then
 			local main_cwd = resolve_main_worktree_cwd_from_snap(snap)
@@ -1216,9 +1321,9 @@ local function handle_prompt_result(ev: HostMessage, cx: EffectCx, data: { [stri
 			end
 			target_cwd = main_cwd
 			if data.id ~= nil then
-				cli_args = { "todo", "assign", "--id", tostring(data.id), "--branch", branch }
+				cli_args = { "todo", "assign", "--id", tostring(data.id), "--branch=" .. branch }
 			elseif data.card_line ~= nil then
-				cli_args = { "todo", "assign", "--card-line", tostring(data.card_line), "--branch", branch }
+				cli_args = { "todo", "assign", "--card-line", tostring(data.card_line), "--branch=" .. branch }
 			else
 				pcall(function()
 					ev:reply({ ok = false, error = "missing id or card_line" })
@@ -1284,8 +1389,7 @@ local function handle_prompt_result(ev: HostMessage, cx: EffectCx, data: { [stri
 			cli_args = { "reject", "--id", tostring(data.id) }
 			local note = tostring(data.note or "")
 			if note ~= "" then
-				table.insert(cli_args, "--note")
-				table.insert(cli_args, note)
+				table.insert(cli_args, "--note=" .. note)
 			end
 			ok_toast = t("queue.toast_rejected", { id = tostring(data.id) })
 		elseif op == "rework_peer" then
@@ -1307,7 +1411,7 @@ local function handle_prompt_result(ev: HostMessage, cx: EffectCx, data: { [stri
 				return
 			end
 			target_cwd = main_cwd
-			cli_args = { "rework", "--branch", branch, "--feedback", feedback }
+			cli_args = { "rework", "--branch=" .. branch, "--feedback=" .. feedback }
 			ok_toast = t("queue.toast_rework_sent", { branch = branch })
 		elseif op == "config_verify" then
 			local main_cwd = resolve_main_worktree_cwd_from_snap(snap)
@@ -1321,7 +1425,7 @@ local function handle_prompt_result(ev: HostMessage, cx: EffectCx, data: { [stri
 			end
 			local verify_cmd = tostring(data.verify_cmd or "")
 			target_cwd = main_cwd
-			cli_args = { "config", "--verify-cmd", verify_cmd }
+			cli_args = { "config", "--verify-cmd=" .. verify_cmd }
 			ok_toast = t("queue.toast_config_updated")
 		else
 			pcall(function()
@@ -1355,8 +1459,8 @@ local function handle_prompt_result(ev: HostMessage, cx: EffectCx, data: { [stri
 		end)
 	end
 
-	local cached = snapshots_by_dir[norm_key(cwd)] or active_snapshot
-	if cached then
+	local cached = snapshots_by_dir[norm_key(cwd)]
+	if cached and cached.is_git == true then
 		run_with_snap(cached)
 	else
 		refresh_dir(cwd, function(fresh_snap, _)
@@ -1374,7 +1478,7 @@ tern.on("message", function(ev: HostMessage, cx: EffectCx): any
 		active_widget_cwd = data.cwd
 		local cached = snapshots_by_dir[norm_key(data.cwd)]
 		if cached then
-			active_snapshot = cached
+			active_snapshot = if cached.is_git then cached else nil
 			pcall(tern.chrome.refresh)
 		end
 		refresh_dir(data.cwd, function(snap, _)
@@ -1390,27 +1494,55 @@ tern.on("message", function(ev: HostMessage, cx: EffectCx): any
 		if cwd == "" then
 			return { ok = false, error = "no active repository" }
 		end
-		local snap = snapshots_by_dir[norm_key(cwd)] or active_snapshot
-		local is_paused = if snap and snap.meta then snap.meta.paused else false
-		local subcmd = if is_paused then "resume" else "pause"
-		run_cli(cwd, { subcmd }, function(ok, _, err)
-			if ok then
-				cx:toast("info", if is_paused then t("queue.toast_resumed") else t("queue.toast_paused"))
-				refresh_dir(cwd, function(new_snap, _)
-					pcall(function()
-						ev:reply({
-							ok = true,
-							chip = make_chip_payload(new_snap),
-						})
-					end)
-				end, nil)
-			else
-				cx:toast("error", t("queue.toast_op_failed"), err)
+		local function run_toggle(snap: QueueSnapshot?)
+			if not snap or not snap.is_git or not snap.initialized then
+				local err_msg = if snap and type(snap.error) == "string" and snap.error ~= ""
+					then snap.error
+					else "repository not initialized"
+				cx:toast("error", t("queue.toast_op_failed"), err_msg)
 				pcall(function()
-					ev:reply({ ok = false, error = err })
+					ev:reply({ ok = false, error = err_msg, toasted = true })
 				end)
+				return
 			end
-		end)
+			local is_paused = if snap.meta then snap.meta.paused else false
+			local subcmd = if is_paused then "resume" else "pause"
+			run_cli(cwd, { subcmd }, function(ok, _, err)
+				if ok then
+					cx:toast("info", if is_paused then t("queue.toast_resumed") else t("queue.toast_paused"))
+					refresh_dir(cwd, function(new_snap, _)
+						pcall(function()
+							ev:reply({
+								ok = true,
+								chip = make_chip_payload(new_snap),
+							})
+						end)
+					end, nil)
+				else
+					cx:toast("error", t("queue.toast_op_failed"), err)
+					pcall(function()
+						ev:reply({ ok = false, error = err, toasted = true })
+					end)
+				end
+			end)
+		end
+
+		local cached = snapshots_by_dir[norm_key(cwd)]
+		if cached and cached.is_git == true and cached.initialized == true then
+			run_toggle(cached)
+		else
+			refresh_dir(cwd, function(fresh_snap, err)
+				if not fresh_snap then
+					local err_msg = err or "refresh failed"
+					cx:toast("error", t("queue.toast_op_failed"), err_msg)
+					pcall(function()
+						ev:reply({ ok = false, error = err_msg, toasted = true })
+					end)
+					return
+				end
+				run_toggle(fresh_snap)
+			end, nil)
+		end
 		return nil
 	elseif data.kind == "get_dispatchable_peers" then
 		local cwd = if type(data.cwd) == "string" and data.cwd ~= "" then data.cwd else active_widget_cwd
@@ -1466,22 +1598,31 @@ local function execute_block_op(state: QueueBlockState, args: { string }, ok_toa
 	end
 
 	state.busy_op = true
-	state.cx:render()
+	safe_render_block(state)
 	run_cli(target_cwd, args, function(ok, cli_data, err)
 		state.busy_op = false
+		local alive = (running_blocks[state.cx.pane] == state)
 		if not ok then
-			state.cx:toast("error", t("queue.toast_op_failed"), err)
-			state.cx:render()
+			if alive then
+				pcall(function()
+					state.cx:toast("error", t("queue.toast_op_failed"), err)
+				end)
+			end
+			safe_render_block(state)
 			return
 		end
-		if ok_toast and ok_toast ~= "" then
-			state.cx:toast("success", ok_toast)
+		if alive and ok_toast and ok_toast ~= "" then
+			pcall(function()
+				state.cx:toast("success", ok_toast)
+			end)
 		end
-		if type(cli_data) == "table" and type(cli_data.todo_sync_warning) == "string" and cli_data.todo_sync_warning ~= "" then
-			state.cx:toast("warning", cli_data.todo_sync_warning)
+		if alive and type(cli_data) == "table" and type(cli_data.todo_sync_warning) == "string" and cli_data.todo_sync_warning ~= "" then
+			pcall(function()
+				state.cx:toast("warning", cli_data.todo_sync_warning)
+			end)
 		end
 		refresh_dir(state.cwd, function()
-			state.cx:render()
+			safe_render_block(state)
 		end, nil)
 	end)
 end
@@ -2045,7 +2186,7 @@ local function build_peer_detail(state: QueueBlockState, snap: QueueSnapshot): N
 			actions = { click = "diff_peer=" .. sel_peer.worktree_path },
 		}),
 	}
-	if sel_peer.role ~= "main" then
+	if sel_peer.role ~= "main" and type(sel_peer.branch) == "string" and sel_peer.branch ~= "" and sel_peer.branch ~= "(detached)" then
 		table.insert(peer_acts, ui.button(t("queue.btn_rework"), {
 			size = "sm",
 			busy = state.busy_op,
@@ -2421,12 +2562,23 @@ local function open_href(cx: BlockCx, href: string, win: any?)
 	end
 end
 
+local function ensure_main_worktree_before_prompt(state: QueueBlockState, cx: BlockCx): boolean
+	if resolve_main_worktree_cwd(state) == nil then
+		cx:toast("error", t("queue.toast_no_main_worktree"))
+		return false
+	end
+	return true
+end
+
 local function trigger_todo_assign(state: QueueBlockState, cx: BlockCx, win: any?): boolean
 	local entry = find_selected_todo(state)
 	if not entry then
 		return false
 	end
 	if entry.kind == "card" and entry.card then
+		if not ensure_main_worktree_before_prompt(state, cx) then
+			return true
+		end
 		open_href(cx, build_prompt_op_href("todo_assign", {
 			cwd = state.cwd,
 			card_line = tostring(entry.card.line_no),
@@ -2434,6 +2586,9 @@ local function trigger_todo_assign(state: QueueBlockState, cx: BlockCx, win: any
 		}), win)
 		return true
 	elseif entry.kind == "task" and entry.task and entry.task.status == "PENDING" then
+		if not ensure_main_worktree_before_prompt(state, cx) then
+			return true
+		end
 		open_href(cx, build_prompt_op_href("todo_assign", {
 			cwd = state.cwd,
 			id = tostring(entry.task.id),
@@ -2448,6 +2603,9 @@ local function trigger_todo_unbind(state: QueueBlockState, cx: BlockCx, win: any
 	local entry = find_selected_todo(state)
 	if not entry or entry.kind ~= "task" or not entry.task or not can_unbind_todo_task(entry.task) then
 		return false
+	end
+	if not ensure_main_worktree_before_prompt(state, cx) then
+		return true
 	end
 	open_href(cx, build_prompt_op_href("todo_unbind", {
 		cwd = state.cwd,
@@ -2489,6 +2647,11 @@ tern.block.define("queue", {
 			then saved.sizes
 			else nil
 
+		local cached_snap = snapshots_by_dir[norm_key(cwd)]
+		if cached_snap and not cached_snap.is_git then
+			cached_snap = nil
+		end
+
 		local state: QueueBlockState = {
 			cx = cx,
 			cwd = cwd,
@@ -2497,7 +2660,7 @@ tern.block.define("queue", {
 			selected_todo_key = nil,
 			selected_peer_key = nil,
 			sizes = get_pref_sizes(saved_sizes),
-			snap = snapshots_by_dir[norm_key(cwd)],
+			snap = cached_snap,
 			loading = true,
 			busy_op = false,
 			error_msg = nil,
@@ -2512,9 +2675,7 @@ tern.block.define("queue", {
 			state.loading = false
 			if not snap then
 				state.error_msg = err
-				pcall(function()
-					cx:render()
-				end)
+				safe_render_block(state)
 			end
 		end, nil)
 		ensure_poll_loop()
@@ -2547,7 +2708,7 @@ tern.block.define("queue", {
 
 	view = function(state: QueueBlockState): BlockView
 		local snap = state.snap
-		if state.error_msg and state.error_msg ~= "" and not snap then
+		if state.error_msg and state.error_msg ~= "" and (not snap or not snap.is_git) then
 			return {
 				main = ui.node("col", { key = "err-root", role = "omq-root", gap = "sm", grow = 1 }, {
 					build_toolbar(state),
@@ -2651,16 +2812,23 @@ tern.block.define("queue", {
 		local val = ev.value
 		if act == "refresh" then
 			state.loading = true
-			refresh_dir(state.cwd, function()
+			safe_render_block(state)
+			refresh_dir(state.cwd, function(snap, err)
 				state.loading = false
-				cx:render()
+				if not snap and err and running_blocks[state.cx.pane] == state then
+					state.error_msg = err
+					pcall(function()
+						cx:toast("error", t("queue.toast_op_failed"), err)
+					end)
+				end
+				safe_render_block(state)
 			end, nil)
 		elseif act == "init_default" then
 			execute_block_op(state, { "init" }, t("queue.toast_inited"), false)
 		elseif act == "init_gate" then
 			execute_block_op(
 				state,
-				{ "init", "--verify-cmd", "cmake --build build --config Release" },
+				{ "init", "--verify-cmd=cmake --build build --config Release" },
 				t("queue.toast_inited"),
 				false
 			)
@@ -2677,14 +2845,18 @@ tern.block.define("queue", {
 		elseif act == "todo_sync" then
 			execute_block_op(state, { "todo", "sync" }, t("queue.toast_todo_synced"), true)
 		elseif act == "todo_add" then
-			cx:open(build_prompt_op_href("todo_add", { cwd = state.cwd }), { window = ev.window })
+			if ensure_main_worktree_before_prompt(state, cx) then
+				cx:open(build_prompt_op_href("todo_add", { cwd = state.cwd }), { window = ev.window })
+			end
 		elseif act == "todo_assign" then
 			trigger_todo_assign(state, cx, ev.window)
 		elseif act == "todo_unbind" then
 			trigger_todo_unbind(state, cx, ev.window)
 		elseif act == "config_verify" then
-			local cur_cmd = if state.snap and state.snap.meta then state.snap.meta.verify_cmd else ""
-			cx:open(build_prompt_op_href("config_verify", { cwd = state.cwd, current = cur_cmd }), { window = ev.window })
+			if ensure_main_worktree_before_prompt(state, cx) then
+				local cur_cmd = if state.snap and state.snap.meta then state.snap.meta.verify_cmd else ""
+				cx:open(build_prompt_op_href("config_verify", { cwd = state.cwd, current = cur_cmd }), { window = ev.window })
+			end
 		elseif act == "tab" and type(val) == "string" then
 			if val == "active" or val == "all" or val == "todo" or val == "peers" then
 				state.tab = val
@@ -2708,8 +2880,10 @@ tern.block.define("queue", {
 			cx:open("tern-omp-merge:focus?cwd=" .. url_encode(val), { window = ev.window })
 		elseif act == "diff_peer" and type(val) == "string" then
 			cx:open(build_diff_href(state, val, nil, nil), { window = ev.window })
-		elseif act == "rework_peer" and type(val) == "string" and val ~= "" then
-			cx:open(build_prompt_op_href("rework_peer", { cwd = state.cwd, branch = val }), { window = ev.window })
+		elseif act == "rework_peer" and type(val) == "string" and val ~= "" and val ~= "(detached)" then
+			if ensure_main_worktree_before_prompt(state, cx) then
+				cx:open(build_prompt_op_href("rework_peer", { cwd = state.cwd, branch = val }), { window = ev.window })
+			end
 		elseif act == "approve_req" then
 			local req = find_selected_request(state)
 			if req and (req.status == "BLOCKED_HUMAN" or req.status == "CHANGES_REQUESTED") then
@@ -2784,9 +2958,16 @@ tern.block.define("queue", {
 			return true
 		elseif k == "r" or k == "f5" then
 			state.loading = true
-			refresh_dir(state.cwd, function()
+			safe_render_block(state)
+			refresh_dir(state.cwd, function(snap, err)
 				state.loading = false
-				cx:render()
+				if not snap and err and running_blocks[state.cx.pane] == state then
+					state.error_msg = err
+					pcall(function()
+						cx:toast("error", t("queue.toast_op_failed"), err)
+					end)
+				end
+				safe_render_block(state)
 			end, nil)
 			return true
 		elseif k == "p" then
@@ -2803,7 +2984,9 @@ tern.block.define("queue", {
 			return false
 		elseif k == "n" then
 			if state.snap and state.snap.initialized then
-				cx:open(build_prompt_op_href("todo_add", { cwd = state.cwd }))
+				if ensure_main_worktree_before_prompt(state, cx) then
+					cx:open(build_prompt_op_href("todo_add", { cwd = state.cwd }))
+				end
 				return true
 			end
 			return false
@@ -2887,7 +3070,7 @@ tern.block.define("queue", {
 			return false
 		elseif k == "q" or k == "escape" then
 			cx:open("tern-omp-merge:close")
-			return false
+			return true
 		end
 		return false
 	end,
