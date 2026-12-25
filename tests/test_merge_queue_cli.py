@@ -318,9 +318,9 @@ class MergeQueueCliTests(unittest.TestCase):
         st_init = run_cli(self.main_wt, "init")
         db_path = st_init["db_path"]
 
-        # Modifying TODO.md on dev branch must be blocked on submit
+        # Modifying TODO.md on dev branch must be blocked on submit (force-add past local exclude)
         (self.agent_a_wt / "TODO.md").write_text("## 待做\n- [ ] bad\n", encoding="utf-8")
-        run_git(self.agent_a_wt, "add", "TODO.md")
+        run_git(self.agent_a_wt, "add", "-f", "TODO.md")
         run_git(self.agent_a_wt, "commit", "-m", "bad: touch TODO.md")
         bad = run_cli(self.agent_a_wt, "submit", "--summary", "touch todo", expect_ok=False)
         self.assertFalse(bad["ok"])
