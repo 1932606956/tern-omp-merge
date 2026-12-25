@@ -2,7 +2,8 @@
 -- OMP Merge Queue — Tern Host Runtime:
 -- 1. Offers statusbar widget `omp-merge/queue` with 4ms pure memory render & quick action hover card.
 -- 2. Defines native 4-tab split-view block `omp-merge.queue` (Active / All / Kanban TODO / Worktrees) with main-worktree write routing & prompt_op bridge.
--- 3. Calls `scripts/merge_queue_cli.py` via Python 3 stdlib `sqlite3` (zero daemon, WAL + BEGIN IMMEDIATE).
+-- 3. Defines native exact-range diff block `omp-merge.diff` using `ui.node("diff")` with `ui.code` fallback.
+-- 4. Calls `scripts/merge_queue_cli.py` via Python 3 stdlib `sqlite3` (zero daemon, WAL + BEGIN IMMEDIATE).
 
 local ui = tern.ui
 local t = tern.i18n.t
@@ -196,11 +197,72 @@ type DirRefreshState = {
 	next_waiters: { (snap: QueueSnapshot?, err: string?) -> () },
 }
 
+type DiffCommitItem = {
+	sha: string,
+	short_sha: string,
+	subject: string,
+}
+
+type DiffFileItem = {
+	path: string,
+	status: string,
+	added: number?,
+	deleted: number?,
+	binary: boolean?,
+	sensitive: boolean?,
+}
+
+type DiffPayload = {
+	ok: boolean,
+	base_sha: string?,
+	head_sha: string?,
+	short_range: string?,
+	commits: { DiffCommitItem }?,
+	files: { DiffFileItem }?,
+	selected_file: string?,
+	patch: string?,
+	truncated: boolean?,
+	total_files: number?,
+	error: string?,
+}
+
+type DiffPatchCacheEntry = {
+	patch: string,
+	truncated: boolean,
+}
+
+type DiffBlockState = {
+	cx: BlockCx,
+	cwd: string,
+	active_repo: string,
+	repo_fallback: string,
+	base_sha: string,
+	head_sha: string,
+	branch: string,
+	req_id: string,
+	diff_mode: string, -- "auto" | "unified" | "split"
+	sizes: { number },
+	files: { DiffFileItem },
+	commits: { DiffCommitItem },
+	short_range: string,
+	total_files: number,
+	selected_file: string,
+	patch: string,
+	truncated: boolean,
+	patch_cache: { [string]: DiffPatchCacheEntry },
+	loading: boolean,
+	loading_patch: boolean,
+	error_msg: string?,
+	request_seq: number,
+}
+
 -- ==========================================================================
 -- Paths, Helpers & Python Discovery
 -- ==========================================================================
 
 local KV_SPLIT_SIZES = "pref_queue_split_sizes"
+local KV_DIFF_SPLIT_SIZES = "pref_diff_split_sizes"
+local KV_DIFF_MODE = "pref_diff_mode"
 
 local function norm_slashes(p: string): string
 	return (string.gsub(p, "\\", "/"))
@@ -225,36 +287,6 @@ local function url_encode(s: string): string
 	end))
 end
 
-local function build_diff_href(
-	state: QueueBlockState,
-	worktree_path: string,
-	base_sha: string?,
-	head_sha: string?
-): string
-	local href = "tern-omp-merge:diff?cwd=" .. url_encode(worktree_path)
-	local snap = state.snap
-	if snap and type(snap.diff_block) == "string" and snap.diff_block ~= "" then
-		href = href .. "&block=" .. url_encode(snap.diff_block)
-	end
-	if type(base_sha) == "string" and base_sha ~= "" then
-		href = href .. "&base=" .. url_encode(base_sha)
-	end
-	if type(head_sha) == "string" and head_sha ~= "" then
-		href = href .. "&head=" .. url_encode(head_sha)
-	end
-	return href
-end
-
-local function build_prompt_op_href(op: string, params: { [string]: string }): string
-	local parts: { string } = { "op=" .. url_encode(op) }
-	for k, v in params do
-		if v ~= "" then
-			table.insert(parts, url_encode(k) .. "=" .. url_encode(v))
-		end
-	end
-	return "tern-omp-merge:prompt_op?" .. table.concat(parts, "&")
-end
-
 local function resolve_main_worktree_cwd_from_snap(snap: QueueSnapshot?): string?
 	if not snap or not snap.peers then
 		return nil
@@ -269,6 +301,53 @@ end
 
 local function resolve_main_worktree_cwd(state: QueueBlockState): string?
 	return resolve_main_worktree_cwd_from_snap(state.snap)
+end
+
+local function build_diff_href(
+	state: QueueBlockState,
+	worktree_path: string,
+	base_sha: string?,
+	head_sha: string?,
+	branch: string?,
+	req_id: (number | string)?
+): string
+	local href = "tern-omp-merge:diff?cwd=" .. url_encode(worktree_path)
+	local snap = state.snap
+	if snap and type(snap.diff_block) == "string" and snap.diff_block ~= "" then
+		href = href .. "&block=" .. url_encode(snap.diff_block)
+	end
+	if type(base_sha) == "string" and base_sha ~= "" then
+		href = href .. "&base=" .. url_encode(base_sha)
+	end
+	if type(head_sha) == "string" and head_sha ~= "" then
+		href = href .. "&head=" .. url_encode(head_sha)
+	end
+	if type(branch) == "string" and branch ~= "" then
+		href = href .. "&branch=" .. url_encode(branch)
+	end
+	if req_id ~= nil then
+		local rid = tostring(req_id)
+		if rid ~= "" then
+			href = href .. "&req_id=" .. url_encode(rid)
+		end
+	end
+	local repo_fallback = resolve_main_worktree_cwd(state)
+		or (if snap and type(snap.toplevel) == "string" and snap.toplevel ~= "" then snap.toplevel else nil)
+		or state.cwd
+	if type(repo_fallback) == "string" and repo_fallback ~= "" then
+		href = href .. "&repo=" .. url_encode(repo_fallback)
+	end
+	return href
+end
+
+local function build_prompt_op_href(op: string, params: { [string]: string }): string
+	local parts: { string } = { "op=" .. url_encode(op) }
+	for k, v in params do
+		if v ~= "" then
+			table.insert(parts, url_encode(k) .. "=" .. url_encode(v))
+		end
+	end
+	return "tern-omp-merge:prompt_op?" .. table.concat(parts, "&")
 end
 
 local function get_pref_sizes(fallback: { number }?): { number }
@@ -332,6 +411,7 @@ end
 -- ==========================================================================
 
 local running_blocks: { [number]: QueueBlockState } = {}
+local running_diff_blocks: { [number]: DiffBlockState } = {}
 local snapshots_by_dir: { [string]: QueueSnapshot } = {}
 local dir_refresh_states: { [string]: DirRefreshState } = {}
 local active_widget_cwd: string = ""
@@ -604,6 +684,11 @@ local function prune_dead_blocks()
 			running_blocks[pid] = nil
 		end
 	end
+	for pid, _ in running_diff_blocks do
+		if not live[pid] then
+			running_diff_blocks[pid] = nil
+		end
+	end
 end
 
 local function run_cli(cwd: string, cli_args: { string }, cb: (ok: boolean, data: any, err: string?) -> ())
@@ -656,6 +741,15 @@ end
 
 local function safe_render_block(state: QueueBlockState)
 	if running_blocks[state.cx.pane] ~= state then
+		return
+	end
+	pcall(function()
+		state.cx:render()
+	end)
+end
+
+local function safe_render_diff_block(state: DiffBlockState)
+	if running_diff_blocks[state.cx.pane] ~= state then
 		return
 	end
 	pcall(function()
@@ -1197,6 +1291,9 @@ tern.on("locale", function(_ev: LocaleEvent)
 	prune_dead_blocks()
 	for _, bstate in running_blocks do
 		safe_render_block(bstate)
+	end
+	for _, dstate in running_diff_blocks do
+		safe_render_diff_block(dstate)
 	end
 end)
 
@@ -1977,6 +2074,40 @@ local function build_todo_board_summary(snap: QueueSnapshot): string
 	})
 end
 
+local function build_selected_todo_diff_href(state: QueueBlockState, fallback_wt: string?): string?
+	local entry = find_selected_todo(state)
+	if entry and entry.kind == "task" and entry.task then
+		local task = entry.task
+		local linked_mr = if task.merge_request_id ~= nil
+			then find_request_by_id(state.snap, task.merge_request_id)
+			else nil
+		if linked_mr then
+			local wt = if type(linked_mr.source_worktree) == "string" and linked_mr.source_worktree ~= ""
+				then linked_mr.source_worktree
+				else (
+					if type(task.assigned_worktree) == "string" and task.assigned_worktree ~= ""
+						then task.assigned_worktree
+						else (fallback_wt or state.cwd)
+				)
+			return build_diff_href(
+				state,
+				wt,
+				linked_mr.base_sha,
+				linked_mr.head_sha,
+				linked_mr.source_branch,
+				linked_mr.id
+			)
+		end
+		if type(task.assigned_worktree) == "string" and task.assigned_worktree ~= "" then
+			return build_diff_href(state, task.assigned_worktree, nil, nil, task.assigned_branch, nil)
+		end
+	end
+	if type(fallback_wt) == "string" and fallback_wt ~= "" then
+		return build_diff_href(state, fallback_wt, nil, nil, nil, nil)
+	end
+	return nil
+end
+
 local function build_todo_detail(state: QueueBlockState, snap: QueueSnapshot): Node
 	local entry = find_selected_todo(state)
 	if not entry then
@@ -2066,6 +2197,7 @@ local function build_todo_detail(state: QueueBlockState, snap: QueueSnapshot): N
 		table.insert(left_badges, ui.badge(t("queue.badge_board_dirty"), "warning"))
 	end
 
+	local linked_mr = if task.merge_request_id ~= nil then find_request_by_id(snap, task.merge_request_id) else nil
 	local acts: { Node } = {}
 	if task.status == "PENDING" then
 		table.insert(acts, ui.button(t("queue.btn_todo_assign"), {
@@ -2076,16 +2208,23 @@ local function build_todo_detail(state: QueueBlockState, snap: QueueSnapshot): N
 			actions = { click = "todo_assign" },
 		}))
 	end
-	if type(task.assigned_worktree) == "string" and task.assigned_worktree ~= "" then
+	local has_assigned_wt = (type(task.assigned_worktree) == "string" and task.assigned_worktree ~= "")
+	if has_assigned_wt then
 		table.insert(acts, ui.button(t("queue.btn_focus_pane"), {
 			keys = { "enter" },
 			size = "sm",
 			actions = { click = "focus_todo=" .. task.assigned_worktree },
 		}))
+	end
+	if has_assigned_wt or linked_mr ~= nil then
+		local diff_wt = if has_assigned_wt
+			then task.assigned_worktree
+			elseif linked_mr then linked_mr.source_worktree
+			else state.cwd
 		table.insert(acts, ui.button(t("queue.btn_open_diff"), {
 			keys = { "d" },
 			size = "sm",
-			actions = { click = "diff_todo=" .. task.assigned_worktree },
+			actions = { click = "diff_todo=" .. diff_wt },
 		}))
 	end
 	if can_unbind_todo_task(task) then
@@ -2870,16 +3009,22 @@ tern.block.define("queue", {
 		elseif act == "diff_req" then
 			local req = find_selected_request(state)
 			if req then
-				cx:open(build_diff_href(state, req.source_worktree, req.base_sha, req.head_sha), { window = ev.window })
+				cx:open(
+					build_diff_href(state, req.source_worktree, req.base_sha, req.head_sha, req.source_branch, req.id),
+					{ window = ev.window }
+				)
 			end
 		elseif act == "focus_todo" and type(val) == "string" then
 			cx:open("tern-omp-merge:focus?cwd=" .. url_encode(val), { window = ev.window })
-		elseif act == "diff_todo" and type(val) == "string" then
-			cx:open(build_diff_href(state, val, nil, nil), { window = ev.window })
+		elseif act == "diff_todo" then
+			local href = build_selected_todo_diff_href(state, if type(val) == "string" then val else nil)
+			if href then
+				cx:open(href, { window = ev.window })
+			end
 		elseif act == "focus_peer" and type(val) == "string" then
 			cx:open("tern-omp-merge:focus?cwd=" .. url_encode(val), { window = ev.window })
 		elseif act == "diff_peer" and type(val) == "string" then
-			cx:open(build_diff_href(state, val, nil, nil), { window = ev.window })
+			cx:open(build_diff_href(state, val, nil, nil, nil, nil), { window = ev.window })
 		elseif act == "rework_peer" and type(val) == "string" and val ~= "" and val ~= "(detached)" then
 			if ensure_main_worktree_before_prompt(state, cx) then
 				cx:open(build_prompt_op_href("rework_peer", { cwd = state.cwd, branch = val }), { window = ev.window })
@@ -3057,17 +3202,717 @@ tern.block.define("queue", {
 			if state.tab == "active" or state.tab == "all" then
 				local req = find_selected_request(state)
 				if req then
-					cx:open(build_diff_href(state, req.source_worktree, req.base_sha, req.head_sha))
+					cx:open(
+						build_diff_href(
+							state,
+							req.source_worktree,
+							req.base_sha,
+							req.head_sha,
+							req.source_branch,
+							req.id
+						)
+					)
+					return true
+				end
+				return false
+			elseif state.tab == "todo" then
+				local href = build_selected_todo_diff_href(state, nil)
+				if href then
+					cx:open(href)
 					return true
 				end
 				return false
 			end
 			local wt = current_target_worktree(state)
 			if wt then
-				cx:open(build_diff_href(state, wt, nil, nil))
+				cx:open(build_diff_href(state, wt, nil, nil, nil, nil))
 				return true
 			end
 			return false
+		elseif k == "q" or k == "escape" then
+			cx:open("tern-omp-merge:close")
+			return true
+		end
+		return false
+	end,
+})
+
+-- ==========================================================================
+-- Native Commit Range Diff Block (`omp-merge.diff`)
+-- ==========================================================================
+
+local function get_diff_pref_sizes(fallback: { number }?): { number }
+	local ok, v = pcall(tern.kv.get, KV_DIFF_SPLIT_SIZES)
+	if ok and type(v) == "table" and #v == 2 and type(v[1]) == "number" and type(v[2]) == "number" then
+		return { v[1], v[2] }
+	end
+	if type(fallback) == "table" and #fallback == 2 then
+		return fallback
+	end
+	return { 0.32, 0.68 }
+end
+
+local function set_diff_pref_sizes(sizes: { number })
+	if type(sizes) == "table" and #sizes == 2 and type(sizes[1]) == "number" and type(sizes[2]) == "number" then
+		pcall(tern.kv.set, KV_DIFF_SPLIT_SIZES, { sizes[1], sizes[2] })
+	end
+end
+
+local function get_diff_pref_mode(fallback: string?): string
+	local ok, v = pcall(tern.kv.get, KV_DIFF_MODE)
+	if ok and (v == "auto" or v == "unified" or v == "split") then
+		return v
+	end
+	if fallback == "auto" or fallback == "unified" or fallback == "split" then
+		return fallback
+	end
+	return "auto"
+end
+
+local function set_diff_pref_mode(mode: string)
+	if mode == "auto" or mode == "unified" or mode == "split" then
+		pcall(tern.kv.set, KV_DIFF_MODE, mode)
+	end
+end
+
+local function diff_mode_label(mode: string): string
+	if mode == "unified" then
+		return t("diff.mode_unified")
+	elseif mode == "split" then
+		return t("diff.mode_split")
+	end
+	return t("diff.mode_auto")
+end
+
+local function diff_status_tone(status: string): string
+	local s = string.upper(string.sub(status, 1, 1))
+	if s == "A" then
+		return "success"
+	elseif s == "D" then
+		return "error"
+	elseif s == "M" then
+		return "warning"
+	elseif s == "R" or s == "C" then
+		return "info"
+	end
+	return "muted"
+end
+
+local function format_diff_display_range(state: DiffBlockState): string
+	if state.short_range ~= "" then
+		return state.short_range
+	end
+	if state.base_sha ~= "" and state.head_sha ~= "" then
+		return string.sub(state.base_sha, 1, 7) .. "..." .. string.sub(state.head_sha, 1, 7)
+	end
+	if state.head_sha ~= "" then
+		return string.sub(state.head_sha, 1, 7)
+	end
+	return "HEAD"
+end
+
+local function resolve_diff_git_cwd(state: DiffBlockState): string
+	if state.active_repo ~= "" and tern.fs.exists(state.active_repo) then
+		return state.active_repo
+	end
+	if state.repo_fallback ~= "" and tern.fs.exists(state.repo_fallback) then
+		return state.repo_fallback
+	end
+	if state.cwd ~= "" then
+		return state.cwd
+	end
+	return state.repo_fallback
+end
+
+local function find_diff_file(state: DiffBlockState, path: string): DiffFileItem?
+	for _, f in state.files do
+		if f.path == path then
+			return f
+		end
+	end
+	return nil
+end
+
+local function build_diff_cli_args(base_sha: string, head_sha: string, selected_file: string): { string }
+	local args: { string } = {
+		"diff",
+		"--base=" .. base_sha,
+		"--head=" .. head_sha,
+	}
+	if selected_file ~= "" then
+		table.insert(args, "--file=" .. selected_file)
+	end
+	return args
+end
+
+local function fetch_diff_data(state: DiffBlockState, requested_file: string?, clear_cache: boolean)
+	state.request_seq += 1
+	local seq = state.request_seq
+	if clear_cache then
+		state.patch_cache = {}
+		state.loading = true
+	else
+		state.loading_patch = true
+	end
+	state.error_msg = nil
+
+	local target_file = if requested_file ~= nil then requested_file else state.selected_file
+	local cli_args = build_diff_cli_args(state.base_sha, state.head_sha, target_file)
+
+	local function on_result(ok: boolean, data: any, err: string?, tried_repo: string, can_fallback: boolean)
+		if seq ~= state.request_seq or running_diff_blocks[state.cx.pane] ~= state then
+			return
+		end
+		if not ok then
+			if
+				can_fallback
+				and state.repo_fallback ~= ""
+				and norm_key(tried_repo) ~= norm_key(state.repo_fallback)
+			then
+				run_cli(state.repo_fallback, cli_args, function(ok2, data2, err2)
+					on_result(ok2, data2, err2, state.repo_fallback, false)
+				end)
+				return
+			end
+			state.loading = false
+			state.loading_patch = false
+			state.error_msg = err or "diff failed"
+			safe_render_diff_block(state)
+			return
+		end
+
+		state.active_repo = tried_repo
+		state.loading = false
+		state.loading_patch = false
+		state.error_msg = nil
+
+		if type(data) == "table" then
+			local payload = data :: DiffPayload
+			if type(payload.base_sha) == "string" and payload.base_sha ~= "" then
+				state.base_sha = payload.base_sha
+			end
+			if type(payload.head_sha) == "string" and payload.head_sha ~= "" then
+				state.head_sha = payload.head_sha
+			end
+			if type(payload.short_range) == "string" and payload.short_range ~= "" then
+				state.short_range = payload.short_range
+			end
+			if type(payload.commits) == "table" then
+				state.commits = payload.commits
+			else
+				state.commits = {}
+			end
+			if type(payload.files) == "table" then
+				state.files = payload.files
+			else
+				state.files = {}
+			end
+			state.total_files = if type(payload.total_files) == "number" then payload.total_files else #state.files
+
+			local sel = ""
+			if
+				type(payload.selected_file) == "string"
+				and payload.selected_file ~= ""
+				and find_diff_file(state, payload.selected_file) ~= nil
+			then
+				sel = payload.selected_file
+			elseif #state.files > 0 then
+				sel = state.files[1].path
+			end
+			state.selected_file = sel
+			state.patch = if type(payload.patch) == "string" then payload.patch else ""
+			state.truncated = (payload.truncated == true)
+			if sel ~= "" then
+				state.patch_cache[sel] = {
+					patch = state.patch,
+					truncated = state.truncated,
+				}
+			end
+		end
+
+		safe_render_diff_block(state)
+	end
+
+	local repo_to_try = if state.active_repo ~= "" then state.active_repo else state.cwd
+	run_cli(repo_to_try, cli_args, function(ok, data, err)
+		on_result(ok, data, err, repo_to_try, true)
+	end)
+end
+
+local function select_diff_file(state: DiffBlockState, path: string): boolean
+	if path == "" or path == state.selected_file then
+		return false
+	end
+	state.selected_file = path
+	local cached = state.patch_cache[path]
+	if cached then
+		state.request_seq += 1
+		state.patch = cached.patch
+		state.truncated = cached.truncated
+		state.loading_patch = false
+		return true
+	end
+	state.patch = ""
+	state.truncated = false
+	fetch_diff_data(state, path, false)
+	return true
+end
+
+local function move_diff_selection(state: DiffBlockState, delta: number): boolean
+	if #state.files == 0 then
+		return false
+	end
+	local idx = 1
+	for i, f in state.files do
+		if f.path == state.selected_file then
+			idx = i
+			break
+		end
+	end
+	local next_idx = math.clamp(idx + delta, 1, #state.files)
+	return select_diff_file(state, state.files[next_idx].path)
+end
+
+local function cycle_diff_mode(state: DiffBlockState)
+	if state.diff_mode == "auto" then
+		state.diff_mode = "unified"
+	elseif state.diff_mode == "unified" then
+		state.diff_mode = "split"
+	else
+		state.diff_mode = "auto"
+	end
+	set_diff_pref_mode(state.diff_mode)
+end
+
+local function build_diff_patch_node(patch: string, path: string, diff_mode: string): Node
+	local ok_diff, diff_node = pcall(function()
+		return ui.node("diff", {
+			text = patch,
+			path = path,
+			mode = diff_mode,
+		})
+	end)
+	if ok_diff and diff_node ~= nil then
+		return diff_node
+	end
+	local ok_code_opts, code_node = pcall(function()
+		return (ui.code :: any)(patch, { lang = "diff" })
+	end)
+	if ok_code_opts and code_node ~= nil then
+		return code_node
+	end
+	return ui.code(patch, "diff")
+end
+
+local function build_diff_toolbar(state: DiffBlockState): Node
+	local range_str = format_diff_display_range(state)
+	local heading: string
+	if state.req_id ~= "" and state.branch ~= "" then
+		heading = t("diff.head_req", { id = state.req_id, branch = state.branch, range = range_str })
+	elseif state.branch ~= "" then
+		heading = t("diff.head_branch", { branch = state.branch, range = range_str })
+	else
+		heading = t("diff.head_range", { range = range_str })
+	end
+
+	local left_items: { Node } = {
+		ui.node("text", {
+			spans = { ui.span(heading, "strong") },
+			wrap = "none",
+		}),
+		ui.badge(t("diff.badge_files", { count = state.total_files }), "info"),
+		ui.badge(t("diff.badge_commits", { count = #state.commits }), "muted"),
+	}
+
+	local right_items: { Node } = {
+		ui.button(t("diff.btn_mode", { mode = diff_mode_label(state.diff_mode) }), {
+			keys = { "m" },
+			size = "sm",
+			actions = { click = "cycle_mode" },
+		}),
+		ui.button(t("diff.btn_git_open"), {
+			keys = { "g" },
+			size = "sm",
+			actions = { click = "git_open" },
+		}),
+		ui.button(t("queue.btn_refresh"), {
+			keys = { "r" },
+			size = "sm",
+			busy = state.loading,
+			actions = { click = "refresh" },
+		}),
+	}
+
+	return ui.node("row", { key = "diff-toolbar", role = "omq-diff-toolbar", gap = "sm", justify = "between" }, {
+		ui.node("row", { key = "dtb-left", gap = "sm", align = "center" }, left_items),
+		ui.node("row", { key = "dtb-right", gap = "xs", align = "center" }, right_items),
+	})
+end
+
+local function build_diff_left_pane(state: DiffBlockState): Node
+	local cols: { Col } = {
+		{ id = "status", head = t("diff.col_status"), mono = true },
+		{ id = "file", head = t("diff.col_file"), grow = 2 },
+		{ id = "stats", head = t("diff.col_stats"), align = "end", mono = true },
+	}
+	local rows: { { Cell } | TableRow } = {}
+	for _, f in state.files do
+		local st = if type(f.status) == "string" and f.status ~= "" then f.status else "M"
+		local stats_txt = if f.binary == true
+			then t("diff.binary_short")
+			else string.format("+%d -%d", tonumber(f.added) or 0, tonumber(f.deleted) or 0)
+		local path_cell: Cell = if f.sensitive == true
+			then { text = f.path, icon = "alert", tone = "error" }
+			else { text = f.path, icon = "file" }
+		table.insert(rows, {
+			id = "file:" .. f.path,
+			title = f.path,
+			cells = {
+				{ badge = { text = st, tone = diff_status_tone(st) } },
+				path_cell,
+				stats_txt,
+			},
+		})
+	end
+
+	local sel_row = if state.selected_file ~= "" then ("file:" .. state.selected_file) else nil
+	local stack: { Node } = {
+		ui.table(cols, rows, {
+			selectable = true,
+			selected = sel_row,
+			empty = t("diff.empty_title"),
+		}),
+	}
+
+	if #state.commits > 0 then
+		local commit_items: { Item } = {}
+		for i, c in state.commits do
+			if i > 20 then
+				break
+			end
+			table.insert(commit_items, {
+				icon = "branch",
+				label = tostring(c.short_sha or string.sub(tostring(c.sha or ""), 1, 7)),
+				detail = tostring(c.subject or ""),
+			})
+		end
+		table.insert(stack, ui.section(t("diff.commits_head", { count = #state.commits }), {
+			ui.list(commit_items),
+		}))
+	end
+
+	return ui.node("col", { key = "diff-left", role = "omq-diff-left", grow = 1 }, {
+		ui.node("scroll", { key = "diff-left-scroll", role = "omq-diff-scroll", grow = 1 }, {
+			ui.node("col", { key = "diff-left-stack", gap = "sm" }, stack),
+		}),
+	})
+end
+
+local function build_diff_right_pane(state: DiffBlockState): Node
+	local sel = find_diff_file(state, state.selected_file)
+	if not sel then
+		return ui.node("col", { key = "diff-right-empty", role = "omq-diff-right", grow = 1 }, {
+			ui.node("empty", {
+				icon = "branch",
+				title = t("diff.empty_title"),
+				text = t("diff.empty_desc"),
+			}),
+		})
+	end
+
+	local st = if type(sel.status) == "string" and sel.status ~= "" then sel.status else "M"
+	local stats_txt = if sel.binary == true
+		then t("diff.binary_short")
+		else string.format("+%d -%d", tonumber(sel.added) or 0, tonumber(sel.deleted) or 0)
+
+	local head_badges: { Node } = {
+		ui.badge(st, diff_status_tone(st)),
+		ui.node("text", {
+			spans = { ui.span(sel.path, "mono strong") },
+			wrap = "none",
+		}),
+		ui.badge(stats_txt, "muted"),
+	}
+	if sel.sensitive == true then
+		table.insert(head_badges, ui.badge(t("diff.badge_sensitive"), "error"))
+	end
+	if state.truncated then
+		table.insert(head_badges, ui.badge(t("diff.badge_truncated"), "warning"))
+	end
+
+	local head_bar = ui.node("row", { key = "diff-file-head", role = "omq-detail-head", justify = "between", align = "center" }, {
+		ui.node("row", { key = "dfh-left", role = "omq-task-badges", gap = "sm", align = "center" }, head_badges),
+	})
+
+	local body_nodes: { Node } = {}
+	if state.loading_patch then
+		table.insert(body_nodes, ui.progress(nil, t("diff.loading_patch")))
+	elseif sel.binary == true and state.patch == "" then
+		table.insert(body_nodes, ui.node("empty", {
+			icon = "file",
+			title = sel.path,
+			text = t("diff.binary_notice"),
+		}))
+	elseif state.patch == "" then
+		table.insert(body_nodes, ui.node("empty", {
+			icon = "file",
+			title = sel.path,
+			text = t("diff.empty_patch"),
+		}))
+	else
+		if state.truncated then
+			table.insert(body_nodes, ui.card(t("diff.truncated_title"), {
+				ui.text(t("diff.truncated_desc")),
+			}, { icon = "alert", tone = "warning" }))
+		end
+		local patch_node = build_diff_patch_node(state.patch, sel.path, state.diff_mode)
+		table.insert(body_nodes, ui.card(sel.path, {
+			ui.node("col", { key = "diff-patch-wrap", role = "omq-diff-patch" }, { patch_node }),
+		}, { icon = "file" }))
+	end
+
+	return ui.node("col", { key = "diff-right", role = "omq-diff-right", grow = 1 }, {
+		head_bar,
+		ui.node("scroll", { key = "diff-right-scroll", role = "omq-diff-scroll", grow = 1 }, {
+			ui.node("col", { key = "diff-right-stack", gap = "sm" }, body_nodes),
+		}),
+	})
+end
+
+local function build_diff_dock(state: DiffBlockState): Node
+	local hint = ui.node("row", { key = "diff-dock", justify = "between" }, {
+		ui.node("text", {
+			spans = {
+				ui.span("j/k", "key"), ui.span(" " .. t("diff.hint_nav") .. "  ", "muted"),
+				ui.span("m", "key"), ui.span(" " .. t("diff.hint_mode") .. "  ", "muted"),
+				ui.span("g", "key"), ui.span(" " .. t("diff.hint_git") .. "  ", "muted"),
+				ui.span("r", "key"), ui.span(" " .. t("diff.hint_refresh") .. "  ", "muted"),
+				ui.span("q/Esc", "key"), ui.span(" " .. t("diff.hint_close"), "muted"),
+			},
+			wrap = "none",
+		}),
+		ui.node("text", {
+			spans = { ui.span(diff_mode_label(state.diff_mode), "dim") },
+			wrap = "none",
+		}),
+	})
+	return ui.node("col", { key = "diff-dock-wrap" }, { hint })
+end
+
+tern.block.define("diff", {
+	font = "sans",
+
+	init = function(cx: BlockCx, args: { string }, saved: any): DiffBlockState
+		local cwd = (args and args[1] and args[1] ~= "" and args[1]) or cx.cwd or "."
+		local base_sha = (args and args[2]) or ""
+		local head_sha = (args and args[3]) or ""
+		local branch = (args and args[4]) or ""
+		local req_id = (args and args[5]) or ""
+		local repo_fallback = (args and args[6]) or ""
+		local saved_sizes: { number }? = nil
+		local saved_mode: string? = nil
+
+		if type(saved) == "table" then
+			if (not args or not args[1] or args[1] == "") and type(saved.cwd) == "string" and saved.cwd ~= "" then
+				cwd = saved.cwd
+			end
+			if base_sha == "" and type(saved.base_sha) == "string" then
+				base_sha = saved.base_sha
+			end
+			if head_sha == "" and type(saved.head_sha) == "string" then
+				head_sha = saved.head_sha
+			end
+			if branch == "" and type(saved.branch) == "string" then
+				branch = saved.branch
+			end
+			if req_id == "" and type(saved.req_id) == "string" then
+				req_id = saved.req_id
+			end
+			if repo_fallback == "" and type(saved.repo_fallback) == "string" then
+				repo_fallback = saved.repo_fallback
+			end
+			if type(saved.sizes) == "table" and #saved.sizes == 2 then
+				saved_sizes = saved.sizes
+			end
+			if type(saved.diff_mode) == "string" then
+				saved_mode = saved.diff_mode
+			end
+		end
+
+		local initial_repo = cwd
+		if (initial_repo == "" or not tern.fs.exists(initial_repo)) and repo_fallback ~= "" then
+			initial_repo = repo_fallback
+		end
+
+		local state: DiffBlockState = {
+			cx = cx,
+			cwd = cwd,
+			active_repo = initial_repo,
+			repo_fallback = repo_fallback,
+			base_sha = base_sha,
+			head_sha = head_sha,
+			branch = branch,
+			req_id = req_id,
+			diff_mode = get_diff_pref_mode(saved_mode),
+			sizes = get_diff_pref_sizes(saved_sizes),
+			files = {},
+			commits = {},
+			short_range = "",
+			total_files = 0,
+			selected_file = "",
+			patch = "",
+			truncated = false,
+			patch_cache = {},
+			loading = true,
+			loading_patch = false,
+			error_msg = nil,
+			request_seq = 0,
+		}
+		running_diff_blocks[cx.pane] = state
+		fetch_diff_data(state, "", true)
+		return state
+	end,
+
+	title = function(state: DiffBlockState): string
+		if state.req_id ~= "" and state.branch ~= "" then
+			return t("diff.title_req", { id = state.req_id, branch = state.branch })
+		elseif state.branch ~= "" then
+			return t("diff.title_branch", { branch = state.branch })
+		end
+		return t("diff.title_range", { range = format_diff_display_range(state) })
+	end,
+
+	save = function(state: DiffBlockState): any
+		return {
+			cwd = state.cwd,
+			base_sha = state.base_sha,
+			head_sha = state.head_sha,
+			branch = state.branch,
+			req_id = state.req_id,
+			repo_fallback = state.repo_fallback,
+			diff_mode = state.diff_mode,
+			sizes = state.sizes,
+		}
+	end,
+
+	unmount = function(state: DiffBlockState)
+		if running_diff_blocks[state.cx.pane] == state then
+			running_diff_blocks[state.cx.pane] = nil
+		end
+	end,
+
+	view = function(state: DiffBlockState): BlockView
+		if state.error_msg and state.error_msg ~= "" then
+			return {
+				main = ui.node("col", { key = "diff-err-root", role = "omq-root", gap = "sm", grow = 1 }, {
+					build_diff_toolbar(state),
+					ui.node("empty", {
+						icon = "alert",
+						title = t("diff.error_title"),
+						text = state.error_msg,
+					}),
+				}),
+				dock = build_diff_dock(state),
+			}
+		end
+
+		if state.loading then
+			return {
+				main = ui.node("col", { key = "diff-load-root", role = "omq-root", gap = "sm", grow = 1 }, {
+					build_diff_toolbar(state),
+					ui.progress(nil, t("diff.loading")),
+				}),
+				dock = build_diff_dock(state),
+			}
+		end
+
+		if #state.files == 0 then
+			return {
+				main = ui.node("col", { key = "diff-empty-root", role = "omq-root", gap = "sm", grow = 1 }, {
+					build_diff_toolbar(state),
+					ui.node("empty", {
+						icon = "branch",
+						title = t("diff.empty_title"),
+						text = t("diff.empty_desc"),
+					}),
+				}),
+				dock = build_diff_dock(state),
+			}
+		end
+
+		local split = ui.node("split", {
+			key = "diff-split",
+			variant = "hairline",
+			sizes = state.sizes,
+			min = { "26ch", "44ch" },
+			grow = 1,
+		}, {
+			build_diff_left_pane(state),
+			build_diff_right_pane(state),
+		})
+
+		return {
+			main = ui.node("col", { key = "diff-root", role = "omq-root", grow = 1 }, {
+				build_diff_toolbar(state),
+				split,
+			}),
+			dock = build_diff_dock(state),
+		}
+	end,
+
+	event = function(state: DiffBlockState, ev: UiEvent, cx: BlockCx)
+		if ev.ev == "change" and ev.id == "main.diff-split" and type(ev.value) == "table" and #ev.value == 2 then
+			state.sizes = ev.value
+			set_diff_pref_sizes(ev.value)
+			return
+		end
+
+		if (ev.ev == "select" or ev.ev == "activate") and type(ev.item) == "string" then
+			if string.sub(ev.item, 1, 5) == "file:" then
+				select_diff_file(state, string.sub(ev.item, 6))
+			end
+			return
+		end
+
+		if ev.ev ~= "action" then
+			return
+		end
+
+		local act = ev.act or ""
+		if act == "cycle_mode" then
+			cycle_diff_mode(state)
+		elseif act == "git_open" then
+			local git_cwd = resolve_diff_git_cwd(state)
+			if git_cwd ~= "" then
+				cx:open("tern-omp-merge:git_open?cwd=" .. url_encode(git_cwd), { window = ev.window })
+			end
+		elseif act == "refresh" then
+			fetch_diff_data(state, state.selected_file, true)
+		end
+	end,
+
+	key = function(state: DiffBlockState, key: Key, cx: BlockCx): boolean?
+		if key.ctrl or key.alt or key.meta then
+			return false
+		end
+		local k = key.name
+		if k == "j" or k == "down" then
+			return move_diff_selection(state, 1)
+		elseif k == "k" or k == "up" then
+			return move_diff_selection(state, -1)
+		elseif k == "m" then
+			cycle_diff_mode(state)
+			return true
+		elseif k == "g" then
+			local git_cwd = resolve_diff_git_cwd(state)
+			if git_cwd ~= "" then
+				cx:open("tern-omp-merge:git_open?cwd=" .. url_encode(git_cwd))
+				return true
+			end
+			return false
+		elseif k == "r" or k == "f5" then
+			fetch_diff_data(state, state.selected_file, true)
+			return true
 		elseif k == "q" or k == "escape" then
 			cx:open("tern-omp-merge:close")
 			return true

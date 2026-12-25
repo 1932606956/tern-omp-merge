@@ -1,12 +1,13 @@
 --!strict
 -- OMP Merge Queue — Tern Window Runtime:
--- 1. Palette commands & Ctrl+Alt+Shift+M shortcut to open/toggle `omp-merge.queue` (glimpse or side split).
+-- 1. Palette commands & Ctrl+Alt+Shift+Q shortcut to open/toggle `omp-merge.queue` (glimpse or side split).
 -- 2. Tracks active pane cwd & agent turn completions (`window_start`, `focus`, `cwd`, `agent_finished`) to keep statusbar widget live.
 -- 3. Claims `tern-omp-merge:` links from the block/widget card to focus worktree panes, open diff views, or bridge `prompt_op` user inputs to Host.
 
 local t = tern.i18n.t
 
 local BLOCK_KIND = "omp-merge.queue"
+local DIFF_BLOCK_KIND = "omp-merge.diff"
 
 -- ==========================================================================
 -- Helpers
@@ -192,7 +193,7 @@ local function focus_worktree_pane(cx: WindowCx, worktree_path: string, source_p
 		end
 		if target_pane == nil then
 			for _, p in panes do
-				if p.pane ~= source_pane and p.block ~= BLOCK_KIND and p.cwd and norm_key(p.cwd) == target_key then
+				if p.pane ~= source_pane and p.block ~= BLOCK_KIND and p.block ~= DIFF_BLOCK_KIND and p.cwd and norm_key(p.cwd) == target_key then
 					if p.kind == "agent" or p.program == "omp" then
 						target_pane = p.pane
 						break
@@ -216,7 +217,7 @@ local function focus_worktree_pane(cx: WindowCx, worktree_path: string, source_p
 
 	if target_pane == nil then
 		for _, p in panes do
-			if p.pane ~= source_pane and p.block ~= BLOCK_KIND and p.cwd and is_dir_or_child(p.cwd, worktree_path) then
+			if p.pane ~= source_pane and p.block ~= BLOCK_KIND and p.block ~= DIFF_BLOCK_KIND and p.cwd and is_dir_or_child(p.cwd, worktree_path) then
 				if p.kind == "agent" or p.program == "omp" then
 					target_pane = p.pane
 					break
@@ -261,7 +262,10 @@ local function open_worktree_diff(
 	worktree_path: string,
 	custom_block: string?,
 	base_sha: string?,
-	head_sha: string?
+	head_sha: string?,
+	branch: string?,
+	req_id: string?,
+	repo_fallback: string?
 )
 	if custom_block and custom_block ~= "" then
 		local has_block = false
@@ -280,6 +284,34 @@ local function open_worktree_diff(
 				end)
 				return
 			end
+		end
+	end
+
+	if head_sha and head_sha ~= "" then
+		local pane = cx:new_block(
+			"omp-merge.diff",
+			{
+				worktree_path,
+				base_sha or "",
+				head_sha,
+				branch or "",
+				req_id or "",
+				repo_fallback or "",
+			},
+			"glimpse"
+		)
+		if pane ~= nil then
+			pcall(function()
+				cx.layout:focus(pane)
+			end)
+			tern.timer(40, function(tcx: WindowCx?)
+				if tcx then
+					pcall(function()
+						tcx.layout:focus(pane)
+					end)
+				end
+			end)
+			return
 		end
 	end
 
@@ -560,7 +592,8 @@ end
 
 tern.css(
 	"omq-window-layout",
-	".tn-stage .tn-pane.glimpse:has([data-surface='plugin.omp-merge.queue']) {\n"
+	".tn-stage .tn-pane.glimpse:has([data-surface='plugin.omp-merge.queue']),\n"
+		.. ".tn-stage .tn-pane.glimpse:has([data-surface='plugin.omp-merge.diff']) {\n"
 		.. "\tleft: 3% !important;\n"
 		.. "\twidth: 94% !important;\n"
 		.. "\ttop: 3% !important;\n"
@@ -586,15 +619,30 @@ tern.route.link(function(link: LinkRequest, cx: WindowCx): RouteDecision?
 			focus_worktree_pane(cx, cwd, link.pane)
 		end
 		return { handled = true }
+	elseif action == "git_open" then
+		local cwd = parse_query_param(url, "cwd")
+		if cwd and cwd ~= "" then
+			pcall(function()
+				cx.git:open(cwd, { how = "glimpse" })
+			end)
+		end
+		return { handled = true }
 	elseif action == "diff" then
 		local cwd = parse_query_param(url, "cwd")
+		local repo_fallback = parse_query_param(url, "repo")
+		if (not cwd or cwd == "") and repo_fallback and repo_fallback ~= "" then
+			cwd = repo_fallback
+		end
 		if cwd and cwd ~= "" then
 			open_worktree_diff(
 				cx,
 				cwd,
 				parse_query_param(url, "block"),
 				parse_query_param(url, "base"),
-				parse_query_param(url, "head")
+				parse_query_param(url, "head"),
+				parse_query_param(url, "branch"),
+				parse_query_param(url, "req_id"),
+				repo_fallback
 			)
 		end
 		return { handled = true }
@@ -615,7 +663,7 @@ end)
 
 tern.on("focus", function(ev: FocusEvent, cx: WindowCx)
 	local info = cx.session:pane(ev.pane)
-	if info and info.cwd and info.cwd ~= "" and info.block ~= BLOCK_KIND then
+	if info and info.cwd and info.cwd ~= "" and info.block ~= BLOCK_KIND and info.block ~= DIFF_BLOCK_KIND then
 		notify_host_cwd(cx, info.cwd)
 	end
 end)
@@ -684,7 +732,7 @@ local function register_chrome()
 		title = t("window.cmd_toggle_title"),
 		description = t("window.cmd_toggle_desc"),
 		icon = "branch",
-		keys = { "ctrl+alt+shift+m" },
+		keys = { "ctrl+alt+shift+q" },
 		run = function(cx: WindowCx)
 			toggle_queue_glimpse(cx)
 		end,

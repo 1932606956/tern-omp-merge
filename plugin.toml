@@ -12,3 +12,8 @@ styles = ["omp-merge.css"]
 id = "queue"
 title = "OMP 合入队列"
 icon = "branch"
+
+[[blocks]]
+id = "diff"
+title = "OMP 范围差异"
+icon = "branch"

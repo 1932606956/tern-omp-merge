@@ -4,10 +4,13 @@ import tomllib
 import unittest
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+PLUGIN_TOML = REPO_ROOT / "plugin.toml"
 HOST_LUAU = REPO_ROOT / "host.luau"
 WINDOW_LUAU = REPO_ROOT / "window.luau"
+CSS_FILE = REPO_ROOT / "omp-merge.css"
 ZH_TOML = REPO_ROOT / "locales" / "zh.toml"
 EN_TOML = REPO_ROOT / "locales" / "en.toml"
+README_MD = REPO_ROOT / "README.md"
 
 CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 PLACEHOLDER_RE = re.compile(r"\{([A-Za-z0-9_]+)\}")
@@ -193,8 +196,12 @@ class TestLuauI18nParity(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.zh = flatten_toml(ZH_TOML)
         cls.en = flatten_toml(EN_TOML)
+        with PLUGIN_TOML.open("rb") as f:
+            cls.plugin_manifest = tomllib.load(f)
         cls.host_src = HOST_LUAU.read_text(encoding="utf-8")
         cls.window_src = WINDOW_LUAU.read_text(encoding="utf-8")
+        cls.css_src = CSS_FILE.read_text(encoding="utf-8")
+        cls.readme_src = README_MD.read_text(encoding="utf-8")
         cls.host_code = strip_luau_comments(cls.host_src)
         cls.window_code = strip_luau_comments(cls.window_src)
 
@@ -279,15 +286,56 @@ class TestLuauI18nParity(unittest.TestCase):
         self.assertRegex(self.host_code, r'tern\.on\(\s*"locale"', "host.luau missing tern.on('locale')")
         self.assertRegex(self.window_code, r'tern\.on\(\s*"locale"', "window.luau missing tern.on('locale')")
 
-        # Diff backward compatibility for external tern_diff_block and built-in base/head range
+        # Global shortcut switched from conflicted ctrl+alt+shift+m to free ctrl+alt+shift+q
+        self.assertIn('"ctrl+alt+shift+q"', self.window_code)
+        self.assertNotIn('"ctrl+alt+shift+m"', self.window_code)
+        self.assertIn("Ctrl+Alt+Shift+Q", self.zh["window.cmd_toggle_desc"])
+        self.assertIn("Ctrl+Alt+Shift+Q", self.en["window.cmd_toggle_desc"])
+        self.assertIn("Ctrl+Alt+Shift+Q", self.readme_src)
+        self.assertNotIn("Ctrl+Alt+Shift+M", self.readme_src)
+
+        # plugin.toml declares both queue and diff blocks
+        blocks = self.plugin_manifest.get("blocks", [])
+        block_ids = {b.get("id") for b in blocks if isinstance(b, dict)}
+        self.assertIn("queue", block_ids, "plugin.toml missing queue block")
+        self.assertIn("diff", block_ids, "plugin.toml missing diff block")
+        diff_block = next(b for b in blocks if isinstance(b, dict) and b.get("id") == "diff")
+        self.assertEqual(diff_block.get("icon"), "branch")
+
+        # Window layout CSS covers both queue and diff glimpse surfaces
+        self.assertIn("plugin.omp-merge.queue", self.window_code)
+        self.assertIn("plugin.omp-merge.diff", self.window_code)
+        self.assertIn("plugin.omp-merge.diff", self.css_src)
+
+        # Diff backward compatibility for external tern_diff_block, native omp-merge.diff, and git_open route
         self.assertIn(
             'cx:new_block(custom_block, { worktree_path }, "glimpse")',
             self.window_code,
             "window.luau must keep external tern_diff_block single-arg backward compatibility",
         )
+        self.assertIn('"omp-merge.diff"', self.window_code)
+        self.assertIn('action == "git_open"', self.window_code)
         self.assertIn("cx.git:open", self.window_code)
-        self.assertIn('"base"', self.window_code)
-        self.assertIn('"head"', self.window_code)
+        for qparam in ('"base"', '"head"', '"branch"', '"req_id"', '"repo"'):
+            self.assertIn(qparam, self.window_code, f"window.luau missing diff query param {qparam}")
+
+        # Native omp-merge.diff block and CLI contract in host.luau
+        self.assertRegex(
+            self.host_code,
+            r'tern\.block\.define\(\s*"diff"',
+            'host.luau missing tern.block.define("diff", ...)',
+        )
+        self.assertIn('ui.node("diff"', self.host_code)
+        self.assertIn("tern-omp-merge:git_open?cwd=", self.host_code)
+        self.assertIn("&branch=", self.host_code)
+        self.assertIn("&req_id=", self.host_code)
+        self.assertIn("&repo=", self.host_code)
+        for cli_snippet in (
+            '"--base=" .. base_sha',
+            '"--head=" .. head_sha',
+            '"--file=" .. selected_file',
+        ):
+            self.assertIn(cli_snippet, self.host_code, f"host.luau missing diff CLI snippet {cli_snippet}")
 
         # Reject guard forbids MERGING and VERIFYING in host.luau
         self.assertIn("MERGING", self.host_code)
@@ -335,6 +383,9 @@ class TestLuauI18nParity(unittest.TestCase):
             r'"--feedback"\s*,',
             r'"--verify-cmd"\s*,',
             r'"--branch"\s*,',
+            r'"--base"\s*,',
+            r'"--head"\s*,',
+            r'"--file"\s*,',
         ):
             self.assertNotRegex(
                 self.host_code,
@@ -383,10 +434,11 @@ class TestLuauI18nParity(unittest.TestCase):
         self.assertIn("string.lower(ev.line)", self.host_code)
         self.assertIn("git.exe", self.host_code)
         self.assertIn("cmake.exe", self.host_code)
-        self.assertRegex(
-            self.host_code,
-            r'k == "q" or k == "escape"[\s\S]*?return true',
-            "q/escape handler must return true after closing block",
+        q_escape_matches = re.findall(r'k == "q" or k == "escape"[\s\S]*?return true', self.host_code)
+        self.assertGreaterEqual(
+            len(q_escape_matches),
+            2,
+            "Both queue and diff q/escape handlers must return true after closing block",
         )
 
     def test_t_call_placeholders_match_locale_templates(self) -> None:

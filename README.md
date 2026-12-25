@@ -14,7 +14,7 @@
 
   * **OMP 扩展 (`omp-extension/`)**：运行在 `omp` 内置 Bun 运行时（`bun:sqlite`），提供进程心跳、2.5 秒零子进程热轮询与优先级值守（合入审校永远抢占 TODO 自动领任务）、16 个斜杠命令（11 个 `/merge-*` + 5 个 `/todo-*`）及 12 个 Agent 协作工具。
 
-  * **Tern 原生插件 (`host.luau` + `window.luau`)**：基于 Tern Luau SDK 构建全双语（中/英）状态栏组件与 4 标签页交互面板（待处理 / 全部单据 / 看板任务 / 工作树），支持 `prompt_op` 弹窗建卡/派发/解绑/直通放行/驳回备注/主动返工/门禁配置，并自动将人类 UI 写操作路由至主工作树。
+  * **Tern 原生插件 (`host.luau` + `window.luau`)**：基于 Tern Luau SDK 构建全双语（中/英）状态栏组件、4 标签页队列面板（`omp-merge.queue`：待处理 / 全部单据 / 看板任务 / 工作树）与原生精确范围差异审查块（`omp-merge.diff`），支持 `prompt_op` 弹窗建卡/派发/解绑/直通放行/驳回备注/主动返工/门禁配置，并自动将人类 UI 写操作路由至主工作树。
 
 * **无损内存冲突预检与状态机安全门禁**：
 
@@ -36,9 +36,9 @@
 
   * 本地试合入前记录 `pre_merge_main_sha`，门禁构建失败时自动执行 `git reset --keep` 干净回滚主树；通过后止步于本地 `MERGED` 状态，绝不自动执行 `git push`。
 
-* **可选：外部差异审查扩展（`~/.omp/omp-merge.json`）**：
+* **原生精确范围差异审查块 (`omp-merge.diff`) + 可选外部差异审查扩展 (`~/.omp/omp-merge.json`)**：
 
-  * **常规环境（未配置）**：零外部进程开销，`claim` 直接生成标准 `git diff <base>...<head>`，`verdict=approved` 无需额外校验，Tern 面板按 `d` 直接打开内置 Git 差异视图（携带精确 `base`–`head` 提交范围批注）。
+  * **常规环境（未配置外部扩展）**：零外部进程开销，`claim` 直接生成标准 `git diff <base>...<head>`，`verdict=approved` 无需额外校验；在 Tern 面板的单据页或关联了 MR 的看板任务页按 `d`，直接打开原生 **`omp-merge.diff`** 精确提交范围审查浮层（基于 `tern.ui.diff`，按 `base..head` 拉取提交列表、变更文件树与单文件补丁，支持 `j/k` 切换文件、`m` 切换 `auto/unified/split` 视图、`g` 跳转工作树 Git、`r` 刷新、`q/Esc` 关闭；源 worktree 已被删除时自动回退主工作树仓库读取）；在工作树页或未关联 MR 的任务卡按 `d` 时保持打开 Tern 内置 `cx.git:open` 工作树视图。
 
   * **按需挂载**：可在 `~/.omp/omp-merge.json`（或环境变量 `OMP_MERGE_CONFIG`；设为 `off`/`none`/`0` 可临时禁用）中声明：
 
@@ -55,7 +55,10 @@
     * `verify --cwd <dir> --base <sha> --head <sha>`：通过时退出码 `0` 并输出 `{"ok": true}`；阻断或失败时退出码非 `0` 并输出 `{"ok": false, "error": "..."}`。
     * 配置文件非法/缺失、扩展启动失败、返回非零或输出非有效 JSON 时，一律 Fail-Closed 阻断为 `mode: "blocked"` 并拒绝自动 `approved`，应改用 `blocked_human` 交人工处理。
 
-  * **Tern 视图路由**：配置了外部 `tern_diff_block` 且插件已加载时保持单参 `{ worktree_path }` 向后兼容；为空或插件未加载时回退 Tern 内置 `cx.git:open` 并按 `base`/`head` 范围批注。
+  * **Tern 视图路由优先级**：
+    1. 若配置了外部 `tern_diff_block` 且插件已加载，保持严格单参 `{ worktree_path }` 向后兼容；
+    2. 否则若存在精确 `head_sha`（单据页或关联了 MR 的看板任务页），打开原生 `omp-merge.diff` 精确范围差异块；
+    3. 否则（工作树页或未关联 MR 的任务卡），打开 Tern 内置 `cx.git:open` 工作树视图。
 
 ## 主分支 `TODO.md` 看板联动（Single Writer）
 
@@ -98,9 +101,9 @@
 
 ```
 tern-omp-merge/
-├── plugin.toml                           # Tern 插件清单
-├── host.luau                             # Tern Host 侧状态管理、主树路由、CLI 桥接与 4 标签队列面板
-├── window.luau                           # Tern Window 侧状态栏组件、快捷键、prompt_op 弹窗桥接与 Diff 路由
+├── plugin.toml                           # Tern 插件清单（声明 queue 与 diff 两个块）
+├── host.luau                             # Tern Host 侧状态管理、主树路由、CLI 桥接、4 标签队列面板与原生范围 Diff 块
+├── window.luau                           # Tern Window 侧状态栏组件、Ctrl+Alt+Shift+Q 快捷键、prompt_op 弹窗桥接与 Diff 路由
 ├── omp-merge.css                         # 队列与看板面板样式表
 ├── locales/
 │   ├── zh.toml                           # 简体中文界面文案
@@ -141,7 +144,7 @@ tern plugin types "<path-to-tern-omp-merge>"
 tern plugin list
 ```
 
-链接成功后，Tern 底部状态栏与左侧文件/Git 栏顶部会自动出现 **OMP 合入队列** 入口，也可随时按 `Ctrl+Alt+Shift+M` 唤起队列面板。
+链接成功后，Tern 底部状态栏与左侧文件/Git 栏顶部会自动出现 **OMP 合入队列** 入口，也可随时按 `Ctrl+Alt+Shift+Q` 唤起队列面板。
 
 ### 2. 全局挂载 OMP 扩展（跨 Worktree 自动生效）
 
@@ -168,14 +171,14 @@ echo 'export { default } from "<path-to-tern-omp-merge>/omp-extension/index.ts";
 假设当前仓库包含主集成分支 `main` 以及两个并行开发工作树 `feat/agent-a`、`feat/agent-b`：
 
 1. **初始化仓库队列**
-   * 在 Tern 中按 `Ctrl+Alt+Shift+M` 打开面板点击初始化按钮，或在 `main` 工作树的 OMP 中执行：
+   * 在 Tern 中按 `Ctrl+Alt+Shift+Q` 打开面板点击初始化按钮，或在 `main` 工作树的 OMP 中执行：
 
      ```
      /merge-init cmake --build build --config Release
      ```
 
 2. **上游任务入口（看板驱动或主分支直接布置）**
-   * **看板驱动**：在主工作树 `TODO.md` 的 `## 待做` 列写下 `- [ ] 任务描述`（或在 Tern 面板按 `n` 建卡），执行 `/todo-dispatch` 或开启 `/todo-auto on 20` 让主分支在空闲时自动统筹分配给干净空闲的开发分支。
+   * **看板驱动**：首次在主分支执行 `/todo-sync`（或点击面板「同步看板」）若尚无 `TODO.md` 会自动创建标准四列模板；在 `## 待做` 列写下 `- [ ] 任务描述`（或在 Tern 面板按 `n` 建卡），执行 `/todo-dispatch` 或开启 `/todo-auto on 20` 让主分支在空闲时自动统筹分配给干净空闲的开发分支。
    * **主分支自然语言布置**：直接在主分支 OMP 中交代多个任务，Agent 自动调用 `todo_create_and_assign` 批量写入 `TODO.md` 并派发唤醒对应开发分支（唤醒指令固定要求先同步最新 `main`、严禁修改 `TODO.md`、完成后调用 `merge_submit`）。
 
 3. **并行工作树开发与提单**
@@ -207,7 +210,7 @@ echo 'export { default } from "<path-to-tern-omp-merge>/omp-extension/index.ts";
 | `/todo-add <任务标题> [\| 说明]` | `main` | 向主分支 `TODO.md`「待做」列新增任务卡片并入库 |
 | `/todo-dispatch [T单号 分支名]` | `main` | 定向派发任务至合格空闲分支；不带参数时唤醒主分支 Agent 统筹分配所有待做卡 |
 | `/todo-auto [on\|off] [冷却秒数]` | `main` | 开关主分支空闲值守自动领任务及配置防草稿冷却期（默认 20 秒） |
-| `/todo-sync [--init-board]` | `main` | 立即双向校准 `TODO.md` 与 SQLite（`--init-board` 在无文件时创建标准四列模板） |
+| `/todo-sync [--init-board]` | `main` | 立即双向校准 `TODO.md` 与 SQLite；首次运行若尚无 `TODO.md` 自动创建标准四列模板（亦兼容显式 `--init-board`） |
 
 ### OMP Agent 工具（共 12 个，供 LLM 自动调用）
 
@@ -230,11 +233,11 @@ echo 'export { default } from "<path-to-tern-omp-merge>/omp-extension/index.ts";
 
 | 快捷键 | 功能 |
 | :--- | :--- |
-| `Ctrl+Alt+Shift+M` | 全局打开 / 聚焦 OMP 合入队列浮层面板 |
+| `Ctrl+Alt+Shift+Q` | 全局打开 / 聚焦 OMP 合入队列浮层面板 |
 | `j` / `k` 或 `↓` / `↑` | 上下切换合入单据、看板任务或工作树条目 |
 | `1` / `2` / `3` / `4` | 切换「待处理 / 全部单据 / 看板任务 / 工作树」4 个视图标签页 |
 | `Enter` | 一键聚焦跳转至选中单据/任务/工作树对应的 Tern 终端窗格 |
-| `d` | 打开差异审查视图（支持外接 `tern_diff_block`；内置视图自动按 `base`–`head` 范围批注） |
+| `d` | 打开差异审查视图（优先外接 `tern_diff_block`；单据与关联 MR 任务打开原生 `omp-merge.diff` 精确 `base..head` 范围块；工作树页打开内置 `cx.git:open`） |
 | `n` | 弹窗新建看板任务（写入主工作树 `TODO.md` 待做列） |
 | `g` | 在看板任务页弹窗选择满足准入条件的干净空闲分支并派发选中任务 |
 | `t` | 一键开启 / 关闭主分支空闲自动值守派活 |
@@ -244,6 +247,16 @@ echo 'export { default } from "<path-to-tern-omp-merge>/omp-extension/index.ts";
 | `p` | 暂停 / 恢复队列与看板自动流转 |
 | `r` / `F5` | 立即刷新队列、看板与工作树心跳快照 |
 | `q` / `Esc` | 关闭合入队列浮层 |
+
+### 原生范围差异块 (`omp-merge.diff`) 快捷键
+
+| 快捷键 | 功能 |
+| :--- | :--- |
+| `j` / `k` 或 `↓` / `↑` | 切换变更文件并按需拉取该文件补丁 |
+| `m` | 切换差异渲染模式（自动 `auto` / 统一 `unified` / 分栏 `split`） |
+| `g` | 打开对应工作树的 Tern 内置 Git 视图 |
+| `r` / `F5` | 清空补丁缓存并刷新当前提交范围差异 |
+| `q` / `Esc` | 关闭范围差异浮层 |
 
 ## 运行测试
 
