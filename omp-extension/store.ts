@@ -112,7 +112,7 @@ export interface TodoTaskRecord {
 	assigned_branch: string;
 	assigned_worktree: string;
 	merge_request_id: number | null;
-	card_fingerprint: string;
+	card_fingerprint?: string;
 	origin: string;
 	note: string;
 	board_dirty: boolean;

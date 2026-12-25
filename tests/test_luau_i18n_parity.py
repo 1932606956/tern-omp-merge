@@ -31,6 +31,7 @@ TODO_STATUS_KEYS = {
     "queue.todo_status_IN_PROGRESS",
     "queue.todo_status_IN_REVIEW",
     "queue.todo_status_BLOCKED",
+    "queue.todo_status_REJECTED",
     "queue.todo_status_DONE",
     "queue.todo_status_CANCELLED",
     "queue.todo_status_UNTRACKED",

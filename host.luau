@@ -448,7 +448,7 @@ local function ordered_todo_entries(snap: QueueSnapshot?): { TodoListEntry }
 	local active_tasks: { TodoTaskItem } = {}
 	local terminal_tasks: { TodoTaskItem } = {}
 	for _, task in (todo.tasks or {}) do
-		if task.status == "DONE" or task.status == "CANCELLED" then
+		if task.status == "DONE" or task.status == "CANCELLED" or task.status == "REJECTED" then
 			table.insert(terminal_tasks, task)
 		else
 			table.insert(active_tasks, task)
