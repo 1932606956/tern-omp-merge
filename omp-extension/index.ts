@@ -1,6 +1,9 @@
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import {
+	type QueueConfigPatch,
+	type TodoStatusResult,
 	claimNextRequest,
+	currentBranchAndHead,
 	executeLocalMerge,
 	finalizeVerification,
 	getQueueSummary,
@@ -9,10 +12,161 @@ import {
 	issueReworkOrder,
 	pollWakeAndPendingWork,
 	recordVerdict,
+	resolveRepoPaths,
 	setPausedState,
 	submitMergeRequest,
+	todoAdd,
+	todoAssign,
+	todoAuto,
+	todoStatus,
+	todoSync,
+	todoUnbind,
+	unconsumeWakeSignals,
 	updateHeartbeat,
+	updateQueueConfig,
 } from "./store";
+
+function errText(err: unknown): string {
+	return err instanceof Error ? err.message : String(err);
+}
+
+function parsePositiveIntId(raw: string | undefined): number | null {
+	const s = (raw ?? "").trim();
+	if (!/^[1-9]\d*$/.test(s)) return null;
+	const n = Number(s);
+	return Number.isSafeInteger(n) && n > 0 ? n : null;
+}
+
+function parseTodoTaskId(raw: string | undefined): number | null {
+	const s = (raw ?? "").trim().replace(/^[Tt]/, "");
+	return parsePositiveIntId(s);
+}
+
+function assertMainBranchAction(cwd: string, actionDesc: string): {
+	targetBranch: string;
+	paused: boolean;
+	pauseReason: string;
+} {
+	const paths = resolveRepoPaths(cwd);
+	if (!paths) {
+		throw new Error(`目录不是有效的 Git 工作树: ${cwd}`);
+	}
+	const snap = getQueueSummary(cwd);
+	if (!snap.initialized || !snap.meta) {
+		throw new Error("当前仓库尚未初始化 OMP 合入队列，请先在主分支执行 `/merge-init`。");
+	}
+	const { branch } = currentBranchAndHead(paths.toplevel);
+	if (branch !== snap.meta.target_branch) {
+		throw new Error(
+			`当前处于开发分支 \`${branch}\`，仅允许在主集成分支 \`${snap.meta.target_branch}\` 执行${actionDesc}（开发分支严禁读写 TODO.md）。`,
+		);
+	}
+	return {
+		targetBranch: snap.meta.target_branch,
+		paused: snap.meta.paused,
+		pauseReason: snap.meta.pause_reason,
+	};
+}
+
+function tokenizeArgs(raw: string): string[] {
+	const tokens: string[] = [];
+	let cur = "";
+	let quote: '"' | "'" | null = null;
+	for (let i = 0; i < raw.length; i++) {
+		const ch = raw[i]!;
+		if (quote) {
+			if (ch === "\\" && i + 1 < raw.length) {
+				cur += raw[++i]!;
+			} else if (ch === quote) {
+				quote = null;
+			} else {
+				cur += ch;
+			}
+		} else if (ch === '"' || ch === "'") {
+			quote = ch;
+		} else if (/\s/.test(ch)) {
+			if (cur.length > 0) {
+				tokens.push(cur);
+				cur = "";
+			}
+		} else {
+			cur += ch;
+		}
+	}
+	if (quote) {
+		throw new Error("参数中存在未闭合的引号。");
+	}
+	if (cur.length > 0) tokens.push(cur);
+	return tokens;
+}
+
+function parseConfigArgs(raw: string): QueueConfigPatch {
+	const tokens = tokenizeArgs(raw.trim());
+	if (tokens.length === 0) {
+		throw new Error(
+			"用法: /merge-config <key=value ...>（支持 verify_cmd、max_rounds、merge_strategy、target_branch、blocked_globs、todo_auto_dispatch、todo_cooldown_sec、todo_file、stale_lock_ttl_sec；含空格的值请用引号包裹）",
+		);
+	}
+	const patch: QueueConfigPatch = {};
+	for (const tok of tokens) {
+		const eqIdx = tok.indexOf("=");
+		if (eqIdx <= 0) {
+			throw new Error(`无效配置项 \`${tok}\`，必须采用 key=value 格式。`);
+		}
+		const key = tok.slice(0, eqIdx).trim();
+		const val = tok.slice(eqIdx + 1).trim();
+		switch (key) {
+			case "target_branch":
+				patch.target_branch = val;
+				break;
+			case "verify_cmd":
+				patch.verify_cmd = val;
+				break;
+			case "max_rounds": {
+				const n = parsePositiveIntId(val);
+				if (n === null) throw new Error(`max_rounds 必须为正整数，收到: ${val}`);
+				patch.max_rounds = n;
+				break;
+			}
+			case "merge_strategy":
+				if (val !== "ff-first" && val !== "no-ff" && val !== "ff-only") {
+					throw new Error(`merge_strategy 仅支持 ff-first / no-ff / ff-only，收到: ${val}`);
+				}
+				patch.merge_strategy = val;
+				break;
+			case "blocked_globs":
+				patch.blocked_globs = val
+					.split(",")
+					.map(s => s.trim())
+					.filter(Boolean);
+				break;
+			case "todo_auto_dispatch": {
+				const low = val.toLowerCase();
+				if (["1", "true", "on", "yes"].includes(low)) patch.todo_auto_dispatch = true;
+				else if (["0", "false", "off", "no"].includes(low)) patch.todo_auto_dispatch = false;
+				else throw new Error(`todo_auto_dispatch 仅支持 on/off/true/false/1/0，收到: ${val}`);
+				break;
+			}
+			case "todo_cooldown_sec": {
+				if (!/^\d+$/.test(val)) throw new Error(`todo_cooldown_sec 必须为非负整数，收到: ${val}`);
+				patch.todo_cooldown_sec = Number.parseInt(val, 10);
+				break;
+			}
+			case "todo_file":
+				patch.todo_file = val;
+				break;
+			case "stale_lock_ttl_sec": {
+				const n = parsePositiveIntId(val);
+				if (n === null) throw new Error(`stale_lock_ttl_sec 必须为正整数，收到: ${val}`);
+				patch.stale_lock_ttl_sec = n;
+				break;
+			}
+			default:
+				throw new Error(`不支持的配置键: ${key}`);
+		}
+	}
+	return patch;
+}
 
 function formatSummaryMarkdown(cwd: string): string {
 	const snap = getQueueSummary(cwd);
@@ -20,10 +174,14 @@ function formatSummaryMarkdown(cwd: string): string {
 		return "当前仓库尚未初始化 OMP 合入队列。可执行 `/merge-init [验证命令]` 初始化（例如 `/merge-init cmake --build build --config Release`）。";
 	}
 	const m = snap.meta;
+	const pausedLabel = m.paused
+		? `⏸ 已暂停${m.pause_reason ? `（原因：${m.pause_reason}）` : ""}`
+		: "▶ 自动流转中";
 	const lines: string[] = [
-		`### OMP 串行合入队列 (-> \`${m.target_branch}\`) · ${m.paused ? "⏸ 已暂停" : "▶ 自动流转中"}`,
+		`### OMP 串行合入队列 (-> \`${m.target_branch}\`) · ${pausedLabel}`,
 		`- **门禁验证命令**: ${m.verify_cmd ? `\`${m.verify_cmd}\`` : "未配置（仅审校与本地合入）"}`,
-		`- **最大自动打回轮次**: ${m.max_rounds} · **保护路径**: \`${m.blocked_globs.join(", ")}\``,
+		`- **最大自动打回轮次**: ${m.max_rounds} · **策略**: \`${m.merge_strategy}\` · **保护路径**: \`${m.blocked_globs.join(", ")}\``,
+		`- **看板联动 (\`${m.todo_file}\`)**: ${m.todo_auto_dispatch ? `▶ 自动值守已开启 (冷却 ${m.todo_cooldown_sec}s)` : `⏸ 自动值守已关闭 (冷却 ${m.todo_cooldown_sec}s)`}`,
 	];
 	if (snap.peers.length > 0) {
 		lines.push(
@@ -36,14 +194,79 @@ function formatSummaryMarkdown(cwd: string): string {
 	if (snap.requests.length === 0) {
 		lines.push("\n暂无合入单据。");
 	} else {
-		lines.push("\n| 单号 | 分支 | 提交 | 轮次 | 冲突预检 | 状态 | 摘要/反馈 |");
-		lines.push("| :--- | :--- | :--- | :--- | :--- | :--- | :--- |");
+		lines.push("\n| 单号 | 任务 | 分支 | 提交 | 轮次 | 冲突预检 | 状态 | 摘要/反馈 |");
+		lines.push("| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |");
 		for (const r of snap.requests.slice(0, 12)) {
+			const taskBadge = r.todo_task_id !== null ? `[T${r.todo_task_id}]` : "-";
 			const note = (r.review_feedback || r.summary || "-").replace(/\r?\n/g, " ").slice(0, 60);
-			lines.push(`| #${r.id} | \`${r.source_branch}\` | \`${r.short_sha}\` | R${r.round}/${r.max_rounds} | ${r.conflict_status} | **${r.status}** | ${note} |`);
+			lines.push(
+				`| #${r.id} | ${taskBadge} | \`${r.source_branch}\` | \`${r.short_sha}\` | R${r.round}/${r.max_rounds} | ${r.conflict_status} | **${r.status}** | ${note} |`,
+			);
 		}
 	}
 	return lines.join("\n");
+}
+
+function formatTodoBoardMarkdown(st: TodoStatusResult): string {
+	const lines: string[] = [
+		`### TODO.md 看板任务状态 (\`${st.todo_file}\`) · ${st.auto_dispatch ? `▶ 自动值守开启 (冷却 ${st.cooldown_sec}s)` : `⏸ 自动值守关闭 (冷却 ${st.cooldown_sec}s)`}`,
+		`- **看板文件**: ${st.exists ? "已存在" : "尚未创建（可在主分支执行 `/todo-add` 或 `/todo-sync --init-board`）"}`,
+		`- **任务统计**: 手填待做 ${st.counts.untracked} · 待派发 ${st.counts.pending} · 进行中 ${st.counts.in_progress} · 审校中 ${st.counts.in_review} · 待人工 ${st.counts.blocked} · 已完成 ${st.counts.done}`,
+	];
+	if (st.tracked_warning) {
+		lines.push(`- **⚠ Git 追踪告警**: ${st.tracked_warning}`);
+	}
+
+	if (st.untracked_cards.length > 0) {
+		lines.push("\n#### 手填待做卡片（尚未分配编号）");
+		for (const c of st.untracked_cards.slice(0, 20)) {
+			lines.push(`- 行 ${c.line_no}: ${c.title}`);
+		}
+	}
+
+	if (st.tasks.length > 0) {
+		lines.push("\n#### 托管任务");
+		lines.push("| 编号 | 状态 | 分支 | 合入单 | 标题 |");
+		lines.push("| :--- | :--- | :--- | :--- | :--- |");
+		for (const t of st.tasks.slice(0, 20)) {
+			lines.push(
+				`| [T${t.id}] | **${t.status}** | ${t.assigned_branch ? `\`${t.assigned_branch}\`` : "-"} | ${t.merge_request_id !== null ? `#MR${t.merge_request_id}` : "-"} | ${t.title} |`,
+			);
+		}
+	} else if (st.untracked_cards.length === 0) {
+		lines.push("\n当前暂无待做或托管任务。");
+	}
+
+	const devPeers = (st.peers ?? []).filter(p => p.role !== "main");
+	if (devPeers.length > 0) {
+		lines.push("\n#### 开发工作树派发准入池");
+		for (const p of devPeers) {
+			lines.push(
+				`- \`${p.branch}\` (${p.worktree_path}): ${p.dispatchable ? `✅ 可派发 (OMP PID ${p.omp_pid})` : `❌ 不可派发（${p.ineligible_reason || "不满足准入条件"}）`}`,
+			);
+		}
+	} else {
+		lines.push("\n当前未检测到并行开发工作树。");
+	}
+
+	return lines.join("\n");
+}
+
+function toolError(action: string, err: unknown, hint?: string) {
+	const msg = errText(err);
+	return {
+		content: [
+			{
+				type: "text" as const,
+				text: `${action}失败：${msg}${hint ? `\n下一步建议：${hint}` : ""}`,
+			},
+		],
+		details: { ok: false, error: msg },
+	};
+}
+
+function formatSyncWarning(warning?: string): string {
+	return warning ? `\n⚠ TODO.md 刷盘告警（非致命，主分支将在下次轮询或 /todo-sync 自动补刷）：${warning}` : "";
 }
 
 function showEphemeralNotice(pi: ExtensionAPI, text: string): void {
@@ -71,12 +294,31 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 			} catch {}
 		}
 		if (!ctx.isIdle() || ctx.hasPendingMessages()) return;
+		let res: ReturnType<typeof pollWakeAndPendingWork>;
 		try {
-			const res = pollWakeAndPendingWork(ctx.cwd);
-			if (res.shouldWake && res.prompt) {
-				pi.sendUserMessage(res.prompt, { attribution: "agent" });
+			res = pollWakeAndPendingWork(ctx.cwd);
+		} catch {
+			return;
+		}
+		if (!res.shouldWake || !res.prompt) return;
+
+		const rollback = () => {
+			if (res.signalIds && res.signalIds.length > 0) {
+				try {
+					unconsumeWakeSignals(ctx.cwd, res.signalIds);
+				} catch {}
 			}
-		} catch {}
+		};
+		try {
+			const maybePromise: any = pi.sendUserMessage(res.prompt, { attribution: "agent" });
+			if (maybePromise && typeof maybePromise.catch === "function") {
+				maybePromise.catch(() => {
+					rollback();
+				});
+			}
+		} catch {
+			rollback();
+		}
 	}
 
 	pi.on("session_start", async (_event, ctx) => {
@@ -114,6 +356,10 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 		} catch {}
 	});
 
+	// =========================================================================
+	// Slash Commands (16 total: 11 /merge-* + 5 /todo-*)
+	// =========================================================================
+
 	pi.registerCommand("merge-init", {
 		description: "初始化当前仓库的 OMP 串行审校合入队列（可选传入门禁构建命令，如 cmake --build build --config Release）",
 		handler: async (args, ctx) => {
@@ -123,21 +369,21 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 				updateHeartbeat(ctx.cwd, ctx.isIdle() ? "idle" : "working", ctx.sessionManager?.getSessionId?.());
 				showEphemeralNotice(
 					pi,
-					`已初始化 OMP 合入队列（目标分支 \`${meta.target_branch}\`，门禁命令：${meta.verify_cmd ? `\`${meta.verify_cmd}\`` : "未配置"}）。`,
+					`已初始化 OMP 合入队列（目标分支 \`${meta.target_branch}\`，门禁命令：${meta.verify_cmd ? `\`${meta.verify_cmd}\`` : "未配置"}，看板文件：\`${meta.todo_file}\`）。`,
 				);
-			} catch (err: any) {
-				ctx.ui.notify(err?.message ?? String(err), "error");
+			} catch (err) {
+				ctx.ui.notify(errText(err), "error");
 			}
 		},
 	});
 
 	pi.registerCommand("merge-status", {
-		description: "查看当前仓库 OMP 串行合入队列与在线工作树状态",
+		description: "查看当前仓库 OMP 串行合入队列、看板任务关联与在线工作树状态",
 		handler: async (_args, ctx) => {
 			try {
 				showEphemeralNotice(pi, formatSummaryMarkdown(ctx.cwd));
-			} catch (err: any) {
-				ctx.ui.notify(err?.message ?? String(err), "error");
+			} catch (err) {
+				ctx.ui.notify(errText(err), "error");
 			}
 		},
 	});
@@ -148,37 +394,53 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 			try {
 				const res = submitMergeRequest(ctx.cwd, (args ?? "").trim(), "");
 				const r = res.request;
+				const taskPart = r.todo_task_id !== null ? `，关联任务 **[T${r.todo_task_id}]**` : "";
 				showEphemeralNotice(
 					pi,
 					res.duplicate
-						? `提交 \`${r.short_sha}\` 已在队列中（单据 #${r.id}，状态 **${r.status}**）。`
-						: `已提单 **#${r.id}**（分支 \`${r.source_branch}\` @ \`${r.short_sha}\`，第 ${r.round} 轮，状态 **${r.status}**）。${r.review_feedback ? `\n> ${r.review_feedback}` : ""}`,
+						? `提交 \`${r.short_sha}\` 已在队列中（重复提单 duplicate，单据 #${r.id}，状态 **${r.status}**）。`
+						: `已提单 **#${r.id}**（分支 \`${r.source_branch}\` @ \`${r.short_sha}\`，第 ${r.round} 轮，状态 **${r.status}**${taskPart}）。${r.review_feedback ? `\n> ${r.review_feedback}` : ""}`,
 				);
-			} catch (err: any) {
-				ctx.ui.notify(err?.message ?? String(err), "error");
+			} catch (err) {
+				ctx.ui.notify(errText(err), "error");
 			}
 		},
 	});
 
 	pi.registerCommand("merge-run", {
-		description: "在主分支立即认领并审校/合入队列中的下一条待办单据",
-		handler: async (_args, ctx) => {
-			pi.sendUserMessage(
-				"请立即调用 `merge_claim_next` 检查并认领合入队列中的下一条单据，使用返回的差异审查命令审校并在通过后执行本地合入与门禁验证（严禁自动 git push）。",
-				{ attribution: "user" },
-			);
-			ctx.ui.notify("已触发主分支串行审校合入流程", "info");
+		description: "在主分支立即认领并审校/合入队列中的下一条待办单据：/merge-run [--force]",
+		handler: async (args, ctx) => {
+			try {
+				const tokens = (args ?? "").trim().split(/\s+/).filter(Boolean);
+				const force = tokens.includes("--force");
+				const check = assertMainBranchAction(ctx.cwd, "执行串行审校与合入");
+				if (check.paused && !force) {
+					ctx.ui.notify(
+						`合入队列当前已暂停${check.pauseReason ? `（原因：${check.pauseReason}）` : ""}。请先执行 /merge-resume 恢复，或显式运行 /merge-run --force 强制单次认领。`,
+						"warning",
+					);
+					return;
+				}
+				const forceHint = force ? "（请传入 `force: true` 参数）" : "";
+				pi.sendUserMessage(
+					`请立即调用 \`merge_claim_next\`${forceHint} 检查并认领合入队列中的下一条单据，使用返回的差异审查命令审校并在通过后执行本地合入与门禁验证（严禁自动 git push）。`,
+					{ attribution: "user" },
+				);
+				ctx.ui.notify("已触发主分支串行审校合入流程", "info");
+			} catch (err) {
+				ctx.ui.notify(errText(err), "error");
+			}
 		},
 	});
 
 	pi.registerCommand("merge-pause", {
-		description: "暂停自动审校与合入流转",
+		description: "暂停自动审校、合入与看板自动领任务流转",
 		handler: async (args, ctx) => {
 			try {
 				setPausedState(ctx.cwd, true, (args ?? "").trim());
 				ctx.ui.notify("已暂停 OMP 自动合入队列", "info");
-			} catch (err: any) {
-				ctx.ui.notify(err?.message ?? String(err), "error");
+			} catch (err) {
+				ctx.ui.notify(errText(err), "error");
 			}
 		},
 	});
@@ -190,26 +452,39 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 				setPausedState(ctx.cwd, false);
 				ctx.ui.notify("已恢复 OMP 自动合入队列", "info");
 				tryAutoWake(ctx);
-			} catch (err: any) {
-				ctx.ui.notify(err?.message ?? String(err), "error");
+			} catch (err) {
+				ctx.ui.notify(errText(err), "error");
 			}
 		},
 	});
 
 	pi.registerCommand("merge-approve", {
-		description: "人工放行处于 BLOCKED_HUMAN 状态的单据：/merge-approve <单号> [备注]",
+		description: "人工放行阻断单据（--direct 跳过审校直达 APPROVED）：/merge-approve [--direct] <单号> [备注]",
 		handler: async (args, ctx) => {
-			const parts = (args ?? "").trim().split(/\s+/);
-			const id = Number.parseInt(parts[0] ?? "", 10);
-			if (!id) {
-				ctx.ui.notify("用法: /merge-approve <单号> [备注]", "warning");
+			const tokens = (args ?? "").trim().split(/\s+/).filter(Boolean);
+			let directMerge = false;
+			const rest: string[] = [];
+			for (const tok of tokens) {
+				if (tok === "--direct" || tok === "--direct-merge") {
+					directMerge = true;
+				} else {
+					rest.push(tok);
+				}
+			}
+			const id = parsePositiveIntId(rest[0]);
+			if (id === null) {
+				ctx.ui.notify("用法: /merge-approve [--direct] <正整数单号> [备注]", "warning");
 				return;
 			}
+			const note = rest.slice(1).join(" ");
 			try {
-				const r = humanGateOverride(ctx.cwd, id, "approve", parts.slice(1).join(" "));
-				showEphemeralNotice(pi, `已人工放行单据 **#${r.id}** (\`${r.source_branch}\` @ \`${r.short_sha}\`)，状态已更新为 **${r.status}**。`);
-			} catch (err: any) {
-				ctx.ui.notify(err?.message ?? String(err), "error");
+				const r = humanGateOverride(ctx.cwd, id, "approve", note, directMerge);
+				showEphemeralNotice(
+					pi,
+					`已人工${directMerge ? "直通" : ""}放行单据 **#${r.id}** (\`${r.source_branch}\` @ \`${r.short_sha}\`)，状态已更新为 **${r.status}**。${formatSyncWarning(r.todoSyncWarning)}`,
+				);
+			} catch (err) {
+				ctx.ui.notify(errText(err), "error");
 			}
 		},
 	});
@@ -217,17 +492,57 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 	pi.registerCommand("merge-reject", {
 		description: "人工驳回单据：/merge-reject <单号> [原因]",
 		handler: async (args, ctx) => {
-			const parts = (args ?? "").trim().split(/\s+/);
-			const id = Number.parseInt(parts[0] ?? "", 10);
-			if (!id) {
-				ctx.ui.notify("用法: /merge-reject <单号> [原因]", "warning");
+			const parts = (args ?? "").trim().split(/\s+/).filter(Boolean);
+			const id = parsePositiveIntId(parts[0]);
+			if (id === null) {
+				ctx.ui.notify("用法: /merge-reject <正整数单号> [原因]", "warning");
 				return;
 			}
 			try {
 				const r = humanGateOverride(ctx.cwd, id, "reject", parts.slice(1).join(" "));
-				showEphemeralNotice(pi, `已驳回单据 **#${r.id}** (\`${r.source_branch}\` @ \`${r.short_sha}\`)。`);
-			} catch (err: any) {
-				ctx.ui.notify(err?.message ?? String(err), "error");
+				showEphemeralNotice(
+					pi,
+					`已驳回单据 **#${r.id}** (\`${r.source_branch}\` @ \`${r.short_sha}\`)。${formatSyncWarning(r.todoSyncWarning)}`,
+				);
+			} catch (err) {
+				ctx.ui.notify(errText(err), "error");
+			}
+		},
+	});
+
+	pi.registerCommand("merge-requeue", {
+		description: "将已驳回或中断的单据重新入队：/merge-requeue <单号> [备注]",
+		handler: async (args, ctx) => {
+			const parts = (args ?? "").trim().split(/\s+/).filter(Boolean);
+			const id = parsePositiveIntId(parts[0]);
+			if (id === null) {
+				ctx.ui.notify("用法: /merge-requeue <正整数单号> [备注]", "warning");
+				return;
+			}
+			try {
+				const r = humanGateOverride(ctx.cwd, id, "requeue", parts.slice(1).join(" "));
+				showEphemeralNotice(
+					pi,
+					`已将单据 **#${r.id}** (\`${r.source_branch}\` @ \`${r.short_sha}\`) 重新入队（状态 **${r.status}**）。${formatSyncWarning(r.todoSyncWarning)}`,
+				);
+			} catch (err) {
+				ctx.ui.notify(errText(err), "error");
+			}
+		},
+	});
+
+	pi.registerCommand("merge-config", {
+		description: "热更新队列与看板配置并同步 policy.json：/merge-config <key=value ...>",
+		handler: async (args, ctx) => {
+			try {
+				const patch = parseConfigArgs(args ?? "");
+				const meta = updateQueueConfig(ctx.cwd, patch);
+				showEphemeralNotice(
+					pi,
+					`已更新合入队列配置：\n- target_branch: \`${meta.target_branch}\`\n- verify_cmd: ${meta.verify_cmd ? `\`${meta.verify_cmd}\`` : "(未配置)"}\n- max_rounds: ${meta.max_rounds}\n- merge_strategy: \`${meta.merge_strategy}\`\n- blocked_globs: \`${meta.blocked_globs.join(", ")}\`\n- todo_auto_dispatch: ${meta.todo_auto_dispatch} (cooldown ${meta.todo_cooldown_sec}s)\n- todo_file: \`${meta.todo_file}\`\n- stale_lock_ttl_sec: ${meta.stale_lock_ttl_sec}`,
+				);
+			} catch (err) {
+				ctx.ui.notify(errText(err), "error");
 			}
 		},
 	});
@@ -248,13 +563,151 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 				const r = res.request;
 				showEphemeralNotice(
 					pi,
-					`已向 **\`${r.source_branch}\`** 下发返工单 **#${r.id}**（状态 **${r.status}**，${res.devOmpPid ? `对端 OMP 在线 PID ${res.devOmpPid}，空闲后自动唤醒` : "待对端 OMP 上线自动接收"}）。`,
+					`已向 **\`${r.source_branch}\`** 下发返工单 **#${r.id}**（状态 **${r.status}**，${res.devOmpPid ? `对端 OMP 在线 PID ${res.devOmpPid}，空闲后自动唤醒` : "待对端 OMP 上线自动接收"}）。${formatSyncWarning(res.todoSyncWarning)}`,
 				);
-			} catch (err: any) {
-				ctx.ui.notify(err?.message ?? String(err), "error");
+			} catch (err) {
+				ctx.ui.notify(errText(err), "error");
 			}
 		},
 	});
+
+	pi.registerCommand("todo-status", {
+		description: "查看主分支 TODO.md 看板任务、手填待做卡片与各开发工作树可派发状态（全分支只读）",
+		handler: async (_args, ctx) => {
+			try {
+				const st = todoStatus(ctx.cwd);
+				showEphemeralNotice(pi, formatTodoBoardMarkdown(st));
+			} catch (err) {
+				ctx.ui.notify(errText(err), "error");
+			}
+		},
+	});
+
+	pi.registerCommand("todo-add", {
+		description: "仅主分支：向 TODO.md 待做列新增任务卡片：/todo-add <任务标题> [| 补充说明]",
+		handler: async (args, ctx) => {
+			try {
+				assertMainBranchAction(ctx.cwd, "新建看板任务");
+				const raw = (args ?? "").trim();
+				if (!raw) {
+					ctx.ui.notify("用法: /todo-add <任务标题> [| 补充说明]", "warning");
+					return;
+				}
+				const pipeIdx = raw.indexOf("|");
+				const title = (pipeIdx >= 0 ? raw.slice(0, pipeIdx) : raw).trim();
+				const body = pipeIdx >= 0 ? raw.slice(pipeIdx + 1).trim() : "";
+				if (!title) {
+					ctx.ui.notify("任务标题不能为空。用法: /todo-add <任务标题> [| 补充说明]", "warning");
+					return;
+				}
+				const res = todoAdd(ctx.cwd, title, body);
+				showEphemeralNotice(pi, `已向主分支看板「待做」列新增任务 **[T${res.task.id}]** ${res.task.title}。`);
+			} catch (err) {
+				ctx.ui.notify(errText(err), "error");
+			}
+		},
+	});
+
+	pi.registerCommand("todo-dispatch", {
+		description: "仅主分支：定向派发任务或唤醒主分支统筹分配所有待做卡：/todo-dispatch [T单号 分支名]",
+		handler: async (args, ctx) => {
+			try {
+				assertMainBranchAction(ctx.cwd, "派发看板任务");
+				const parts = (args ?? "").trim().split(/\s+/).filter(Boolean);
+				if (parts.length === 0) {
+					pi.sendUserMessage(
+						"请立即调用 `todo_list_board` 查看主分支 `TODO.md` 所有待做卡片与当前满足 5 条准入条件的干净空闲开发工作树，结合各分支职责合理调用 `todo_assign_existing` 分配任务（单次分配数量不得超过可用空闲分支数）。",
+						{ attribution: "user" },
+					);
+					ctx.ui.notify("已触发主分支看板任务统筹分配", "info");
+					return;
+				}
+				if (parts.length < 2) {
+					ctx.ui.notify("用法: /todo-dispatch [T单号 分支名]（不带参数时由主分支 Agent 自动统筹分配）", "warning");
+					return;
+				}
+				const taskId = parseTodoTaskId(parts[0]);
+				if (taskId === null) {
+					ctx.ui.notify(`无效的任务编号 \`${parts[0]}\`，请输入正整数或 T<正整数>（如 T12）。`, "warning");
+					return;
+				}
+				const branch = parts[1]!;
+				const note = parts.slice(2).join(" ");
+				const res = todoAssign(ctx.cwd, { id: taskId, branch, note });
+				showEphemeralNotice(
+					pi,
+					`已将任务 **[T${res.task.id}]** ${res.task.title} 派发至开发分支 **\`${branch}\`**（${res.dev_omp_pid ? `OMP 在线 PID ${res.dev_omp_pid}，已入队自动唤醒` : "已写入待唤醒队列"}）。`,
+				);
+			} catch (err) {
+				ctx.ui.notify(errText(err), "error");
+			}
+		},
+	});
+
+	pi.registerCommand("todo-auto", {
+		description: "仅主分支：开关空闲值守自动领任务与设置防草稿冷却秒数：/todo-auto [on|off] [冷却秒数]",
+		handler: async (args, ctx) => {
+			try {
+				assertMainBranchAction(ctx.cwd, "配置看板自动值守");
+				const parts = (args ?? "").trim().split(/\s+/).filter(Boolean);
+				if (parts.length === 0) {
+					const st = todoStatus(ctx.cwd);
+					showEphemeralNotice(
+						pi,
+						`当前看板自动值守：**${st.auto_dispatch ? "已开启" : "已关闭"}**，防草稿冷却期：**${st.cooldown_sec} 秒**。\n用法：\`/todo-auto on [冷却秒数]\` 或 \`/todo-auto off\``,
+					);
+					return;
+				}
+				let enabled: boolean | undefined;
+				let cooldownSec: number | undefined;
+				for (const tok of parts) {
+					const low = tok.toLowerCase();
+					if (low === "on" || low === "true" || low === "1") {
+						enabled = true;
+					} else if (low === "off" || low === "false" || low === "0") {
+						enabled = false;
+					} else if (/^\d+$/.test(tok)) {
+						cooldownSec = Number.parseInt(tok, 10);
+					} else {
+						ctx.ui.notify(`无法识别的参数 \`${tok}\`。用法: /todo-auto [on|off] [冷却秒数]`, "warning");
+						return;
+					}
+				}
+				const res = todoAuto(ctx.cwd, enabled, cooldownSec);
+				showEphemeralNotice(
+					pi,
+					`已更新看板自动值守：**${res.auto_dispatch ? "开启" : "关闭"}**，冷却期：**${res.cooldown_sec} 秒**。`,
+				);
+			} catch (err) {
+				ctx.ui.notify(errText(err), "error");
+			}
+		},
+	});
+
+	pi.registerCommand("todo-sync", {
+		description: "仅主分支：立即双向校准 TODO.md 与 SQLite 状态：/todo-sync [--init-board]",
+		handler: async (args, ctx) => {
+			try {
+				assertMainBranchAction(ctx.cwd, "同步 TODO.md 看板");
+				const initBoard = (args ?? "").trim().split(/\s+/).includes("--init-board");
+				const res = todoSync(ctx.cwd, initBoard);
+				const s = res.sync;
+				showEphemeralNotice(
+					pi,
+					`已完成 TODO.md 看板校准：${s.created ? "已初始化标准四列模板；" : ""}更新卡片 ${s.updated_cards} 张` +
+						(s.human_done.length ? `，识别人工完成 ${s.human_done.map(id => `[T${id}]`).join(", ")}` : "") +
+						(s.human_deleted.length ? `，识别人工删卡解除托管 ${s.human_deleted.map(id => `[T${id}]`).join(", ")}` : "") +
+						`。\n\n${formatTodoBoardMarkdown(res)}`,
+				);
+			} catch (err) {
+				ctx.ui.notify(errText(err), "error");
+			}
+		},
+	});
+
+	// =========================================================================
+	// LLM Agent Tools (12 total: 7 merge_* + 5 todo_*)
+	// =========================================================================
 
 	pi.registerTool({
 		name: "merge_queue_status",
@@ -262,11 +715,15 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 		description: "读取当前仓库共享的 OMP 多分支串行审校合入队列状态、在线工作树 PID 及门禁配置。",
 		parameters: z.object({}),
 		async execute(_id, _params, _signal, _onUpdate, ctx) {
-			const snap = getQueueSummary(ctx.cwd);
-			return {
-				content: [{ type: "text", text: formatSummaryMarkdown(ctx.cwd) }],
-				details: snap,
-			};
+			try {
+				const snap = getQueueSummary(ctx.cwd);
+				return {
+					content: [{ type: "text", text: formatSummaryMarkdown(ctx.cwd) }],
+					details: snap,
+				};
+			} catch (err) {
+				return toolError("读取合入队列状态", err, "请确认当前目录处于有效的 Git 工作树中。");
+			}
 		},
 	});
 
@@ -280,24 +737,40 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 			test_notes: z.string().optional().describe("开发分支已执行的局部自测与验证说明"),
 		}),
 		async execute(_id, params, _signal, _onUpdate, ctx) {
-			const res = submitMergeRequest(ctx.cwd, params.summary, params.test_notes ?? "");
-			const r = res.request;
-			const ircHint =
-				res.mainOmpPid && r.status === "QUEUED"
-					? `\n主分支 OMP 在线 (PID ${res.mainOmpPid})：已通过 SQLite wake_signals 自动排队唤醒（无需重复调用 IRC，除非对方未挂载本扩展）。`
-					: "";
-			return {
-				content: [
-					{
-						type: "text",
-						text:
-							`单据 #${r.id} 已记录：分支 ${r.source_branch} @ ${r.head_sha} (第 ${r.round}/${r.max_rounds} 轮)，状态=${r.status}，三方冲突预检=${r.conflict_status}。` +
-							(r.review_feedback ? `\n提示: ${r.review_feedback}` : "") +
-							ircHint,
-					},
-				],
-				details: res,
-			};
+			try {
+				const res = submitMergeRequest(ctx.cwd, params.summary, params.test_notes ?? "");
+				const r = res.request;
+				if (res.duplicate) {
+					return {
+						content: [
+							{
+								type: "text",
+								text: `重复提单 (duplicate)：提交 ${r.head_sha.slice(0, 7)} 已在队列中对应单据 #${r.id}（分支 ${r.source_branch}，当前状态=${r.status}），无需重复提交。`,
+							},
+						],
+						details: res,
+					};
+				}
+				const taskNote = r.todo_task_id !== null ? `，已绑定看板任务 [T${r.todo_task_id}]` : "";
+				const ircHint =
+					res.mainOmpPid && r.status === "QUEUED"
+						? `\n主分支 OMP 在线 (PID ${res.mainOmpPid})：已通过 SQLite wake_signals 自动排队唤醒（无需重复调用 IRC，除非对方未挂载本扩展）。`
+						: "";
+				return {
+					content: [
+						{
+							type: "text",
+							text:
+								`单据 #${r.id} 已记录：分支 ${r.source_branch} @ ${r.head_sha} (第 ${r.round}/${r.max_rounds} 轮)，状态=${r.status}，三方冲突预检=${r.conflict_status}${taskNote}。` +
+								(r.review_feedback ? `\n提示: ${r.review_feedback}` : "") +
+								ircHint,
+						},
+					],
+					details: res,
+				};
+			} catch (err) {
+				return toolError("提交合入单据", err, "请确认位于干净的开发分支工作树、存在新提交且未修改 TODO.md。");
+			}
 		},
 	});
 
@@ -310,35 +783,52 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 			force: z.boolean().optional().describe("即使队列处于暂停状态也强制认领（仅在用户明确要求时设为 true）"),
 		}),
 		async execute(_id, params, _signal, _onUpdate, ctx) {
-			const res = claimNextRequest(ctx.cwd, Boolean(params.force));
-			if (!res.claimed || !res.request) {
+			try {
+				const res = claimNextRequest(ctx.cwd, Boolean(params.force));
+				if (!res.claimed || !res.request) {
+					return {
+						content: [
+							{
+								type: "text",
+								text: `未认领到可执行单据：${res.reason ?? "无待办项"}${formatSyncWarning(res.todoSyncWarning)}`,
+							},
+						],
+						details: res,
+					};
+				}
+				const r = res.request;
+				const humanOverrideLine = r.human_override
+					? `- human_override: true${r.review_feedback ? `（人工放行备注: ${r.review_feedback}）` : ""}\n`
+					: "- human_override: false\n";
+				const todoTaskLine = r.todo_task_id !== null ? `- 关联看板任务 (todo_task_id): [T${r.todo_task_id}]\n` : "";
 				return {
-					content: [{ type: "text", text: `未认领到可执行单据：${res.reason ?? "无待办项"}` }],
+					content: [
+						{
+							type: "text",
+							text:
+								`已认领单据 #${r.id}（${r.source_branch} -> ${r.target_branch}，锁定 SHA: ${r.head_sha}，第 ${r.round}/${r.max_rounds} 轮，当前状态: ${r.status}）。\n` +
+								`- 来源工作树 (source_worktree): ${r.source_worktree}\n` +
+								humanOverrideLine +
+								todoTaskLine +
+								`- 变更文件 (${r.changed_files.length}): ${r.changed_files.join(", ")}\n` +
+								(r.diff_review?.mode === "blocked"
+									? `- 审校已阻断（${r.diff_review.reason}）：${r.diff_review.message}\n`
+									: `- 审校 Diff 命令（${r.diff_review?.mode === "custom" ? "外部审查扩展生成，请按序运行" : "标准 Git Diff"}）:\n  ${r.diff_cmd}\n`) +
+								`- 开发摘要: ${r.summary || "(无)"}\n` +
+								`- 自测说明: ${r.test_notes || "(无)"}\n` +
+								(r.status === "APPROVED"
+									? "该单据已处于 APPROVED 状态，可直接调用 `merge_execute_local` 执行本地合入与门禁验证。"
+									: r.diff_review?.mode === "blocked"
+										? "无法取得可审查差异：不得提交 approved，请调用 `merge_review_verdict` 以 blocked_human 记录原因。"
+										: "请先运行上述 Diff 命令完成代码审查，再调用 `merge_review_verdict` 记录结论。") +
+								formatSyncWarning(res.todoSyncWarning),
+						},
+					],
 					details: res,
 				};
+			} catch (err) {
+				return toolError("认领待审单据", err, "请确认当前位于主集成分支工作树且队列已初始化。");
 			}
-			const r = res.request;
-			return {
-				content: [
-					{
-						type: "text",
-						text:
-							`已认领单据 #${r.id}（${r.source_branch} -> ${r.target_branch}，锁定 SHA: ${r.head_sha}，第 ${r.round}/${r.max_rounds} 轮，当前状态: ${r.status}）。\n` +
-							`- 变更文件 (${r.changed_files.length}): ${r.changed_files.join(", ")}\n` +
-							(r.diff_review?.mode === "blocked"
-								? `- 审校已阻断（${r.diff_review.reason}）：${r.diff_review.message}\n`
-								: `- 审校 Diff 命令（${r.diff_review?.mode === "custom" ? "外部审查扩展生成，请按序运行" : "标准 Git Diff"}）:\n  ${r.diff_cmd}\n`) +
-							`- 开发摘要: ${r.summary || "(无)"}\n` +
-							`- 自测说明: ${r.test_notes || "(无)"}\n` +
-							(r.status === "APPROVED"
-								? "该单据已处于 APPROVED 状态，可直接调用 `merge_execute_local` 执行本地合入与门禁验证。"
-								: r.diff_review?.mode === "blocked"
-									? "无法取得可审查差异：不得提交 approved，请调用 `merge_review_verdict` 以 blocked_human 记录原因。"
-									: "请先运行上述 Diff 命令完成代码审查，再调用 `merge_review_verdict` 记录结论。"),
-					},
-				],
-				details: res,
-			};
 		},
 	});
 
@@ -353,24 +843,29 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 			feedback: z.string().describe("结构化审校意见；打回时须写明具体文件、问题根因与修复验收标准"),
 		}),
 		async execute(_id, params, _signal, _onUpdate, ctx) {
-			const res = recordVerdict(ctx.cwd, params.request_id, params.verdict, params.feedback);
-			const r = res.request;
-			const ircHint =
-				res.devOmpPid && r.status === "CHANGES_REQUESTED"
-					? `\n开发分支 OMP 在线 (PID ${res.devOmpPid})：结构化返工单已写入 SQLite wake_signals，对方空闲时将在 2.5s 内自动接收唤醒（无需额外手发 IRC；若对方未挂载本扩展可回退 write agent://${res.devOmpPid}）。`
-					: "";
-			return {
-				content: [
-					{
-						type: "text",
-						text:
-							`单据 #${r.id} 审校结论已落盘：新状态 = ${r.status}。` +
-							(r.status === "APPROVED" ? "\n下一步请调用 `merge_execute_local` 执行主树干净合入与门禁构建。" : "") +
-							ircHint,
-					},
-				],
-				details: res,
-			};
+			try {
+				const res = recordVerdict(ctx.cwd, params.request_id, params.verdict, params.feedback);
+				const r = res.request;
+				const ircHint =
+					res.devOmpPid && r.status === "CHANGES_REQUESTED"
+						? `\n开发分支 OMP 在线 (PID ${res.devOmpPid})：结构化返工单已写入 SQLite wake_signals，对方空闲时将在 2.5s 内自动接收唤醒（无需额外手发 IRC；若对方未挂载本扩展可回退 write agent://${res.devOmpPid}）。`
+						: "";
+				return {
+					content: [
+						{
+							type: "text",
+							text:
+								`单据 #${r.id} 审校结论已落盘：新状态 = ${r.status}。` +
+								(r.status === "APPROVED" ? "\n下一步请调用 `merge_execute_local` 执行主树干净合入与门禁构建。" : "") +
+								ircHint +
+								formatSyncWarning(res.todoSyncWarning),
+						},
+					],
+					details: res,
+				};
+			} catch (err) {
+				return toolError("提交审校结论", err, "请确认当前位于主分支且该单据已通过 merge_claim_next 进入 REVIEWING 状态。");
+			}
 		},
 	});
 
@@ -383,21 +878,25 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 			request_id: z.number().describe("合入单据编号"),
 		}),
 		async execute(_id, params, _signal, _onUpdate, ctx) {
-			const res = executeLocalMerge(ctx.cwd, params.request_id);
-			if (!res.ok) {
+			try {
+				const res = executeLocalMerge(ctx.cwd, params.request_id);
+				if (!res.ok) {
+					return {
+						content: [{ type: "text", text: `本地合入未成功：${res.error}${formatSyncWarning(res.todoSyncWarning)}` }],
+						details: res,
+					};
+				}
+				const r = res.request;
+				const nextStep = res.verifyCmd
+					? `本地合入已完成（主分支当前提交 ${r.merged_sha.slice(0, 7)}，回滚基线 ${r.pre_merge_main_sha.slice(0, 7)}）。请立即在主工作树运行门禁命令：\n\`${res.verifyCmd}\`\n执行完毕后必须调用 \`merge_finalize_verify\` 记录通过或触发自动回滚。`
+					: `本地合入已完成（${r.merged_sha.slice(0, 7)}），当前未配置 verify_cmd，单据已标记为 MERGED。严禁自动执行 git push。`;
 				return {
-					content: [{ type: "text", text: `本地合入未成功：${res.error}` }],
+					content: [{ type: "text", text: nextStep + formatSyncWarning(res.todoSyncWarning) }],
 					details: res,
 				};
+			} catch (err) {
+				return toolError("执行本地合入", err, "请确认单据已通过审校处于 APPROVED 状态且主工作树无未提交修改。");
 			}
-			const r = res.request;
-			const nextStep = res.verifyCmd
-				? `本地合入已完成（主分支当前提交 ${r.merged_sha.slice(0, 7)}，回滚基线 ${r.pre_merge_main_sha.slice(0, 7)}）。请立即在主工作树运行门禁命令：\n\`${res.verifyCmd}\`\n执行完毕后必须调用 \`merge_finalize_verify\` 记录通过或触发自动回滚。`
-				: `本地合入已完成（${r.merged_sha.slice(0, 7)}），当前未配置 verify_cmd，单据已标记为 MERGED。严禁自动执行 git push。`;
-			return {
-				content: [{ type: "text", text: nextStep }],
-				details: res,
-			};
 		},
 	});
 
@@ -412,20 +911,31 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 			log: z.string().describe("构建验证关键输出摘要或具体编译错误定位"),
 		}),
 		async execute(_id, params, _signal, _onUpdate, ctx) {
-			const res = finalizeVerification(ctx.cwd, params.request_id, params.passed, params.log);
-			const r = res.request;
-			return {
-				content: [
-					{
-						type: "text",
-						text: params.passed
-							? `单据 #${r.id} 已通过门禁验证并标记为 MERGED（主分支提交 ${r.merged_sha.slice(0, 7)}）。请停在此处等待用户人工确认后再决定是否 git push 远端。`
-							: `单据 #${r.id} 门禁验证失败，新状态=${r.status}。${res.rollbackNote}` +
-								(r.status === "CHANGES_REQUESTED" ? " 编译报错返工单已写入 SQLite wake_signals 自动唤醒开发分支。" : ""),
-					},
-				],
-				details: res,
-			};
+			try {
+				const res = finalizeVerification(ctx.cwd, params.request_id, params.passed, params.log);
+				const r = res.request;
+				const devPidHint =
+					!params.passed && r.status === "CHANGES_REQUESTED"
+						? res.devOmpPid
+							? ` 开发分支 OMP 在线 (devOmpPid=${res.devOmpPid})，编译报错返工单已写入 SQLite wake_signals 自动唤醒（如对方未挂载本扩展可回退 write agent://${res.devOmpPid}）。`
+							: " 编译报错返工单已写入 SQLite wake_signals，待开发分支上线后自动接收。"
+						: "";
+				return {
+					content: [
+						{
+							type: "text",
+							text:
+								(params.passed
+									? `单据 #${r.id} 已通过门禁验证并标记为 MERGED（主分支提交 ${r.merged_sha.slice(0, 7)}）。请停在此处等待用户人工确认后再决定是否 git push 远端。`
+									: `单据 #${r.id} 门禁验证失败，新状态=${r.status}。${res.rollbackNote}${devPidHint}`) +
+								formatSyncWarning(res.todoSyncWarning),
+						},
+					],
+					details: res,
+				};
+			} catch (err) {
+				return toolError("归档门禁验证结果", err, "请确认当前位于主分支且该单据正处于 VERIFYING 阶段。");
+			}
 		},
 	});
 
@@ -439,21 +949,227 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 			feedback: z.string().describe("具体返工原因、涉及文件与验收标准"),
 		}),
 		async execute(_id, params, _signal, _onUpdate, ctx) {
-			const res = issueReworkOrder(ctx.cwd, params.source_branch, params.feedback);
-			const r = res.request;
-			return {
-				content: [
-					{
-						type: "text",
-						text:
-							`返工单 #${r.id} 已下发至分支 ${r.source_branch}（当前状态=${r.status}，第 ${r.round}/${r.max_rounds} 轮）。` +
-							(res.devOmpPid
-								? `\n目标分支 OMP 在线 (PID ${res.devOmpPid})：已通过 SQLite wake_signals 自动投递返工指令（若对方未挂载本扩展，可回退调用 write agent://${res.devOmpPid}）。`
-								: "\n目标分支 OMP 当前未上报心跳：返工单已持久化在队列中，对方启动或空闲后将自动接收。"),
-					},
-				],
-				details: res,
-			};
+			try {
+				const res = issueReworkOrder(ctx.cwd, params.source_branch, params.feedback);
+				const r = res.request;
+				return {
+					content: [
+						{
+							type: "text",
+							text:
+								`返工单 #${r.id} 已下发至分支 ${r.source_branch}（当前状态=${r.status}，第 ${r.round}/${r.max_rounds} 轮）。` +
+								(res.devOmpPid
+									? `\n目标分支 OMP 在线 (PID ${res.devOmpPid})：已通过 SQLite wake_signals 自动投递返工指令（若对方未挂载本扩展，可回退调用 write agent://${res.devOmpPid}）。`
+									: "\n目标分支 OMP 当前未上报心跳：返工单已持久化在队列中，对方启动或空闲后将自动接收。") +
+								formatSyncWarning(res.todoSyncWarning),
+						},
+					],
+					details: res,
+				};
+			} catch (err) {
+				return toolError("下发主动返工单", err, "请确认当前位于主分支且目标开发分支存在对应工作树。");
+			}
+		},
+	});
+
+	pi.registerTool({
+		name: "todo_list_board",
+		label: "List TODO Board and Eligible Worktrees",
+		description:
+			"只读查看主分支 TODO.md 看板的全部待做卡片、托管任务状态、关联合入单号以及各开发工作树的 5 条件实时可派发准入状态（含未跟踪文件检测与不可用原因）。",
+		parameters: z.object({}),
+		async execute(_id, _params, _signal, _onUpdate, ctx) {
+			try {
+				const st = todoStatus(ctx.cwd);
+				return {
+					content: [{ type: "text", text: formatTodoBoardMarkdown(st) }],
+					details: st,
+				};
+			} catch (err) {
+				return toolError("读取 TODO 看板状态", err, "请确认当前目录处于有效的 Git 工作树中。");
+			}
+		},
+	});
+
+	pi.registerTool({
+		name: "todo_create_and_assign",
+		label: "Create and Optionally Assign TODO Tasks",
+		description:
+			"仅主分支可调用：向主工作树 TODO.md 写入单条或批量（items[]）任务卡片，并可选一步分配给满足准入条件的空闲干净开发分支并唤醒对方。",
+		parameters: z.object({
+			title: z.string().optional().describe("单条建卡时的任务标题"),
+			body: z.string().optional().describe("单条建卡时的任务描述/缩进子项"),
+			branch: z.string().optional().describe("单条建卡时目标开发分支名（提供后默认一步派发）"),
+			assign: z.boolean().optional().describe("单条建卡时是否一步派发（传入 branch 时默认 true）"),
+			items: z
+				.array(
+					z.object({
+						title: z.string().describe("任务标题"),
+						body: z.string().optional().describe("任务描述/缩进子项"),
+						branch: z.string().optional().describe("目标开发分支名（提供后默认一步派发）"),
+						assign: z.boolean().optional().describe("是否一步派发（传入 branch 时默认 true）"),
+					}),
+				)
+				.optional()
+				.describe("批量建卡并统筹派发的任务列表"),
+		}),
+		async execute(_id, params, _signal, _onUpdate, ctx) {
+			try {
+				assertMainBranchAction(ctx.cwd, "新建并派发看板任务");
+				const rawItems =
+					Array.isArray(params.items) && params.items.length > 0
+						? params.items
+						: params.title
+							? [{ title: params.title, body: params.body, branch: params.branch, assign: params.assign }]
+							: [];
+				if (rawItems.length === 0) {
+					return toolError("新建看板任务", new Error("请提供 title 或非空 items 数组。"));
+				}
+
+				const results: Array<{
+					task: any;
+					dev_omp_pid: number | null;
+					devOmpPid: number | null;
+					assigned: boolean;
+				}> = [];
+				const errors: Array<{ index: number; title: string; error: string }> = [];
+
+				for (let i = 0; i < rawItems.length; i++) {
+					const item = rawItems[i]!;
+					const targetBranch = (item.branch ?? "").trim();
+					const shouldAssign = item.assign !== undefined ? Boolean(item.assign) : targetBranch.length > 0;
+					try {
+						const added = todoAdd(ctx.cwd, item.title, item.body ?? "", targetBranch, shouldAssign);
+						results.push({
+							task: added.task,
+							dev_omp_pid: added.dev_omp_pid,
+							devOmpPid: added.dev_omp_pid,
+							assigned: shouldAssign,
+						});
+					} catch (err) {
+						errors.push({ index: i, title: item.title, error: errText(err) });
+					}
+				}
+
+				const lines: string[] = [];
+				for (const r of results) {
+					const t = r.task;
+					if (r.assigned) {
+						lines.push(
+							`- [T${t.id}] ${t.title} -> 已派发至 \`${t.assigned_branch}\`（${r.devOmpPid ? `devOmpPid=${r.devOmpPid}，已写入 SQLite 自动唤醒` : "已写入唤醒队列待上线接收"}）`,
+						);
+					} else {
+						lines.push(`- [T${t.id}] ${t.title} -> 已写入「待做」列（状态 PENDING）`);
+					}
+				}
+				for (const e of errors) {
+					lines.push(`- 失败 (#${e.index + 1} ${e.title}): ${e.error}`);
+				}
+				return {
+					content: [{ type: "text", text: lines.join("\n") }],
+					details: { ok: errors.length === 0, results, errors },
+				};
+			} catch (err) {
+				return toolError("新建并派发看板任务", err, "请先调用 todo_list_board 确认主分支身份与合格的空闲工作树。");
+			}
+		},
+	});
+
+	pi.registerTool({
+		name: "todo_assign_existing",
+		label: "Assign Existing TODO Card to Worktree",
+		description:
+			"仅主分支可调用：将 TODO.md 中已有的待做卡片（按 task_id 或手填卡 card_line）分配给指定满足准入条件的空闲干净开发分支，移入「进行中」并唤醒对端。",
+		parameters: z.object({
+			task_id: z.number().optional().describe("已入库 PENDING 任务编号（与 card_line 二选一）"),
+			card_line: z.number().optional().describe("TODO.md 中手填待做卡片行号（与 task_id 二选一）"),
+			branch: z.string().describe("目标合格空闲开发分支名"),
+			note: z.string().optional().describe("派发给开发分支的补充说明"),
+		}),
+		async execute(_id, params, _signal, _onUpdate, ctx) {
+			try {
+				assertMainBranchAction(ctx.cwd, "派发已有看板任务");
+				const res = todoAssign(ctx.cwd, {
+					id: params.task_id,
+					cardLine: params.card_line,
+					branch: params.branch,
+					note: params.note,
+				});
+				const t = res.task;
+				return {
+					content: [
+						{
+							type: "text",
+							text:
+								`已派发任务 [T${t.id}] ${t.title} -> 分支 \`${t.assigned_branch}\`（状态 ${t.status}）。` +
+								(res.dev_omp_pid
+									? `\n开发分支 OMP 在线 (devOmpPid=${res.dev_omp_pid})：已写入 SQLite wake_signals 自动唤醒（含同步主分支、禁碰 TODO.md 与 /merge-ready 规范）。`
+									: "\n已写入 SQLite wake_signals，待目标分支上线后自动接收。"),
+						},
+					],
+					details: { ...res, devOmpPid: res.dev_omp_pid },
+				};
+			} catch (err) {
+				return toolError("派发已有看板任务", err, "请调用 todo_list_board 确认卡片行号/编号及目标工作树是否满足 5 条准入条件。");
+			}
+		},
+	});
+
+	pi.registerTool({
+		name: "todo_sync_board",
+		label: "Sync TODO.md Board",
+		description: "仅主分支可调用：双向校准 TODO.md 与 SQLite 状态（识别人工拖入已完成/删卡，并将待刷盘的 MR 变更写回 TODO.md）。",
+		parameters: z.object({
+			init_board: z.boolean().optional().describe("当 TODO.md 不存在时是否创建标准四列模板"),
+		}),
+		async execute(_id, params, _signal, _onUpdate, ctx) {
+			try {
+				assertMainBranchAction(ctx.cwd, "同步看板");
+				const res = todoSync(ctx.cwd, Boolean(params.init_board));
+				const s = res.sync;
+				return {
+					content: [
+						{
+							type: "text",
+							text:
+								`TODO.md 看板同步完成：${s.created ? "已创建模板，" : ""}更新 ${s.updated_cards} 张卡片，` +
+								`人工完成 ${s.human_done.length} 张，人工删卡解除托管 ${s.human_deleted.length} 张。\n\n${formatTodoBoardMarkdown(res)}`,
+						},
+					],
+					details: res,
+				};
+			} catch (err) {
+				return toolError("同步看板", err, "请确认当前位于主集成分支工作树且 TODO.md 未被 Git 追踪。");
+			}
+		},
+	});
+
+	pi.registerTool({
+		name: "todo_unbind",
+		label: "Unbind TODO Task from Worktree",
+		description: "仅主分支可调用：解除看板任务与开发分支的绑定（可选退回「待做」列允许重派，或取消托管保留原位），释放工作树锁定。",
+		parameters: z.object({
+			task_id: z.number().describe("看板任务编号"),
+			requeue_board: z.boolean().optional().describe("true=退回待做列可重派；false=取消托管保持原位"),
+			note: z.string().optional().describe("解绑原因说明"),
+		}),
+		async execute(_id, params, _signal, _onUpdate, ctx) {
+			try {
+				assertMainBranchAction(ctx.cwd, "解绑看板任务");
+				const res = todoUnbind(ctx.cwd, params.task_id, Boolean(params.requeue_board), params.note ?? "");
+				const t = res.task;
+				return {
+					content: [
+						{
+							type: "text",
+							text: `任务 [T${t.id}] ${t.title} 已解绑，当前状态=${t.status}（${params.requeue_board ? "已退回待做列" : "已取消托管"}），对应工作树任务锁定已释放。`,
+						},
+					],
+					details: res,
+				};
+			} catch (err) {
+				return toolError("解绑看板任务", err, "请先调用 todo_list_board 核对任务编号与当前状态。");
+			}
 		},
 	});
 }
