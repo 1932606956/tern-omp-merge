@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-OMP + Tern 多 Worktree 串行审校与合入队列引擎 (SQLite WAL, Schema v1).
+OMP + Tern 多 Worktree 串行审校与合入队列引擎 (SQLite WAL, Schema v2).
 
-零第三方依赖（仅使用 Python 3.12 标准库），与 omp-extension/store.ts 共享完全一致的
+零第三方依赖（仅使用 Python 3.10+ 标准库），与 omp-extension/store.ts 共享完全一致的
 <git-common-dir>/omp-merge-queue/queue.sqlite 表结构与事务协议。
 """
 
@@ -20,7 +20,15 @@ import time
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = "1"
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+SCHEMA_VERSION = "2"
+EMPTY_TREE_OID = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+DEFAULT_TODO_FILE = "TODO.md"
+DEFAULT_TODO_COOLDOWN_SEC = 20
+DEFAULT_STALE_LOCK_TTL_SEC = 1800
 DEFAULT_BLOCKED_GLOBS = [
     "*security*",
     "*secrets*",
@@ -38,6 +46,24 @@ ACTIVE_STATUSES = (
     "VERIFYING",
 )
 TERMINAL_STATUSES = ("MERGED", "SUPERSEDED", "REJECTED")
+
+
+def _norm_rel_path(p: str) -> str:
+    raw = str(p).strip().replace("\\", "/")
+    while raw.startswith("./"):
+        raw = raw[2:]
+    while raw.startswith("/"):
+        raw = raw[1:]
+    return raw
+
+
+def _parse_int_meta(raw_val: str | None, default: int, min_val: int = 0) -> int:
+    if raw_val is None or str(raw_val).strip() == "":
+        return default
+    try:
+        return max(min_val, int(str(raw_val).strip()))
+    except ValueError:
+        return default
 
 
 def now_ms() -> int:
@@ -450,10 +476,19 @@ def check_merge_conflict(cwd: str, target_ref: str, head_sha: str) -> tuple[str,
 def compute_changed_files(cwd: str, target_ref: str, head_sha: str) -> tuple[str, list[str]]:
     mb_res = run_git(cwd, ["merge-base", target_ref, head_sha])
     base_sha = mb_res.stdout.strip() if mb_res.returncode == 0 else ""
-    diff_range = f"{base_sha}..{head_sha}" if base_sha else head_sha
-    df_res = run_git(cwd, ["diff", "--name-only", diff_range])
+    if base_sha:
+        df_res = run_git(cwd, ["diff", "--name-only", f"{base_sha}..{head_sha}"])
+    else:
+        df_res = run_git(cwd, ["diff", "--name-only", EMPTY_TREE_OID, head_sha])
     files = [ln.strip().replace("\\", "/") for ln in df_res.stdout.splitlines() if ln.strip()] if df_res.returncode == 0 else []
     return base_sha, files
+
+
+def assert_main_branch(toplevel: str, meta: dict[str, Any], action_desc: str) -> tuple[str, str, bool]:
+    branch, head_sha, dirty = current_branch_and_head(toplevel)
+    if branch != meta["target_branch"]:
+        raise RuntimeError(f"必须在目标集成分支 {meta['target_branch']} 工作树执行{action_desc}（当前为 {branch}）。")
+    return branch, head_sha, dirty
 
 
 def match_sensitive_files(files: list[str], globs: list[str]) -> list[str]:
@@ -510,12 +545,35 @@ CREATE TABLE IF NOT EXISTS merge_requests (
     merged_sha TEXT NOT NULL DEFAULT '',
     human_override INTEGER NOT NULL DEFAULT 0,
     claimed_by_pid INTEGER,
+    todo_task_id INTEGER,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_mr_status_created ON merge_requests(status, created_at);
 CREATE INDEX IF NOT EXISTS idx_mr_branch ON merge_requests(source_branch, updated_at);
+
+CREATE TABLE IF NOT EXISTS todo_tasks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL,
+    body TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL,
+    source_column TEXT NOT NULL DEFAULT 'todo',
+    assigned_branch TEXT NOT NULL DEFAULT '',
+    assigned_worktree TEXT NOT NULL DEFAULT '',
+    merge_request_id INTEGER,
+    card_fingerprint TEXT NOT NULL DEFAULT '',
+    origin TEXT NOT NULL DEFAULT 'board',
+    note TEXT NOT NULL DEFAULT '',
+    board_dirty INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    completed_at INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_todo_status ON todo_tasks(status, created_at);
+CREATE INDEX IF NOT EXISTS idx_todo_branch ON todo_tasks(assigned_branch, status);
+CREATE INDEX IF NOT EXISTS idx_todo_dirty ON todo_tasks(board_dirty) WHERE board_dirty = 1;
 
 CREATE TABLE IF NOT EXISTS queue_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -545,6 +603,76 @@ CREATE INDEX IF NOT EXISTS idx_ws_unconsumed ON wake_signals(consumed_at, target
 """
 
 
+TODO_SCHEMA_MIGRATION_SQL = """
+CREATE TABLE IF NOT EXISTS todo_tasks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL,
+    body TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL,
+    source_column TEXT NOT NULL DEFAULT 'todo',
+    assigned_branch TEXT NOT NULL DEFAULT '',
+    assigned_worktree TEXT NOT NULL DEFAULT '',
+    merge_request_id INTEGER,
+    card_fingerprint TEXT NOT NULL DEFAULT '',
+    origin TEXT NOT NULL DEFAULT 'board',
+    note TEXT NOT NULL DEFAULT '',
+    board_dirty INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    completed_at INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_todo_status ON todo_tasks(status, created_at);
+CREATE INDEX IF NOT EXISTS idx_todo_branch ON todo_tasks(assigned_branch, status);
+CREATE INDEX IF NOT EXISTS idx_todo_dirty ON todo_tasks(board_dirty) WHERE board_dirty = 1;
+"""
+
+
+def ensure_schema_migrations(conn: sqlite3.Connection) -> None:
+    """幂等将 Schema v1 升级至 v2（补齐 todo_tasks 表与 merge_requests.todo_task_id 列）。"""
+    tables = {
+        r[0]
+        for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    }
+    if "merge_requests" not in tables:
+        return
+
+    mr_cols = {r[1] for r in conn.execute("PRAGMA table_info(merge_requests)").fetchall()}
+    has_todo_table = "todo_tasks" in tables
+    has_todo_col = "todo_task_id" in mr_cols
+    ver_row = None
+    if "queue_meta" in tables:
+        ver_row = conn.execute("SELECT value FROM queue_meta WHERE key = 'schema_version'").fetchone()
+    cur_ver = str(ver_row[0]) if ver_row else ""
+
+    if has_todo_table and has_todo_col and cur_ver == SCHEMA_VERSION:
+        return
+
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        if not has_todo_table:
+            for stmt in TODO_SCHEMA_MIGRATION_SQL.strip().split(";"):
+                s = stmt.strip()
+                if s:
+                    conn.execute(s)
+        else:
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_todo_status ON todo_tasks(status, created_at)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_todo_branch ON todo_tasks(assigned_branch, status)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_todo_dirty ON todo_tasks(board_dirty) WHERE board_dirty = 1")
+        if not has_todo_col:
+            conn.execute("ALTER TABLE merge_requests ADD COLUMN todo_task_id INTEGER")
+        if "queue_meta" in tables and cur_ver != SCHEMA_VERSION:
+            conn.execute(
+                "INSERT INTO queue_meta(key, value) VALUES('schema_version', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (SCHEMA_VERSION,),
+            )
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+
 def open_db(db_path: str, create: bool = False) -> sqlite3.Connection:
     if not create and not os.path.isfile(db_path):
         raise FileNotFoundError(db_path)
@@ -557,6 +685,7 @@ def open_db(db_path: str, create: bool = False) -> sqlite3.Connection:
     conn.execute("PRAGMA foreign_keys = ON;")
     if create:
         conn.executescript(SCHEMA_SQL)
+    ensure_schema_migrations(conn)
     return conn
 
 
@@ -569,16 +698,32 @@ def get_meta(conn: sqlite3.Connection) -> dict[str, Any]:
             blocked = list(DEFAULT_BLOCKED_GLOBS)
     except json.JSONDecodeError:
         blocked = list(DEFAULT_BLOCKED_GLOBS)
+    todo_columns: dict[str, list[str]] = {}
+    try:
+        parsed_cols = json.loads(raw.get("todo_columns_json", "{}") or "{}")
+        if isinstance(parsed_cols, dict):
+            for k, v in parsed_cols.items():
+                if isinstance(k, str) and isinstance(v, list):
+                    cleaned = [str(x).strip() for x in v if isinstance(x, str) and x.strip()]
+                    if cleaned:
+                        todo_columns[k.strip()] = cleaned
+    except json.JSONDecodeError:
+        todo_columns = {}
     return {
         "schema_version": raw.get("schema_version", SCHEMA_VERSION),
         "paused": raw.get("paused", "0") == "1",
         "pause_reason": raw.get("pause_reason", ""),
         "target_branch": raw.get("target_branch", "main"),
         "verify_cmd": raw.get("verify_cmd", ""),
-        "max_rounds": int(raw.get("max_rounds", "3") or 3),
+        "max_rounds": _parse_int_meta(raw.get("max_rounds"), 3, 1),
         "blocked_globs": blocked,
         "merge_strategy": raw.get("merge_strategy", "ff-first"),
-        "updated_at": int(raw.get("updated_at", "0") or 0),
+        "todo_auto_dispatch": raw.get("todo_auto_dispatch", "0") == "1",
+        "todo_cooldown_sec": _parse_int_meta(raw.get("todo_cooldown_sec"), DEFAULT_TODO_COOLDOWN_SEC, 0),
+        "todo_file": (raw.get("todo_file") or DEFAULT_TODO_FILE).strip() or DEFAULT_TODO_FILE,
+        "todo_columns": todo_columns,
+        "stale_lock_ttl_sec": _parse_int_meta(raw.get("stale_lock_ttl_sec"), DEFAULT_STALE_LOCK_TTL_SEC, 1),
+        "updated_at": _parse_int_meta(raw.get("updated_at"), 0, 0),
     }
 
 
@@ -595,12 +740,17 @@ def set_meta(conn: sqlite3.Connection, updates: dict[str, str]) -> None:
 
 def sync_policy_file(policy_path: str, meta: dict[str, Any]) -> None:
     payload = {
-        "schema_version": 1,
+        "schema_version": 2,
         "target_branch": meta["target_branch"],
         "verify_cmd": meta["verify_cmd"],
         "max_rounds": meta["max_rounds"],
         "merge_strategy": meta["merge_strategy"],
         "blocked_globs": meta["blocked_globs"],
+        "todo_auto_dispatch": meta["todo_auto_dispatch"],
+        "todo_cooldown_sec": meta["todo_cooldown_sec"],
+        "todo_file": meta["todo_file"],
+        "todo_columns": meta["todo_columns"],
+        "stale_lock_ttl_sec": meta["stale_lock_ttl_sec"],
     }
     os.makedirs(os.path.dirname(policy_path), exist_ok=True)
     with open(policy_path, "w", encoding="utf-8") as f:
@@ -647,41 +797,122 @@ def row_to_request(row: sqlite3.Row) -> dict[str, Any]:
         except json.JSONDecodeError:
             d[out_key] = []
     d["human_override"] = bool(d.get("human_override"))
+    d["todo_task_id"] = int(d["todo_task_id"]) if d.get("todo_task_id") is not None else None
     d["short_sha"] = (d.get("head_sha") or "")[:7]
     # 审查命令仅在认领时按实际范围生成（attach_review_plan），列表与状态快照不做 Git/摘要探测。
     d["diff_cmd"] = ""
     return d
 
 
+def sync_todo_task_on_mr_change(
+    conn: sqlite3.Connection,
+    req_id: int,
+    new_status: str,
+    round_num: int = 1,
+    note: str = "",
+) -> int | None:
+    """阶段一：在同一个 SQLite 写事务内同步更新关联的 todo_tasks.status 并置 board_dirty=1。"""
+    req_row = conn.execute(
+        "SELECT todo_task_id FROM merge_requests WHERE id = ?",
+        (req_id,),
+    ).fetchone()
+    task_row = None
+    if req_row and req_row["todo_task_id"] is not None:
+        task_row = conn.execute(
+            "SELECT * FROM todo_tasks WHERE id = ?",
+            (int(req_row["todo_task_id"]),),
+        ).fetchone()
+    if task_row is None:
+        task_row = conn.execute(
+            "SELECT * FROM todo_tasks WHERE merge_request_id = ? ORDER BY id DESC LIMIT 1",
+            (req_id,),
+        ).fetchone()
+    if task_row is None:
+        return None
+
+    cur_task_status = str(task_row["status"])
+    if cur_task_status in ("DONE", "CANCELLED"):
+        return None
+
+    status_map = {
+        "REVIEWING": "IN_REVIEW",
+        "APPROVED": "IN_REVIEW",
+        "MERGING": "IN_REVIEW",
+        "VERIFYING": "IN_REVIEW",
+        "CHANGES_REQUESTED": "IN_PROGRESS",
+        "QUEUED": "IN_PROGRESS",
+        "BLOCKED_HUMAN": "BLOCKED",
+        "REJECTED": "REJECTED",
+        "MERGED": "DONE",
+    }
+    target_task_status = status_map.get(new_status)
+    if not target_task_status:
+        return None
+
+    ts = now_ms()
+    completed_at = ts if target_task_status in ("DONE", "REJECTED") else int(task_row["completed_at"] or 0)
+    clean_note = (note or "").strip()
+    final_note = clean_note if clean_note else str(task_row["note"] or "")
+    conn.execute(
+        "UPDATE todo_tasks SET status = ?, merge_request_id = ?, note = ?, board_dirty = 1, "
+        "updated_at = ?, completed_at = ? WHERE id = ?",
+        (target_task_status, req_id, final_note, ts, completed_at, int(task_row["id"])),
+    )
+    return int(task_row["id"])
+
+
 def reconcile_stale_locks(conn: sqlite3.Connection) -> int:
-    """回收已退出的 OMP 进程遗留的锁状态。"""
+    """回收已退出的 OMP 进程或超时 NULL-PID 租约遗留的锁状态。"""
+    meta = get_meta(conn)
+    ttl_ms = int(meta["stale_lock_ttl_sec"]) * 1000
     rows = conn.execute(
-        "SELECT id, status, claimed_by_pid, source_branch FROM merge_requests "
-        "WHERE status IN ('REVIEWING', 'MERGING', 'VERIFYING') AND claimed_by_pid IS NOT NULL"
+        "SELECT id, status, claimed_by_pid, source_branch, updated_at, round FROM merge_requests "
+        "WHERE status IN ('REVIEWING', 'MERGING', 'VERIFYING')"
     ).fetchall()
     recovered = 0
     ts = now_ms()
     for r in rows:
         pid = r["claimed_by_pid"]
-        if pid and not is_pid_alive(int(pid)):
-            old_status = r["status"]
-            if old_status == "REVIEWING":
-                new_status = "QUEUED"
-                note = f"原认领进程 PID {pid} 已退出，自动回退为排队待审"
-                conn.execute(
-                    "UPDATE merge_requests SET status = ?, claimed_by_pid = NULL, updated_at = ? WHERE id = ?",
-                    (new_status, ts, r["id"]),
-                )
-                enqueue_wake(conn, "main", "", r["id"], "review_ready", f"[合入队列] 单据 #{r['id']} ({r['source_branch']}) 因前序审校进程退出已重新入队。")
-            else:
-                new_status = "BLOCKED_HUMAN"
-                note = f"原合入/验证进程 PID {pid} 在 {old_status} 阶段退出，转人工核对主树状态"
-                conn.execute(
-                    "UPDATE merge_requests SET status = ?, review_feedback = ?, claimed_by_pid = NULL, updated_at = ? WHERE id = ?",
-                    (new_status, note, ts, r["id"]),
-                )
-            log_event(conn, r["id"], "system", "recover_stale_pid", old_status, new_status, note)
-            recovered += 1
+        stale_reason = ""
+        event_action = "recover_stale_pid"
+        if pid is not None:
+            if not is_pid_alive(int(pid)):
+                stale_reason = f"原认领进程 PID {pid} 已退出"
+        else:
+            updated_at = int(r["updated_at"] or 0)
+            if ts - updated_at > ttl_ms:
+                event_action = "recover_stale_lease"
+                stale_reason = f"无 PID 租约超过 {meta['stale_lock_ttl_sec']} 秒未更新"
+
+        if not stale_reason:
+            continue
+
+        old_status = r["status"]
+        if old_status == "REVIEWING":
+            new_status = "QUEUED"
+            note = f"{stale_reason}，自动回退为排队待审"
+            conn.execute(
+                "UPDATE merge_requests SET status = ?, claimed_by_pid = NULL, updated_at = ? WHERE id = ?",
+                (new_status, ts, r["id"]),
+            )
+            enqueue_wake(
+                conn,
+                "main",
+                "",
+                r["id"],
+                "review_ready",
+                f"[合入队列] 单据 #{r['id']} ({r['source_branch']}) 因{stale_reason}已重新入队。",
+            )
+        else:
+            new_status = "BLOCKED_HUMAN"
+            note = f"{stale_reason}（原处于 {old_status} 阶段），转人工核对主树状态"
+            conn.execute(
+                "UPDATE merge_requests SET status = ?, review_feedback = ?, claimed_by_pid = NULL, updated_at = ? WHERE id = ?",
+                (new_status, note, ts, r["id"]),
+            )
+        sync_todo_task_on_mr_change(conn, int(r["id"]), new_status, int(r["round"] or 1), note)
+        log_event(conn, r["id"], "system", event_action, old_status, new_status, note)
+        recovered += 1
     return recovered
 
 
@@ -729,6 +960,11 @@ def cmd_init(args: argparse.Namespace) -> dict[str, Any]:
             "max_rounds": str(args.max_rounds if args.max_rounds is not None else existing.get("max_rounds", "3")),
             "blocked_globs": json.dumps(blocked_globs, ensure_ascii=False),
             "merge_strategy": args.merge_strategy or existing.get("merge_strategy", "ff-first"),
+            "todo_auto_dispatch": existing.get("todo_auto_dispatch", "0"),
+            "todo_cooldown_sec": existing.get("todo_cooldown_sec", str(DEFAULT_TODO_COOLDOWN_SEC)),
+            "todo_file": existing.get("todo_file", DEFAULT_TODO_FILE),
+            "todo_columns_json": existing.get("todo_columns_json", "{}"),
+            "stale_lock_ttl_sec": existing.get("stale_lock_ttl_sec", str(DEFAULT_STALE_LOCK_TTL_SEC)),
         }
         set_meta(conn, updates)
         meta = get_meta(conn)
@@ -935,13 +1171,15 @@ def cmd_heartbeat(args: argparse.Namespace) -> dict[str, Any]:
         role = "main" if branch == meta["target_branch"] else "dev"
         wkey = worktree_key(paths["toplevel"])
         ts = now_ms()
+        state_val = args.state or "idle"
+        pid_val = None if state_val == "offline" else args.pid
         conn.execute(
             "INSERT INTO peers(worktree_key, worktree_path, branch, role, omp_pid, session_id, tern_pane, agent_state, head_sha, dirty, updated_at) "
             "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(worktree_key) DO UPDATE SET "
             "worktree_path = excluded.worktree_path, branch = excluded.branch, role = excluded.role, "
-            "omp_pid = COALESCE(excluded.omp_pid, peers.omp_pid), "
-            "session_id = COALESCE(excluded.session_id, peers.session_id), "
+            "omp_pid = CASE WHEN excluded.agent_state = 'offline' THEN NULL ELSE COALESCE(excluded.omp_pid, peers.omp_pid) END, "
+            "session_id = CASE WHEN excluded.agent_state = 'offline' THEN NULL ELSE COALESCE(excluded.session_id, peers.session_id) END, "
             "tern_pane = COALESCE(excluded.tern_pane, peers.tern_pane), "
             "agent_state = excluded.agent_state, head_sha = excluded.head_sha, "
             "dirty = excluded.dirty, updated_at = excluded.updated_at",
@@ -950,10 +1188,10 @@ def cmd_heartbeat(args: argparse.Namespace) -> dict[str, Any]:
                 paths["toplevel"],
                 branch,
                 role,
-                args.pid,
-                args.session_id,
+                pid_val,
+                None if state_val == "offline" else args.session_id,
                 args.pane,
-                args.state or "idle",
+                state_val,
                 head_sha,
                 1 if dirty else 0,
                 ts,
@@ -1006,6 +1244,13 @@ def cmd_submit(args: argparse.Namespace) -> dict[str, Any]:
             raise RuntimeError(f"分支 {branch} ({head_sha[:7]}) 相比 {target_branch} 没有新提交。")
 
         base_sha, changed_files = compute_changed_files(paths["toplevel"], target_branch, head_sha)
+        todo_file_norm = _norm_rel_path(meta["todo_file"]).lower()
+        for cf in changed_files:
+            if _norm_rel_path(cf).lower() == todo_file_norm:
+                raise RuntimeError(
+                    f"开发分支严禁修改或提交看板文件 {meta['todo_file']}（所有看板状态由主分支单写维护），请移除该文件改动后再提单。"
+                )
+
         conflict_status, conflicted_files = check_merge_conflict(paths["toplevel"], target_branch, head_sha)
         sensitive_hits = match_sensitive_files(changed_files, meta["blocked_globs"])
 
@@ -1028,18 +1273,26 @@ def cmd_submit(args: argparse.Namespace) -> dict[str, Any]:
 
         # Supersede earlier non-terminal requests on the same branch & inherit rework round
         prev_rows = conn.execute(
-            "SELECT id, status, round FROM merge_requests "
+            "SELECT id, status, round, todo_task_id FROM merge_requests "
             "WHERE source_branch = ? AND status IN ('QUEUED','CHANGES_REQUESTED','BLOCKED_HUMAN','APPROVED') "
             "ORDER BY id DESC",
             (branch,),
         ).fetchall()
         next_round = 1
         ts = now_ms()
+        # Clear any unconsumed dev wake signals on this branch to prevent double-firing
+        conn.execute(
+            "UPDATE wake_signals SET consumed_at = ? WHERE consumed_at IS NULL AND target_role = 'dev' AND target_branch = ?",
+            (ts, branch),
+        )
+        inherited_task_id: int | None = None
         for pr in prev_rows:
             if pr["status"] == "CHANGES_REQUESTED":
                 next_round = max(next_round, int(pr["round"]) + 1)
             else:
                 next_round = max(next_round, int(pr["round"]))
+            if inherited_task_id is None and pr["todo_task_id"] is not None:
+                inherited_task_id = int(pr["todo_task_id"])
             conn.execute(
                 "UPDATE merge_requests SET status = 'SUPERSEDED', updated_at = ? WHERE id = ?",
                 (ts, pr["id"]),
@@ -1053,6 +1306,21 @@ def cmd_submit(args: argparse.Namespace) -> dict[str, Any]:
                 "SUPERSEDED",
                 f"被新提交 {head_sha[:7]} 取代",
             )
+
+        # Link active todo_task for this branch in SQLite only (never touch TODO.md from dev branch)
+        active_task = conn.execute(
+            "SELECT id, status FROM todo_tasks WHERE assigned_branch = ? AND status IN ('ASSIGNED', 'IN_PROGRESS') "
+            "ORDER BY id DESC LIMIT 1",
+            (branch,),
+        ).fetchone()
+        linked_task_id: int | None = int(active_task["id"]) if active_task else None
+        if linked_task_id is None and inherited_task_id is not None:
+            inh_row = conn.execute(
+                "SELECT id, status FROM todo_tasks WHERE id = ? AND status NOT IN ('DONE', 'CANCELLED', 'REJECTED')",
+                (inherited_task_id,),
+            ).fetchone()
+            if inh_row:
+                linked_task_id = int(inh_row["id"])
 
         max_rounds = meta["max_rounds"]
         initial_status = "QUEUED"
@@ -1070,8 +1338,8 @@ def cmd_submit(args: argparse.Namespace) -> dict[str, Any]:
             "INSERT INTO merge_requests("
             "source_branch, source_worktree, target_branch, head_sha, base_sha, status, "
             "round, max_rounds, summary, test_notes, changed_files_json, sensitive_hits_json, "
-            "conflict_status, review_feedback, created_at, updated_at"
-            ") VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "conflict_status, review_feedback, todo_task_id, created_at, updated_at"
+            ") VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 branch,
                 paths["toplevel"],
@@ -1087,11 +1355,24 @@ def cmd_submit(args: argparse.Namespace) -> dict[str, Any]:
                 json.dumps(sensitive_hits, ensure_ascii=False),
                 conflict_status,
                 feedback,
+                linked_task_id,
                 ts,
                 ts,
             ),
         )
         req_id = int(cur.lastrowid)
+        if linked_task_id is not None:
+            if initial_status == "BLOCKED_HUMAN":
+                conn.execute(
+                    "UPDATE todo_tasks SET status = 'BLOCKED', merge_request_id = ?, board_dirty = 1, updated_at = ? WHERE id = ?",
+                    (req_id, ts, linked_task_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE todo_tasks SET status = CASE WHEN status = 'ASSIGNED' THEN 'IN_PROGRESS' ELSE status END, "
+                    "merge_request_id = ?, updated_at = ? WHERE id = ?",
+                    (req_id, ts, linked_task_id),
+                )
         log_event(
             conn,
             req_id,
@@ -1134,6 +1415,7 @@ def cmd_claim(args: argparse.Namespace) -> dict[str, Any]:
         conn.execute("BEGIN IMMEDIATE")
         reconcile_stale_locks(conn)
         meta = get_meta(conn)
+        assert_main_branch(paths["toplevel"], meta, "认领单据")
         if meta["paused"] and not args.force:
             conn.execute("COMMIT")
             return {"ok": True, "claimed": False, "reason": "paused", "pause_reason": meta["pause_reason"]}
@@ -1175,6 +1457,7 @@ def cmd_claim(args: argparse.Namespace) -> dict[str, Any]:
                 "changed_files_json = ?, review_feedback = ?, claimed_by_pid = NULL, updated_at = ? WHERE id = ?",
                 (next_st, base_sha, json.dumps(changed_files, ensure_ascii=False), fb, ts, req_id),
             )
+            sync_todo_task_on_mr_change(conn, req_id, next_st, int(row["round"] or 1), fb)
             log_event(conn, req_id, "main", "conflict_precheck_failed", row["status"], next_st, fb)
             if next_st == "CHANGES_REQUESTED":
                 enqueue_wake(
@@ -1201,6 +1484,7 @@ def cmd_claim(args: argparse.Namespace) -> dict[str, Any]:
                 "sensitive_hits_json = ?, review_feedback = ?, claimed_by_pid = NULL, updated_at = ? WHERE id = ?",
                 (base_sha, json.dumps(sensitive_hits, ensure_ascii=False), fb, ts, req_id),
             )
+            sync_todo_task_on_mr_change(conn, req_id, "BLOCKED_HUMAN", int(row["round"] or 1), fb)
             log_event(conn, req_id, "main", "sensitive_path_blocked", row["status"], "BLOCKED_HUMAN", fb)
             updated = conn.execute("SELECT * FROM merge_requests WHERE id = ?", (req_id,)).fetchone()
             conn.execute("COMMIT")
@@ -1217,6 +1501,7 @@ def cmd_claim(args: argparse.Namespace) -> dict[str, Any]:
             "changed_files_json = ?, claimed_by_pid = ?, updated_at = ? WHERE id = ?",
             (new_status, base_sha, json.dumps(changed_files, ensure_ascii=False), args.pid, ts, req_id),
         )
+        sync_todo_task_on_mr_change(conn, req_id, new_status, int(row["round"] or 1))
         log_event(conn, req_id, "main", "claim", row["status"], new_status, f"PID {args.pid or '-'} 认领审校")
         updated = conn.execute("SELECT * FROM merge_requests WHERE id = ?", (req_id,)).fetchone()
         conn.execute("COMMIT")
@@ -1237,24 +1522,29 @@ def cmd_verdict(args: argparse.Namespace) -> dict[str, Any]:
     paths = resolve_repo_paths(args.cwd)
     conn = open_db(paths["db_path"], create=False)
     try:
+        meta = get_meta(conn)
+        assert_main_branch(paths["toplevel"], meta, "提交审校结论")
+        candidate = None
         if args.verdict == "approved":
             candidate = conn.execute("SELECT * FROM merge_requests WHERE id = ?", (args.id,)).fetchone()
             if candidate is None:
                 raise RuntimeError(f"未找到合入单据 #{args.id}")
+            if candidate["status"] != "REVIEWING":
+                raise RuntimeError(f"单据 #{args.id} 当前状态为 {candidate['status']}，必须先 claim 进入 REVIEWING 状态后才能提交审校结论。")
             _require_readable_review(paths["toplevel"], candidate)
         conn.execute("BEGIN IMMEDIATE")
         row = conn.execute("SELECT * FROM merge_requests WHERE id = ?", (args.id,)).fetchone()
         if not row:
             raise RuntimeError(f"未找到合入单据 #{args.id}")
         old_st = row["status"]
-        if old_st not in ("REVIEWING", "QUEUED", "BLOCKED_HUMAN"):
-            raise RuntimeError(f"单据 #{args.id} 当前状态为 {old_st}，不能提交审校结论。")
+        if old_st != "REVIEWING":
+            raise RuntimeError(f"单据 #{args.id} 当前状态为 {old_st}，必须处于 REVIEWING 状态才能提交审校结论。")
 
         verdict = args.verdict
         fb = (args.feedback or "").strip()
         ts = now_ms()
         if verdict == "approved":
-            if (row["base_sha"], row["head_sha"]) != (candidate["base_sha"], candidate["head_sha"]):
+            if candidate is None or (row["base_sha"], row["head_sha"]) != (candidate["base_sha"], candidate["head_sha"]):
                 raise RuntimeError("审查范围已变化，请重新认领。")
             new_st = "APPROVED"
         elif verdict == "blocked_human":
@@ -1269,9 +1559,10 @@ def cmd_verdict(args: argparse.Namespace) -> dict[str, Any]:
             raise RuntimeError(f"未知审校结论: {verdict}")
 
         conn.execute(
-            "UPDATE merge_requests SET status = ?, review_feedback = ?, updated_at = ? WHERE id = ?",
+            "UPDATE merge_requests SET status = ?, review_feedback = ?, claimed_by_pid = NULL, updated_at = ? WHERE id = ?",
             (new_st, fb, ts, args.id),
         )
+        sync_todo_task_on_mr_change(conn, args.id, new_st, int(row["round"] or 1), fb)
         log_event(conn, args.id, "main", f"verdict:{verdict}", old_st, new_st, fb[:240])
         dev_pid: int | None = None
         if new_st == "CHANGES_REQUESTED":
@@ -1318,7 +1609,7 @@ def cmd_begin_merge(args: argparse.Namespace) -> dict[str, Any]:
         row = conn.execute("SELECT * FROM merge_requests WHERE id = ?", (args.id,)).fetchone()
         if not row:
             raise RuntimeError(f"未找到单据 #{args.id}")
-        if row["status"] not in ("APPROVED", "REVIEWING"):
+        if row["status"] != "APPROVED":
             raise RuntimeError(f"单据 #{args.id} 状态为 {row['status']}，须先通过审校 (APPROVED) 才能合入。")
 
         ts = now_ms()
@@ -1363,6 +1654,7 @@ def cmd_begin_merge(args: argparse.Namespace) -> dict[str, Any]:
                 "UPDATE merge_requests SET status = ?, review_feedback = ?, claimed_by_pid = NULL, updated_at = ? WHERE id = ?",
                 (next_st, fb, ts, args.id),
             )
+            sync_todo_task_on_mr_change(conn, args.id, next_st, int(row["round"] or 1), fb)
             log_event(conn, args.id, "main", "merge_failed", "MERGING", next_st, fb[:240])
             if next_st == "CHANGES_REQUESTED":
                 enqueue_wake(conn, "dev", source_branch, args.id, "changes_requested", f"[合入队列] 单据 #{args.id} 合入冲突：{fb}")
@@ -1378,6 +1670,7 @@ def cmd_begin_merge(args: argparse.Namespace) -> dict[str, Any]:
                 "UPDATE merge_requests SET status = 'MERGED', merged_sha = ?, verify_log = '未配置门禁命令，直接完成本地合入', claimed_by_pid = NULL, updated_at = ? WHERE id = ?",
                 (merged_head, ts, args.id),
             )
+            sync_todo_task_on_mr_change(conn, args.id, "MERGED", int(row["round"] or 1))
             log_event(conn, args.id, "main", "merged_no_verify", "MERGING", "MERGED", f"合入提交 {merged_head[:7]}")
         else:
             next_st = "VERIFYING"
@@ -1385,6 +1678,7 @@ def cmd_begin_merge(args: argparse.Namespace) -> dict[str, Any]:
                 "UPDATE merge_requests SET status = 'VERIFYING', merged_sha = ?, updated_at = ? WHERE id = ?",
                 (merged_head, ts, args.id),
             )
+            sync_todo_task_on_mr_change(conn, args.id, "VERIFYING", int(row["round"] or 1))
             log_event(conn, args.id, "main", "enter_verifying", "MERGING", "VERIFYING", verify_cmd or "等待门禁验证确认")
 
         updated = conn.execute("SELECT * FROM merge_requests WHERE id = ?", (args.id,)).fetchone()
@@ -1402,6 +1696,8 @@ def cmd_finish_verify(args: argparse.Namespace) -> dict[str, Any]:
     paths = resolve_repo_paths(args.cwd)
     conn = open_db(paths["db_path"], create=False)
     try:
+        meta = get_meta(conn)
+        assert_main_branch(paths["toplevel"], meta, "完成门禁验证")
         row = conn.execute("SELECT * FROM merge_requests WHERE id = ?", (args.id,)).fetchone()
         if not row:
             raise RuntimeError(f"未找到单据 #{args.id}")
@@ -1438,6 +1734,7 @@ def cmd_finish_verify(args: argparse.Namespace) -> dict[str, Any]:
                 "UPDATE merge_requests SET status = 'MERGED', merged_sha = ?, verify_log = ?, claimed_by_pid = NULL, updated_at = ? WHERE id = ?",
                 (cur_head, log_text or "门禁验证通过 (0 errors)", ts, args.id),
             )
+            sync_todo_task_on_mr_change(conn, args.id, "MERGED", int(row["round"] or 1))
             log_event(conn, args.id, "main", "verify_passed", row["status"], "MERGED", f"本地合入完成 ({cur_head[:7]})，待人工 git push")
         else:
             full_fb = f"门禁构建验证失败。{rollback_note}\n{log_text}".strip()
@@ -1452,6 +1749,7 @@ def cmd_finish_verify(args: argparse.Namespace) -> dict[str, Any]:
                 "UPDATE merge_requests SET status = ?, review_feedback = ?, verify_log = ?, claimed_by_pid = NULL, updated_at = ? WHERE id = ?",
                 (next_st, full_fb, log_text, ts, args.id),
             )
+            sync_todo_task_on_mr_change(conn, args.id, next_st, int(row["round"] or 1), full_fb)
             log_event(conn, args.id, "main", "verify_failed", row["status"], next_st, rollback_note)
             if next_st == "CHANGES_REQUESTED":
                 enqueue_wake(
@@ -1497,12 +1795,15 @@ def cmd_human_gate(args: argparse.Namespace, action: str) -> dict[str, Any]:
         if action == "approve":
             if old_st in TERMINAL_STATUSES:
                 raise RuntimeError(f"单据 #{args.id} 已处于终态 {old_st}，无法放行。")
+            if old_st in ("MERGING", "VERIFYING"):
+                raise RuntimeError(f"单据 #{args.id} 正处于 {old_st} 阶段，请先完成验证或通过 finish-verify 回滚主树。")
             new_st = "APPROVED" if getattr(args, "direct_merge", False) else "QUEUED"
             conn.execute(
                 "UPDATE merge_requests SET status = ?, human_override = 1, claimed_by_pid = NULL, "
                 "review_feedback = CASE WHEN ? != '' THEN ? ELSE review_feedback END, updated_at = ? WHERE id = ?",
                 (new_st, note, note, ts, args.id),
             )
+            sync_todo_task_on_mr_change(conn, args.id, new_st, int(row["round"] or 1), note)
             log_event(conn, args.id, "human", "approve", old_st, new_st, note or f"人工放行提交 {row['head_sha'][:7]}")
             enqueue_wake(
                 conn,
@@ -1515,12 +1816,17 @@ def cmd_human_gate(args: argparse.Namespace, action: str) -> dict[str, Any]:
         elif action == "reject":
             if old_st == "MERGED":
                 raise RuntimeError(f"单据 #{args.id} 已完成合入，不能直接驳回。")
+            if old_st in ("MERGING", "VERIFYING"):
+                raise RuntimeError(
+                    f"单据 #{args.id} 正处于 {old_st} 阶段，禁止直接驳回以免主树残留合入提交；请先执行 finish-verify --passed 0 触发 git reset --keep 回滚。"
+                )
             new_st = "REJECTED"
             conn.execute(
                 "UPDATE merge_requests SET status = 'REJECTED', claimed_by_pid = NULL, "
                 "review_feedback = CASE WHEN ? != '' THEN ? ELSE '人工驳回单据' END, updated_at = ? WHERE id = ?",
                 (note, note, ts, args.id),
             )
+            sync_todo_task_on_mr_change(conn, args.id, new_st, int(row["round"] or 1), note or "人工驳回单据")
             log_event(conn, args.id, "human", "reject", old_st, new_st, note or "人工驳回")
             enqueue_wake(
                 conn,
@@ -1533,11 +1839,16 @@ def cmd_human_gate(args: argparse.Namespace, action: str) -> dict[str, Any]:
         elif action == "requeue":
             if old_st == "MERGED":
                 raise RuntimeError(f"单据 #{args.id} 已合入，无需重新入队。")
+            if old_st in ("MERGING", "VERIFYING"):
+                raise RuntimeError(
+                    f"单据 #{args.id} 正处于 {old_st} 阶段，禁止直接重新入队以免主树残留合入提交；请先执行 finish-verify --passed 0 回滚主树。"
+                )
             new_st = "QUEUED"
             conn.execute(
                 "UPDATE merge_requests SET status = 'QUEUED', claimed_by_pid = NULL, updated_at = ? WHERE id = ?",
                 (ts, args.id),
             )
+            sync_todo_task_on_mr_change(conn, args.id, new_st, int(row["round"] or 1), note)
             log_event(conn, args.id, "human", "requeue", old_st, new_st, note or "手动重新入队")
             enqueue_wake(
                 conn,
@@ -1553,6 +1864,149 @@ def cmd_human_gate(args: argparse.Namespace, action: str) -> dict[str, Any]:
         updated = conn.execute("SELECT * FROM merge_requests WHERE id = ?", (args.id,)).fetchone()
         conn.execute("COMMIT")
         return {"ok": True, "request": row_to_request(updated)}
+    finally:
+        conn.close()
+
+
+def cmd_rework(args: argparse.Namespace) -> dict[str, Any]:
+    paths = resolve_repo_paths(args.cwd)
+    if not os.path.isfile(paths["db_path"]):
+        cmd_init(
+            argparse.Namespace(
+                cwd=args.cwd,
+                target_branch=None,
+                verify_cmd=None,
+                max_rounds=None,
+                blocked_globs=None,
+                merge_strategy=None,
+                limit=50,
+            )
+        )
+    target_br = (args.branch or "").strip()
+    fb = (args.feedback or "").strip()
+    if not target_br or not fb:
+        raise RuntimeError("下发返工单须提供目标开发分支名 (--branch) 与具体返工说明 (--feedback)。")
+
+    worktrees = list_git_worktrees(args.cwd)
+    wt = next((w for w in worktrees if w.get("branch") == target_br), None)
+    if wt is None:
+        avail = ", ".join(w.get("branch", "") for w in worktrees)
+        raise RuntimeError(f"未找到分支 {target_br} 对应的工作树（当前工作树分支: {avail}）。")
+
+    conn = open_db(paths["db_path"], create=False)
+    try:
+        meta = get_meta(conn)
+        assert_main_branch(paths["toplevel"], meta, "下发返工单")
+        if target_br == meta["target_branch"]:
+            raise RuntimeError(f"不能向集成分支 {meta['target_branch']} 自身下发返工单。")
+
+        head_sha = wt.get("head_sha") or current_branch_and_head(wt["path"])[1]
+        base_sha, changed_files = compute_changed_files(paths["toplevel"], meta["target_branch"], head_sha)
+        sensitive_hits = match_sensitive_files(changed_files, meta["blocked_globs"])
+
+        conn.execute("BEGIN IMMEDIATE")
+        ts = now_ms()
+        existing = conn.execute(
+            "SELECT * FROM merge_requests WHERE source_branch = ? "
+            "AND status IN ('REVIEWING','QUEUED','APPROVED','CHANGES_REQUESTED','BLOCKED_HUMAN') "
+            "ORDER BY id DESC LIMIT 1",
+            (target_br,),
+        ).fetchone()
+
+        round_num = 1
+        next_st = "CHANGES_REQUESTED"
+        final_fb = fb
+
+        if existing:
+            req_id = int(existing["id"])
+            prev_round = int(existing["round"] or 1)
+            max_rounds = int(existing["max_rounds"] or meta["max_rounds"])
+            round_num = prev_round + 1 if (existing["status"] == "CHANGES_REQUESTED" and existing["head_sha"] != head_sha) else prev_round
+            if sensitive_hits and not existing["human_override"]:
+                next_st = "BLOCKED_HUMAN"
+                final_fb = f"[命中敏感路径保护 ({', '.join(sensitive_hits[:5])})，转人工介入] {fb}"
+            elif round_num > max_rounds:
+                next_st = "BLOCKED_HUMAN"
+                final_fb = f"[已达最大打回轮次 {round_num}/{max_rounds}，转人工介入] {fb}"
+            conn.execute(
+                "UPDATE merge_requests SET status = ?, head_sha = ?, base_sha = ?, round = ?, "
+                "changed_files_json = ?, sensitive_hits_json = ?, review_feedback = ?, "
+                "claimed_by_pid = NULL, updated_at = ? WHERE id = ?",
+                (
+                    next_st,
+                    head_sha,
+                    base_sha,
+                    round_num,
+                    json.dumps(changed_files, ensure_ascii=False),
+                    json.dumps(sensitive_hits, ensure_ascii=False),
+                    final_fb,
+                    ts,
+                    req_id,
+                ),
+            )
+            sync_todo_task_on_mr_change(conn, req_id, next_st, round_num, final_fb)
+            log_event(conn, req_id, "main", "issue_rework", existing["status"], next_st, final_fb[:240])
+        else:
+            if sensitive_hits:
+                next_st = "BLOCKED_HUMAN"
+                final_fb = f"[命中敏感路径保护 ({', '.join(sensitive_hits[:5])})，转人工介入] {fb}"
+            active_task = conn.execute(
+                "SELECT id FROM todo_tasks WHERE assigned_branch = ? AND status IN ('ASSIGNED', 'IN_PROGRESS', 'IN_REVIEW', 'BLOCKED') "
+                "ORDER BY id DESC LIMIT 1",
+                (target_br,),
+            ).fetchone()
+            linked_task_id = int(active_task["id"]) if active_task else None
+            cur = conn.execute(
+                "INSERT INTO merge_requests("
+                "source_branch, source_worktree, target_branch, head_sha, base_sha, status, "
+                "round, max_rounds, summary, test_notes, changed_files_json, sensitive_hits_json, "
+                "conflict_status, review_feedback, todo_task_id, created_at, updated_at"
+                ") VALUES(?, ?, ?, ?, ?, ?, 1, ?, '主分支主动下发返工单', '', ?, ?, 'unknown', ?, ?, ?, ?)",
+                (
+                    target_br,
+                    wt["path"],
+                    meta["target_branch"],
+                    head_sha,
+                    base_sha,
+                    next_st,
+                    meta["max_rounds"],
+                    json.dumps(changed_files, ensure_ascii=False),
+                    json.dumps(sensitive_hits, ensure_ascii=False),
+                    final_fb,
+                    linked_task_id,
+                    ts,
+                    ts,
+                ),
+            )
+            req_id = int(cur.lastrowid)
+            if linked_task_id is not None:
+                sync_todo_task_on_mr_change(conn, req_id, next_st, 1, final_fb)
+            log_event(conn, req_id, "main", "issue_rework", None, next_st, final_fb[:240])
+
+        dev_pid: int | None = None
+        if next_st == "CHANGES_REQUESTED":
+            enqueue_wake(
+                conn,
+                "dev",
+                target_br,
+                req_id,
+                "changes_requested",
+                f"[主分支返工单 #{req_id}] 针对分支 {target_br} ({head_sha[:7]}，第 {round_num} 轮) 的返工要求：\n{final_fb}",
+            )
+            peer = conn.execute(
+                "SELECT omp_pid FROM peers WHERE branch = ? ORDER BY updated_at DESC LIMIT 1",
+                (target_br,),
+            ).fetchone()
+            if peer and peer["omp_pid"] and is_pid_alive(int(peer["omp_pid"])):
+                dev_pid = int(peer["omp_pid"])
+
+        updated = conn.execute("SELECT * FROM merge_requests WHERE id = ?", (req_id,)).fetchone()
+        conn.execute("COMMIT")
+        return {
+            "ok": True,
+            "request": row_to_request(updated),
+            "dev_omp_pid": dev_pid,
+        }
     finally:
         conn.close()
 
@@ -1649,6 +2103,11 @@ def cmd_consume_wakes(args: argparse.Namespace) -> dict[str, Any]:
         conn.close()
 
 
+def _add_common_flags(sp: argparse.ArgumentParser) -> None:
+    sp.add_argument("--cwd", default=argparse.SUPPRESS, help="Git 工作树目录")
+    sp.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="输出 JSON")
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="OMP + Tern Merge Queue SQLite WAL CLI")
     p.add_argument("--cwd", default=".", help="Git 工作树目录")
@@ -1657,9 +2116,11 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="cmd", required=True)
 
     sp_status = sub.add_parser("status", help="读取合入队列完整状态快照")
+    _add_common_flags(sp_status)
     sp_status.add_argument("--limit", type=int, default=50)
 
     sp_init = sub.add_parser("init", help="初始化当前仓库的共享合入队列")
+    _add_common_flags(sp_init)
     sp_init.add_argument("--target-branch", default=None)
     sp_init.add_argument("--verify-cmd", default=None)
     sp_init.add_argument("--max-rounds", type=int, default=None)
@@ -1668,54 +2129,71 @@ def build_parser() -> argparse.ArgumentParser:
     sp_init.add_argument("--limit", type=int, default=50)
 
     sp_hb = sub.add_parser("heartbeat", help="更新当前工作树 OMP/Tern 心跳")
+    _add_common_flags(sp_hb)
     sp_hb.add_argument("--pid", type=int, default=None)
     sp_hb.add_argument("--session-id", default=None)
     sp_hb.add_argument("--pane", type=int, default=None)
     sp_hb.add_argument("--state", choices=["idle", "working", "offline"], default="idle")
 
     sp_sub = sub.add_parser("submit", help="提交当前分支 HEAD 进入串行审校队列")
+    _add_common_flags(sp_sub)
     sp_sub.add_argument("--summary", default="")
     sp_sub.add_argument("--test-notes", default="")
     sp_sub.add_argument("--allow-dirty", action="store_true")
 
     sp_claim = sub.add_parser("claim", help="主分支原子认领下一条待审单据")
+    _add_common_flags(sp_claim)
     sp_claim.add_argument("--pid", type=int, default=None)
     sp_claim.add_argument("--force", action="store_true")
 
     sp_verd = sub.add_parser("verdict", help="记录主分支审校结论")
+    _add_common_flags(sp_verd)
     sp_verd.add_argument("--id", type=int, required=True)
     sp_verd.add_argument("--verdict", choices=["approved", "changes_requested", "blocked_human"], required=True)
     sp_verd.add_argument("--feedback", default="")
 
     sp_bm = sub.add_parser("begin-merge", help="在主分支工作树执行本地合入并进入门禁验证")
+    _add_common_flags(sp_bm)
     sp_bm.add_argument("--id", type=int, required=True)
     sp_bm.add_argument("--pid", type=int, default=None)
     sp_bm.add_argument("--finalize-if-no-verify", action="store_true")
 
     sp_fv = sub.add_parser("finish-verify", help="记录门禁验证结果（失败则安全回滚主树）")
+    _add_common_flags(sp_fv)
     sp_fv.add_argument("--id", type=int, required=True)
     sp_fv.add_argument("--passed", type=int, choices=[0, 1], required=True)
     sp_fv.add_argument("--log", default="")
 
     sp_app = sub.add_parser("approve", help="人工放行阻断单据")
+    _add_common_flags(sp_app)
     sp_app.add_argument("--id", type=int, required=True)
     sp_app.add_argument("--direct-merge", action="store_true")
     sp_app.add_argument("--note", default="")
 
     sp_rej = sub.add_parser("reject", help="人工驳回单据")
+    _add_common_flags(sp_rej)
     sp_rej.add_argument("--id", type=int, required=True)
     sp_rej.add_argument("--note", default="")
 
     sp_req = sub.add_parser("requeue", help="将单据重新置为排队待审")
+    _add_common_flags(sp_req)
     sp_req.add_argument("--id", type=int, required=True)
     sp_req.add_argument("--note", default="")
 
+    sp_rework = sub.add_parser("rework", help="主分支向指定开发分支主动下发返工单")
+    _add_common_flags(sp_rework)
+    sp_rework.add_argument("--branch", required=True)
+    sp_rework.add_argument("--feedback", required=True)
+
     sp_pause = sub.add_parser("pause", help="暂停自动合入流转")
+    _add_common_flags(sp_pause)
     sp_pause.add_argument("--reason", default="")
 
-    sub.add_parser("resume", help="恢复自动合入流转")
+    sp_resume = sub.add_parser("resume", help="恢复自动合入流转")
+    _add_common_flags(sp_resume)
 
     sp_cfg = sub.add_parser("config", help="更新队列配置项")
+    _add_common_flags(sp_cfg)
     sp_cfg.add_argument("--target-branch", default=None)
     sp_cfg.add_argument("--verify-cmd", default=None)
     sp_cfg.add_argument("--max-rounds", type=int, default=None)
@@ -1723,6 +2201,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_cfg.add_argument("--merge-strategy", choices=["ff-first", "no-ff", "ff-only"], default=None)
 
     sp_cw = sub.add_parser("consume-wakes", help="原子消费待处理的跨进程唤醒信号")
+    _add_common_flags(sp_cw)
     sp_cw.add_argument("--role", choices=["main", "dev"], required=True)
     sp_cw.add_argument("--branch", default="")
 
@@ -1772,6 +2251,8 @@ def main(argv: list[str] | None = None) -> int:
             res = cmd_human_gate(args, "reject")
         elif args.cmd == "requeue":
             res = cmd_human_gate(args, "requeue")
+        elif args.cmd == "rework":
+            res = cmd_rework(args)
         elif args.cmd == "pause":
             res = cmd_pause_resume(args, True)
         elif args.cmd == "resume":
