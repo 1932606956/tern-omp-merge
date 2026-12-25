@@ -1139,10 +1139,12 @@ def cmd_todo_assign(
     target_branch = (branch or "").strip()
     if not target_branch:
         raise RuntimeError("派发任务必须指定目标开发分支 (--branch)。")
-    if task_id is None and card_line is None:
-        raise RuntimeError("必须指定 --id 或 --card-line 之一。")
-    if task_id is not None and card_line is not None:
-        raise RuntimeError("--id 与 --card-line 不能同时指定。")
+
+    norm_task_id = int(task_id) if task_id is not None and int(task_id) > 0 else None
+    norm_card_line = int(card_line) if card_line is not None and int(card_line) > 0 else None
+
+    if norm_task_id is None and norm_card_line is None:
+        raise RuntimeError("必须指定有效的正整数 --id 或 --card-line 之一。")
 
     paths = mq.resolve_repo_paths(cwd)
     if not os.path.isfile(paths["db_path"]):
@@ -1170,17 +1172,29 @@ def cmd_todo_assign(
             parsed = parse_todo_markdown(raw_text, custom_columns)
             ts = mq.now_ms()
 
-            effective_tid = task_id
+            effective_tid = norm_task_id
             card_for_line: dict[str, Any] | None = None
-            if card_line is not None:
-                card_for_line = next((c for c in parsed["cards"] if c["line_no"] == int(card_line)), None)
+            if norm_card_line is not None:
+                card_for_line = next((c for c in parsed["cards"] if c["line_no"] == norm_card_line), None)
                 if card_for_line is None:
-                    raise RuntimeError(f"在 {meta['todo_file']} 第 {card_line} 行未找到有效任务卡片。")
+                    raise RuntimeError(f"在 {meta['todo_file']} 第 {norm_card_line} 行未找到有效任务卡片。")
                 if card_for_line["column_role"] != "todo":
-                    raise RuntimeError(f"第 {card_line} 行卡片不在待做列中，禁止派发。")
+                    raise RuntimeError(f"第 {norm_card_line} 行卡片不在待做列中，禁止派发。")
                 if card_for_line["checked"]:
-                    raise RuntimeError(f"第 {card_line} 行卡片已勾选完成，无法派发。")
-                if card_for_line["task_id"] is not None:
+                    raise RuntimeError(f"第 {norm_card_line} 行卡片已勾选完成，无法派发。")
+                if norm_task_id is not None:
+                    if card_for_line["task_id"] is None:
+                        raise RuntimeError(
+                            f"同时指定了 --id={norm_task_id} 与 --card-line={norm_card_line}，"
+                            f"但第 {norm_card_line} 行卡片尚未绑定 [T{norm_task_id}]，两者指向不一致。"
+                        )
+                    if int(card_for_line["task_id"]) != norm_task_id:
+                        raise RuntimeError(
+                            f"同时指定了 --id={norm_task_id} 与 --card-line={norm_card_line}，"
+                            f"但第 {norm_card_line} 行卡片属于 [T{card_for_line['task_id']}]，两者指向不一致。"
+                        )
+                    effective_tid = norm_task_id
+                elif card_for_line["task_id"] is not None:
                     effective_tid = int(card_for_line["task_id"])
 
             if effective_tid is not None:
@@ -1231,7 +1245,7 @@ def cmd_todo_assign(
                 tid = int(cur.lastrowid)
                 tag = format_card_tag(tid, "IN_PROGRESS", target_branch)
                 target_fp = fp
-                target_ln = int(card_line)  # type: ignore[arg-type]
+                target_ln = int(norm_card_line)  # type: ignore[arg-type]
 
                 def _transform_untracked(orig_text: str, _existed: bool) -> str:
                     # Prefer matching by exact line_no if fingerprint still matches, else fallback to fingerprint

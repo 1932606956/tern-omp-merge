@@ -773,6 +773,119 @@ class TodoBoardTests(unittest.TestCase):
         uni_md = (uni_main / "TODO.md").read_text(encoding="utf-8")
         self.assertIn(f"- [x] 中文目录任务 [T{u_tid} @feat/中文分支 #MR{u_mr}]", uni_md)
 
+    def test_assign_defensive_id_and_card_line_combinations(self) -> None:
+        self._register_online_idle(self.agent_a_wt)
+        self._register_online_idle(self.agent_b_wt)
+        run_cli(self.main_wt, "todo", "sync", "--init-board")
+
+        # Create two PENDING tracked tasks + two untracked hand-written cards
+        t1 = run_cli(self.main_wt, "todo", "add", "--title=已入库任务一")["task"]["id"]
+        t2 = run_cli(self.main_wt, "todo", "add", "--title=已入库任务二")["task"]["id"]
+        board_text = self.todo_path.read_text(encoding="utf-8")
+        board_text = board_text.replace(
+            "## 待做\n",
+            "## 待做\n- [ ] 手填卡片甲\n- [ ] 手填卡片乙\n",
+            1,
+        )
+        self.todo_path.write_text(board_text, encoding="utf-8")
+
+        def line_of(substr: str) -> int:
+            for idx, ln in enumerate(self.todo_path.read_text(encoding="utf-8").splitlines(), start=1):
+                if substr in ln:
+                    return idx
+            raise AssertionError(f"missing {substr}")
+
+        # 1) task_id=0 + card_line=N -> ignores task_id=0 and assigns untracked hand-written card
+        ln_a = line_of("手填卡片甲")
+        res_zero_id = run_cli(
+            self.main_wt,
+            "todo",
+            "assign",
+            "--id=0",
+            f"--card-line={ln_a}",
+            "--branch=feat/a",
+        )
+        self.assertTrue(res_zero_id["ok"])
+        self.assertEqual(res_zero_id["task"]["title"], "手填卡片甲")
+        self.assertEqual(res_zero_id["task"]["assigned_branch"], "feat/a")
+        run_cli(self.main_wt, "todo", "unbind", f"--id={res_zero_id['task']['id']}", "--note=release")
+
+        # 2) task_id=t1 + card_line=0 -> ignores card_line=0 and assigns tracked task t1
+        res_zero_line = run_cli(
+            self.main_wt,
+            "todo",
+            "assign",
+            f"--id={t1}",
+            "--card-line=0",
+            "--branch=feat/a",
+        )
+        self.assertTrue(res_zero_line["ok"])
+        self.assertEqual(res_zero_line["task"]["id"], t1)
+        run_cli(self.main_wt, "todo", "unbind", f"--id={t1}", "--requeue-board", "--note=requeue")
+
+        # 3) Both positive pointing to SAME card (id=t1, card_line=line_of([T1])) -> succeeds seamlessly
+        ln_t1 = line_of(f"[T{t1}]")
+        res_same = run_cli(
+            self.main_wt,
+            "todo",
+            "assign",
+            f"--id={t1}",
+            f"--card-line={ln_t1}",
+            "--branch=feat/a",
+        )
+        self.assertTrue(res_same["ok"])
+        self.assertEqual(res_same["task"]["id"], t1)
+
+        # 4) Both positive pointing to CONFLICTING cards -> fails with clear error
+        ln_t2 = line_of(f"[T{t2}]")
+        ln_b = line_of("手填卡片乙")
+        bad_mismatch_id = run_cli(
+            self.main_wt,
+            "todo",
+            "assign",
+            f"--id={t1}",
+            f"--card-line={ln_t2}",
+            "--branch=feat/b",
+            expect_ok=False,
+        )
+        self.assertFalse(bad_mismatch_id["ok"])
+        self.assertIn("不一致", bad_mismatch_id["error"])
+
+        bad_mismatch_untracked = run_cli(
+            self.main_wt,
+            "todo",
+            "assign",
+            f"--id={t2}",
+            f"--card-line={ln_b}",
+            "--branch=feat/b",
+            expect_ok=False,
+        )
+        self.assertFalse(bad_mismatch_untracked["ok"])
+        self.assertIn("不一致", bad_mismatch_untracked["error"])
+
+        # 5) Both empty or both <= 0 -> fails with clear error
+        bad_both_zero = run_cli(
+            self.main_wt,
+            "todo",
+            "assign",
+            "--id=0",
+            "--card-line=0",
+            "--branch=feat/b",
+            expect_ok=False,
+        )
+        self.assertFalse(bad_both_zero["ok"])
+        self.assertIn("正整数", bad_both_zero["error"])
+
+        bad_both_none = run_cli(
+            self.main_wt,
+            "todo",
+            "assign",
+            "--branch=feat/b",
+            expect_ok=False,
+        )
+        self.assertFalse(bad_both_none["ok"])
+        self.assertIn("正整数", bad_both_none["error"])
+
 
 if __name__ == "__main__":
     unittest.main()

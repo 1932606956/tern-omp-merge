@@ -22,6 +22,10 @@ import {
 	setPausedState,
 	submitMergeRequest,
 	syncTodoTaskOnMrChange,
+	todoAdd,
+	todoAssign,
+	todoSync,
+	todoUnbind,
 	updateHeartbeat,
 	updateQueueConfig,
 } from "../omp-extension/store";
@@ -735,5 +739,43 @@ describe("store.ts P0 state machine hardening", () => {
 		const summaryAfterTarget = getQueueSummary(mainDir);
 		expect(summaryAfterTarget.peers.find(p => p.branch === "feat/a")?.role).toBe("main");
 		expect(summaryAfterTarget.peers.find(p => p.branch === "main")?.role).toBe("dev");
+	});
+
+	test("todoAssign filters <=0 id/cardLine and validates both-positive same-card vs conflicting targets", () => {
+		initQueue(mainDir, "", "main");
+		updateHeartbeat(devADir, "idle", "s-a");
+		updateHeartbeat(devBDir, "idle", "s-b");
+		todoSync(mainDir, true);
+
+		const t1 = todoAdd(mainDir, "Store任务一").task.id;
+		const t2 = todoAdd(mainDir, "Store任务二").task.id;
+		const todoPath = path.join(mainDir, "TODO.md");
+		const orig = fs.readFileSync(todoPath, "utf-8");
+		fs.writeFileSync(todoPath, orig.replace("## 待做\n", "## 待做\n- [ ] Store手填卡\n"), "utf-8");
+
+		const lineOf = (sub: string) => fs.readFileSync(todoPath, "utf-8").split(/\r?\n/).findIndex(l => l.includes(sub)) + 1;
+
+		// 1) id=0 + cardLine=positive -> only --card-line passed, succeeds
+		const r1 = todoAssign(mainDir, { id: 0, cardLine: lineOf("Store手填卡"), branch: "feat/a" });
+		expect(r1.ok).toBe(true);
+		expect(r1.task.title).toBe("Store手填卡");
+		todoUnbind(mainDir, r1.task.id, false, "free");
+
+		// 2) id=positive + cardLine=0 -> only --id passed, succeeds
+		const r2 = todoAssign(mainDir, { id: t1, cardLine: 0, branch: "feat/a" });
+		expect(r2.ok).toBe(true);
+		expect(r2.task.id).toBe(t1);
+		todoUnbind(mainDir, t1, true, "requeue");
+
+		// 3) Both positive pointing to SAME card -> passes both to Python and succeeds
+		const r3 = todoAssign(mainDir, { id: t1, cardLine: lineOf(`[T${t1}]`), branch: "feat/a" });
+		expect(r3.ok).toBe(true);
+		expect(r3.task.id).toBe(t1);
+
+		// 4) Both positive pointing to DIFFERENT cards -> Python rejects
+		expect(() => todoAssign(mainDir, { id: t1, cardLine: lineOf(`[T${t2}]`), branch: "feat/b" })).toThrow(/不一致/);
+
+		// 5) Both <= 0 -> Python rejects with clear error
+		expect(() => todoAssign(mainDir, { id: 0, cardLine: -1, branch: "feat/b" })).toThrow(/正整数/);
 	});
 });

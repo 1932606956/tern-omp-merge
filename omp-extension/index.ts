@@ -210,7 +210,7 @@ function formatSummaryMarkdown(snap: ReturnType<typeof getQueueSummary>): string
 function formatTodoBoardMarkdown(st: TodoStatusResult): string {
 	const lines: string[] = [
 		`### TODO.md 看板任务状态 (\`${st.todo_file}\`) · ${st.auto_dispatch ? `▶ 自动值守开启 (冷却 ${st.cooldown_sec}s)` : `⏸ 自动值守关闭 (冷却 ${st.cooldown_sec}s)`}`,
-		`- **看板文件**: ${st.exists ? "已存在" : "尚未创建（可在主分支执行 `/todo-add` 或 `/todo-sync --init-board`）"}`,
+		`- **看板文件**: ${st.exists ? "已存在" : "尚未创建（可在主分支执行 `/todo-add` 或 `/todo-sync` 自动初始化）"}`,
 		`- **任务统计**: 手填待做 ${st.counts.untracked} · 待派发 ${st.counts.pending} · 进行中 ${st.counts.in_progress} · 审校中 ${st.counts.in_review} · 待人工 ${st.counts.blocked} · 已完成 ${st.counts.done}`,
 	];
 	if (st.tracked_warning) {
@@ -709,16 +709,18 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 	});
 
 	pi.registerCommand("todo-sync", {
-		description: "仅主分支：立即双向校准 TODO.md 与 SQLite 状态：/todo-sync [--init-board]",
+		description: "仅主分支：立即双向校准 TODO.md 与 SQLite 状态（首次无看板自动初始化）：/todo-sync [--init-board|--no-init]",
 		handler: async (args, ctx) => {
 			try {
 				assertMainBranchAction(ctx.cwd, "同步 TODO.md 看板");
-				const initBoard = (args ?? "").trim().split(/\s+/).includes("--init-board");
+				const tokens = (args ?? "").trim().split(/\s+/).filter(Boolean);
+				const initBoard = !tokens.includes("--no-init");
 				const res = todoSync(ctx.cwd, initBoard);
 				const s = res.sync;
+				const createdHint = s.created ? `已初始化默认看板模板 \`${res.todo_file}\`；` : "";
 				showEphemeralNotice(
 					pi,
-					`已完成 TODO.md 看板校准：${s.created ? "已初始化标准四列模板；" : ""}更新卡片 ${s.updated_cards} 张` +
+					`已完成 TODO.md 看板校准：${createdHint}更新卡片 ${s.updated_cards} 张` +
 						(s.human_done.length ? `，识别人工完成 ${s.human_done.map(id => `[T${id}]`).join(", ")}` : "") +
 						(s.human_deleted.length ? `，识别人工删卡解除托管 ${s.human_deleted.map(id => `[T${id}]`).join(", ")}` : "") +
 						`。\n\n${formatTodoBoardMarkdown(res)}`,
@@ -1113,9 +1115,17 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			try {
 				assertMainBranchAction(ctx.cwd, "派发已有看板任务");
+				const taskId =
+					typeof params.task_id === "number" && Number.isFinite(params.task_id) && params.task_id > 0
+						? Math.trunc(params.task_id)
+						: undefined;
+				const cardLine =
+					typeof params.card_line === "number" && Number.isFinite(params.card_line) && params.card_line > 0
+						? Math.trunc(params.card_line)
+						: undefined;
 				const res = todoAssign(ctx.cwd, {
-					id: params.task_id,
-					cardLine: params.card_line,
+					id: taskId,
+					cardLine,
 					branch: params.branch,
 					note: params.note,
 				});
@@ -1142,21 +1152,23 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "todo_sync_board",
 		label: "Sync TODO.md Board",
-		description: "仅主分支可调用：双向校准 TODO.md 与 SQLite 状态（识别人工拖入已完成/删卡，并将待刷盘的 MR 变更写回 TODO.md）。",
+		description: "仅主分支可调用：双向校准 TODO.md 与 SQLite 状态（首次无看板且未显式传 init_board=false 时自动初始化默认模板；识别人工拖入已完成/删卡，并将待刷盘的 MR 变更写回 TODO.md）。",
 		parameters: z.object({
-			init_board: z.boolean().optional().describe("当 TODO.md 不存在时是否创建标准四列模板"),
+			init_board: z.boolean().optional().describe("当 TODO.md 不存在时是否创建默认看板模板（默认 true，传 false 则不自动创建）"),
 		}),
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			try {
 				assertMainBranchAction(ctx.cwd, "同步看板");
-				const res = todoSync(ctx.cwd, Boolean(params.init_board));
+				const initBoard = params.init_board !== false;
+				const res = todoSync(ctx.cwd, initBoard);
 				const s = res.sync;
+				const createdHint = s.created ? `已初始化默认看板模板 \`${res.todo_file}\`，` : "";
 				return {
 					content: [
 						{
 							type: "text",
 							text:
-								`TODO.md 看板同步完成：${s.created ? "已创建模板，" : ""}更新 ${s.updated_cards} 张卡片，` +
+								`TODO.md 看板同步完成：${createdHint}更新 ${s.updated_cards} 张卡片，` +
 								`人工完成 ${s.human_done.length} 张，人工删卡解除托管 ${s.human_deleted.length} 张。\n\n${formatTodoBoardMarkdown(res)}`,
 						},
 					],

@@ -2164,6 +2164,219 @@ def cmd_consume_wakes(args: argparse.Namespace) -> dict[str, Any]:
         conn.close()
 
 
+def _parse_numstat_z(raw: str) -> dict[str, dict[str, Any]]:
+    stats: dict[str, dict[str, Any]] = {}
+    if not raw:
+        return stats
+    tokens = raw.split("\0")
+    i = 0
+    n = len(tokens)
+    while i < n:
+        tok = tokens[i]
+        if not tok:
+            i += 1
+            continue
+        parts = tok.split("\t", 2)
+        if len(parts) < 3:
+            i += 1
+            continue
+        added_s, deleted_s, path_part = parts
+        if path_part == "":
+            if i + 2 >= n:
+                break
+            file_path = _norm_rel_path(tokens[i + 2])
+            i += 3
+        else:
+            file_path = _norm_rel_path(path_part)
+            i += 1
+        if not file_path:
+            continue
+        is_binary = added_s == "-" or deleted_s == "-"
+        added = 0 if is_binary else int(added_s)
+        deleted = 0 if is_binary else int(deleted_s)
+        stats[file_path] = {
+            "added": added,
+            "deleted": deleted,
+            "binary": is_binary,
+        }
+    return stats
+
+
+def _parse_name_status_z(raw: str) -> dict[str, str]:
+    statuses: dict[str, str] = {}
+    if not raw:
+        return statuses
+    tokens = raw.split("\0")
+    i = 0
+    n = len(tokens)
+    while i < n:
+        tok = tokens[i]
+        if not tok:
+            i += 1
+            continue
+        st = tok.strip()
+        if not st:
+            i += 1
+            continue
+        code = st[0].upper()
+        if code in ("R", "C"):
+            if i + 2 >= n:
+                break
+            file_path = _norm_rel_path(tokens[i + 2])
+            i += 3
+        else:
+            if i + 1 >= n:
+                break
+            file_path = _norm_rel_path(tokens[i + 1])
+            i += 2
+        if file_path:
+            statuses[file_path] = code
+    return statuses
+
+
+def _truncate_utf8_bytes(text: str, max_bytes: int) -> tuple[str, bool]:
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text, False
+    cut = raw[:max_bytes]
+    while cut:
+        try:
+            return cut.decode("utf-8"), True
+        except UnicodeDecodeError:
+            cut = cut[:-1]
+    return "", True
+
+
+def cmd_diff(args: argparse.Namespace) -> dict[str, Any]:
+    paths = resolve_repo_paths(args.cwd)
+    top = paths["toplevel"]
+
+    head_raw = (args.head or "").strip()
+    if not head_raw:
+        raise RuntimeError("diff 子命令必须提供非空 --head 提交哈希。")
+    head_res = run_git(top, ["rev-parse", "--verify", f"{head_raw}^{{commit}}"])
+    if head_res.returncode != 0:
+        raise RuntimeError(head_res.stderr.strip() or f"无效的 --head 提交: {head_raw}")
+    head_sha = head_res.stdout.strip()
+
+    base_raw = (args.base or "").strip()
+    if not base_raw or base_raw == EMPTY_TREE_OID:
+        base_sha = ""
+    else:
+        base_res = run_git(top, ["rev-parse", "--verify", f"{base_raw}^{{commit}}"])
+        if base_res.returncode != 0:
+            raise RuntimeError(base_res.stderr.strip() or f"无效的 --base 提交: {base_raw}")
+        base_sha = base_res.stdout.strip()
+
+    context = max(0, int(args.context if args.context is not None else 3))
+    max_bytes = int(args.max_bytes if args.max_bytes is not None else 204800)
+    if max_bytes < 0:
+        raise RuntimeError("--max-bytes 不能为负数。")
+
+    if not base_sha:
+        diff_range_args = [EMPTY_TREE_OID, head_sha]
+        short_range = head_sha[:7]
+        numstat_res = run_git(top, ["diff", "--numstat", "-z", *diff_range_args])
+        if numstat_res.returncode != 0:
+            raise RuntimeError(numstat_res.stderr.strip() or f"无法计算孤儿分支提交 {head_sha} 的 diff。")
+    else:
+        three_dot = [f"{base_sha}...{head_sha}"]
+        numstat_res = run_git(top, ["diff", "--numstat", "-z", *three_dot])
+        if numstat_res.returncode == 0:
+            diff_range_args = three_dot
+            short_range = f"{base_sha[:7]}...{head_sha[:7]}"
+        else:
+            two_dot = [f"{base_sha}..{head_sha}"]
+            numstat_res = run_git(top, ["diff", "--numstat", "-z", *two_dot])
+            if numstat_res.returncode != 0:
+                raise RuntimeError(numstat_res.stderr.strip() or f"无法计算提交范围 {base_sha}..{head_sha} 的 diff。")
+            diff_range_args = two_dot
+            short_range = f"{base_sha[:7]}..{head_sha[:7]}"
+
+    name_status_res = run_git(top, ["diff", "--name-status", "-z", *diff_range_args])
+    if name_status_res.returncode != 0:
+        raise RuntimeError(name_status_res.stderr.strip() or "无法读取变更文件状态列表。")
+
+    numstat_map = _parse_numstat_z(numstat_res.stdout)
+    status_map = _parse_name_status_z(name_status_res.stdout)
+    all_paths = sorted(set(numstat_map.keys()) | set(status_map.keys()))
+
+    blocked_globs = list(DEFAULT_BLOCKED_GLOBS)
+    if os.path.isfile(paths["db_path"]):
+        conn = open_db(paths["db_path"], create=False)
+        try:
+            meta = get_meta(conn)
+            blocked_globs = list(meta.get("blocked_globs") or DEFAULT_BLOCKED_GLOBS)
+        finally:
+            conn.close()
+    sensitive_set = set(match_sensitive_files(all_paths, blocked_globs))
+
+    files: list[dict[str, Any]] = []
+    for p in all_paths:
+        ns = numstat_map.get(p) or {"added": 0, "deleted": 0, "binary": False}
+        files.append(
+            {
+                "path": p,
+                "status": status_map.get(p, "M"),
+                "added": int(ns["added"]),
+                "deleted": int(ns["deleted"]),
+                "binary": bool(ns["binary"]),
+                "sensitive": p in sensitive_set,
+            }
+        )
+
+    if base_sha:
+        log_res = run_git(top, ["log", "-n", "30", "--format=%H%x09%s", f"{base_sha}..{head_sha}"])
+    else:
+        log_res = run_git(top, ["log", "-n", "30", "--format=%H%x09%s", head_sha])
+    commits: list[dict[str, str]] = []
+    if log_res.returncode == 0:
+        for ln in log_res.stdout.splitlines():
+            if not ln.strip():
+                continue
+            parts = ln.split("\t", 1)
+            sha = parts[0].strip()
+            if not sha:
+                continue
+            subject = parts[1] if len(parts) > 1 else ""
+            commits.append(
+                {
+                    "sha": sha,
+                    "short_sha": sha[:7],
+                    "subject": subject,
+                }
+            )
+
+    req_file = _norm_rel_path(args.file) if getattr(args, "file", None) else ""
+    if not all_paths:
+        selected_file = ""
+    elif req_file and req_file in all_paths:
+        selected_file = req_file
+    else:
+        selected_file = all_paths[0]
+
+    patch = ""
+    truncated = False
+    if selected_file:
+        patch_res = run_git(top, ["diff", f"-U{context}", *diff_range_args, "--", selected_file])
+        if patch_res.returncode != 0:
+            raise RuntimeError(patch_res.stderr.strip() or f"无法提取文件 {selected_file} 的统一 diff。")
+        patch, truncated = _truncate_utf8_bytes(patch_res.stdout, max_bytes)
+
+    return {
+        "ok": True,
+        "base_sha": base_sha,
+        "head_sha": head_sha,
+        "short_range": short_range,
+        "commits": commits,
+        "files": files,
+        "selected_file": selected_file,
+        "patch": patch,
+        "truncated": truncated,
+        "total_files": len(files),
+    }
+
+
 def _add_common_flags(sp: argparse.ArgumentParser) -> None:
     sp.add_argument("--cwd", default=argparse.SUPPRESS, help="Git 工作树目录")
     sp.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="输出 JSON")
@@ -2270,6 +2483,14 @@ def build_parser() -> argparse.ArgumentParser:
     sp_cw.add_argument("--role", choices=["main", "dev"], required=True)
     sp_cw.add_argument("--branch", default="")
 
+    sp_diff = sub.add_parser("diff", help="提取精确 Git 提交范围的文件清单与单文件统一 diff（不受工作树脏文件影响）")
+    _add_common_flags(sp_diff)
+    sp_diff.add_argument("--base", default="")
+    sp_diff.add_argument("--head", required=True)
+    sp_diff.add_argument("--file", default="")
+    sp_diff.add_argument("--context", type=int, default=3)
+    sp_diff.add_argument("--max-bytes", type=int, default=204800)
+
     sp_todo = sub.add_parser("todo", help="主分支 TODO.md 看板单写内核子命令")
     _add_common_flags(sp_todo)
     todo_sub = sp_todo.add_subparsers(dest="todo_cmd", required=True)
@@ -2290,9 +2511,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp_t_assign = todo_sub.add_parser("assign", help="主分支将待做任务派发给空闲干净工作树")
     _add_common_flags(sp_t_assign)
-    assign_target = sp_t_assign.add_mutually_exclusive_group(required=True)
-    assign_target.add_argument("--id", type=int, default=None)
-    assign_target.add_argument("--card-line", type=int, default=None)
+    sp_t_assign.add_argument("--id", type=int, default=None)
+    sp_t_assign.add_argument("--card-line", type=int, default=None)
     sp_t_assign.add_argument("--branch", required=True)
     sp_t_assign.add_argument("--note", default="")
 
@@ -2365,6 +2585,8 @@ def main(argv: list[str] | None = None) -> int:
             res = cmd_config(args)
         elif args.cmd == "consume-wakes":
             res = cmd_consume_wakes(args)
+        elif args.cmd == "diff":
+            res = cmd_diff(args)
         elif args.cmd == "todo":
             tb = _load_todo_board()
             if args.todo_cmd == "status":

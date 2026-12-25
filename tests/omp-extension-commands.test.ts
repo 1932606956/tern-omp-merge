@@ -494,10 +494,10 @@ describe("OMP extension commands and tools contracts", () => {
 		await h.commands.get("merge-rework")!.handler("feat/a 请补充边界检查", main.ctx);
 		expect(h.notices[h.notices.length - 1]!).toContain("CHANGES_REQUESTED");
 
-		// 5. /todo-sync --init-board creates standard 4-column board
+		// 5. /todo-sync --init-board creates default board template
 		await h.commands.get("todo-sync")!.handler("--init-board", main.ctx);
 		expect(fs.existsSync(path.join(mainDir, "TODO.md"))).toBe(true);
-		expect(h.notices[h.notices.length - 1]!).toContain("已初始化标准四列模板");
+		expect(h.notices[h.notices.length - 1]!).toContain("已初始化默认看板模板 `TODO.md`");
 
 		// 6. /todo-dispatch: no args (coordinator prompt), invalid ID, missing branch, and T<id> branch note
 		const added = todoAdd(mainDir, "定向派发任务", "");
@@ -739,5 +739,103 @@ describe("OMP extension commands and tools contracts", () => {
 		} finally {
 			db.close();
 		}
+	});
+
+	test("todo-sync auto-initializes missing board by default (unless --no-init / init_board:false) and todo_assign_existing handles 0/positive combinations", async () => {
+		const h = createHarness();
+		const main = h.makeCtx(mainDir);
+		const todoPath = path.join(mainDir, "TODO.md");
+		expect(fs.existsSync(todoPath)).toBe(false);
+
+		// 1. /todo-sync --no-init does NOT create board when missing
+		await h.commands.get("todo-sync")!.handler("--no-init", main.ctx);
+		expect(fs.existsSync(todoPath)).toBe(false);
+
+		// 2. /todo-sync (no args) auto-creates default TODO.md template and notifies clearly
+		await h.commands.get("todo-sync")!.handler("", main.ctx);
+		expect(fs.existsSync(todoPath)).toBe(true);
+		expect(h.notices[h.notices.length - 1]!).toContain("已初始化默认看板模板 `TODO.md`");
+
+		// 3. Remove board and test todo_sync_board tool: init_board:false skips creation, default {} auto-creates
+		fs.unlinkSync(todoPath);
+		const syncNoInit = await h.tools.get("todo_sync_board")!.execute(
+			"ts1",
+			{ init_board: false },
+			undefined,
+			undefined,
+			main.ctx,
+		);
+		expect(syncNoInit.details.sync.created).toBe(false);
+		expect(fs.existsSync(todoPath)).toBe(false);
+
+		const syncAutoInit = await h.tools.get("todo_sync_board")!.execute("ts2", {}, undefined, undefined, main.ctx);
+		expect(syncAutoInit.details.sync.created).toBe(true);
+		expect(fs.existsSync(todoPath)).toBe(true);
+		expect(syncAutoInit.content[0].text).toContain("已初始化默认看板模板 `TODO.md`");
+
+		// 4. todo_assign_existing three-layer defense: (0, line), (id, 0), same-card (id, line), conflicting (id, line)
+		const t1 = todoAdd(mainDir, "工具派发任务一").task.id;
+		const t2 = todoAdd(mainDir, "工具派发任务二").task.id;
+		const cur = fs.readFileSync(todoPath, "utf-8");
+		fs.writeFileSync(todoPath, cur.replace("## 待做\n", "## 待做\n- [ ] 受限模式手填卡\n"), "utf-8");
+		const lineOf = (sub: string) => fs.readFileSync(todoPath, "utf-8").split(/\r?\n/).findIndex(l => l.includes(sub)) + 1;
+
+		// task_id=0 + card_line=N -> succeeds
+		const assignZeroId = await h.tools.get("todo_assign_existing")!.execute(
+			"ta-zero-id",
+			{ task_id: 0, card_line: lineOf("受限模式手填卡"), branch: "feat/a" },
+			undefined,
+			undefined,
+			main.ctx,
+		);
+		expect(assignZeroId.details.ok).toBe(true);
+		expect(assignZeroId.details.task.title).toBe("受限模式手填卡");
+		await h.tools.get("todo_unbind")!.execute(
+			"tu-free-a",
+			{ task_id: assignZeroId.details.task.id, requeue_board: false },
+			undefined,
+			undefined,
+			main.ctx,
+		);
+
+		// task_id=t1 + card_line=0 -> succeeds
+		const assignZeroLine = await h.tools.get("todo_assign_existing")!.execute(
+			"ta-zero-line",
+			{ task_id: t1, card_line: 0, branch: "feat/a" },
+			undefined,
+			undefined,
+			main.ctx,
+		);
+		expect(assignZeroLine.details.ok).toBe(true);
+		expect(assignZeroLine.details.task.id).toBe(t1);
+		await h.tools.get("todo_unbind")!.execute(
+			"tu-requeue-t1",
+			{ task_id: t1, requeue_board: true },
+			undefined,
+			undefined,
+			main.ctx,
+		);
+
+		// Same card both positive -> succeeds
+		const assignSame = await h.tools.get("todo_assign_existing")!.execute(
+			"ta-same",
+			{ task_id: t1, card_line: lineOf(`[T${t1}]`), branch: "feat/a" },
+			undefined,
+			undefined,
+			main.ctx,
+		);
+		expect(assignSame.details.ok).toBe(true);
+		expect(assignSame.details.task.id).toBe(t1);
+
+		// Conflicting both positive -> fails cleanly
+		const assignConflict = await h.tools.get("todo_assign_existing")!.execute(
+			"ta-conflict",
+			{ task_id: t1, card_line: lineOf(`[T${t2}]`), branch: "feat/b" },
+			undefined,
+			undefined,
+			main.ctx,
+		);
+		expect(assignConflict.details.ok).toBe(false);
+		expect(assignConflict.details.error).toContain("不一致");
 	});
 });

@@ -1077,8 +1077,12 @@ export function todoAssign(
 	opts: { id?: number; cardLine?: number; branch: string; note?: string },
 ): TodoAssignResult {
 	const args = ["todo", "assign"];
-	if (opts.id !== undefined) args.push(`--id=${opts.id}`);
-	if (opts.cardLine !== undefined) args.push(`--card-line=${opts.cardLine}`);
+	if (opts.id !== undefined && Number.isFinite(opts.id) && opts.id > 0) {
+		args.push(`--id=${Math.trunc(opts.id)}`);
+	}
+	if (opts.cardLine !== undefined && Number.isFinite(opts.cardLine) && opts.cardLine > 0) {
+		args.push(`--card-line=${Math.trunc(opts.cardLine)}`);
+	}
 	args.push(`--branch=${opts.branch}`);
 	if (opts.note) args.push(`--note=${opts.note}`);
 	return runMergeCli<TodoAssignResult>(cwd, args);

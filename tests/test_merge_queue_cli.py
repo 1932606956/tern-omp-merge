@@ -780,6 +780,141 @@ class MergeQueueCliTests(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_diff_subcommand_range_dirty_tree_orphan_unicode_sensitive_and_truncation(self) -> None:
+        # Prepare commits on feat/agent-a: regular file, Chinese path, sensitive file, binary file
+        (self.agent_a_wt / "src").mkdir(parents=True, exist_ok=True)
+        (self.agent_a_wt / "src" / "normal.ts").write_text("export const a = 1;\nexport const b = 2;\n", encoding="utf-8")
+        (self.agent_a_wt / "目录").mkdir(parents=True, exist_ok=True)
+        (self.agent_a_wt / "目录" / "中文模块.cpp").write_text(
+            "// 第一行中文注释用于测试截断边界\n"
+            "int 计算核心数值() {\n"
+            "    // 第二行中文说明：确保按 UTF-8 字节安全截断不出现乱码\n"
+            "    return 1024;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (self.agent_a_wt / "core").mkdir(parents=True, exist_ok=True)
+        (self.agent_a_wt / "core" / "auth_guard.cpp").write_text("bool verify_auth() { return true; }\n", encoding="utf-8")
+        (self.agent_a_wt / "assets").mkdir(parents=True, exist_ok=True)
+        (self.agent_a_wt / "assets" / "blob.bin").write_bytes(b"\x00\x01\x02\x03\xff\xfe\xfd\x00PNG")
+        run_git(self.agent_a_wt, "add", "-A")
+        run_git(self.agent_a_wt, "commit", "-m", "feat: add multi-type files")
+
+        (self.agent_a_wt / "src" / "normal.ts").write_text(
+            "export const a = 1;\nexport const b = 2;\nexport const c = 3;\n",
+            encoding="utf-8",
+        )
+        run_git(self.agent_a_wt, "add", "src/normal.ts")
+        run_git(self.agent_a_wt, "commit", "-m", "feat: update normal.ts")
+        agent_head = run_git(self.agent_a_wt, "rev-parse", "HEAD")
+
+        # Advance main independently to verify three-dot (<base>...<head>) excludes main-only changes
+        (self.main_wt / "main_only.txt").write_text("only on main\n", encoding="utf-8")
+        run_git(self.main_wt, "add", "main_only.txt")
+        run_git(self.main_wt, "commit", "-m", "chore: advance main")
+        main_head = run_git(self.main_wt, "rev-parse", "HEAD")
+
+        # Make working trees dirty (staged + unstaged + untracked) — diff must ignore all of them!
+        (self.main_wt / "app.cpp").write_text("int main() { return 999; }\n", encoding="utf-8")
+        (self.main_wt / "dirty_staged.txt").write_text("staged dirty\n", encoding="utf-8")
+        run_git(self.main_wt, "add", "dirty_staged.txt")
+        (self.main_wt / "dirty_untracked.txt").write_text("untracked dirty\n", encoding="utf-8")
+        (self.agent_a_wt / "agent_dirty.txt").write_text("dirty on dev\n", encoding="utf-8")
+
+        # 1) Uninitialized queue uses DEFAULT_BLOCKED_GLOBS, ignores dirty working tree, returns locked JSON schema
+        d1 = run_cli(self.main_wt, "diff", f"--base={main_head}", f"--head={agent_head}")
+        self.assertTrue(d1["ok"])
+        self.assertEqual(d1["base_sha"], main_head)
+        self.assertEqual(d1["head_sha"], agent_head)
+        self.assertEqual(d1["short_range"], f"{main_head[:7]}...{agent_head[:7]}")
+        self.assertEqual(d1["total_files"], 4)
+        self.assertEqual(len(d1["commits"]), 2)
+        self.assertEqual(d1["commits"][0]["subject"], "feat: update normal.ts")
+        self.assertEqual(d1["commits"][0]["short_sha"], agent_head[:7])
+
+        paths_returned = [f["path"] for f in d1["files"]]
+        self.assertEqual(paths_returned, sorted(paths_returned))
+        self.assertEqual(
+            paths_returned,
+            sorted(["assets/blob.bin", "core/auth_guard.cpp", "src/normal.ts", "目录/中文模块.cpp"]),
+        )
+        for dirty_name in ("app.cpp", "dirty_staged.txt", "dirty_untracked.txt", "agent_dirty.txt", "main_only.txt"):
+            self.assertNotIn(dirty_name, paths_returned)
+
+        by_path = {f["path"]: f for f in d1["files"]}
+        self.assertTrue(by_path["core/auth_guard.cpp"]["sensitive"])
+        self.assertFalse(by_path["src/normal.ts"]["sensitive"])
+        self.assertTrue(by_path["assets/blob.bin"]["binary"])
+        self.assertEqual(by_path["assets/blob.bin"]["added"], 0)
+        self.assertEqual(by_path["assets/blob.bin"]["deleted"], 0)
+        self.assertEqual(by_path["src/normal.ts"]["status"], "A")
+        self.assertEqual(by_path["src/normal.ts"]["added"], 3)
+        self.assertEqual(by_path["src/normal.ts"]["deleted"], 0)
+        self.assertEqual(d1["selected_file"], paths_returned[0])
+        self.assertFalse(d1["truncated"])
+
+        # 2) Explicit Chinese --file selection + UTF-8 safe truncation via --max-bytes
+        d_cn = run_cli(
+            self.main_wt,
+            "diff",
+            f"--base={main_head}",
+            f"--head={agent_head}",
+            "--file=目录/中文模块.cpp",
+            "--context=1",
+        )
+        self.assertEqual(d_cn["selected_file"], "目录/中文模块.cpp")
+        self.assertFalse(d_cn["truncated"])
+        self.assertIn("计算核心数值", d_cn["patch"])
+        self.assertIn("diff --git", d_cn["patch"])
+
+        d_trunc = run_cli(
+            self.main_wt,
+            "diff",
+            f"--base={main_head}",
+            f"--head={agent_head}",
+            "--file=目录/中文模块.cpp",
+            "--max-bytes=115",
+        )
+        self.assertTrue(d_trunc["truncated"])
+        self.assertLessEqual(len(d_trunc["patch"].encode("utf-8")), 115)
+        self.assertNotIn("\ufffd", d_trunc["patch"])
+        self.assertTrue(d_trunc["patch"].startswith("diff --git"))
+
+        # 3) Initialized queue honors custom meta.blocked_globs
+        run_cli(self.main_wt, "init", "--blocked-globs=*normal*")
+        d_cfg = run_cli(self.main_wt, "diff", f"--base={main_head}", f"--head={agent_head}")
+        by_path_cfg = {f["path"]: f for f in d_cfg["files"]}
+        self.assertTrue(by_path_cfg["src/normal.ts"]["sensitive"])
+        self.assertFalse(by_path_cfg["core/auth_guard.cpp"]["sensitive"])
+
+        # 4) Orphan branch (--base="") uses EMPTY_TREE_OID; disjoint base+head falls back to two-dot
+        orphan_wt = Path(self._tmp.name) / "app_core-orphan"
+        run_git(self.main_wt, "worktree", "add", "--orphan", "-b", "orphan/demo", str(orphan_wt))
+        (orphan_wt / "orphan_file.txt").write_text("hello orphan\nline2\n", encoding="utf-8")
+        run_git(orphan_wt, "add", "orphan_file.txt")
+        run_git(orphan_wt, "commit", "-m", "init orphan root")
+        orphan_head = run_git(orphan_wt, "rev-parse", "HEAD")
+
+        d_orphan = run_cli(self.main_wt, "diff", "--base=", f"--head={orphan_head}")
+        self.assertTrue(d_orphan["ok"])
+        self.assertEqual(d_orphan["base_sha"], "")
+        self.assertEqual(d_orphan["head_sha"], orphan_head)
+        self.assertEqual(d_orphan["short_range"], orphan_head[:7])
+        self.assertEqual(d_orphan["total_files"], 1)
+        self.assertEqual(d_orphan["selected_file"], "orphan_file.txt")
+        self.assertIn("+hello orphan", d_orphan["patch"])
+        self.assertEqual(len(d_orphan["commits"]), 1)
+        self.assertEqual(d_orphan["commits"][0]["subject"], "init orphan root")
+
+        # Disjoint histories (main_head vs orphan_head): three-dot fails -> fallback to two-dot
+        d_disjoint = run_cli(self.main_wt, "diff", f"--base={main_head}", f"--head={orphan_head}")
+        self.assertTrue(d_disjoint["ok"])
+        self.assertEqual(d_disjoint["short_range"], f"{main_head[:7]}..{orphan_head[:7]}")
+        self.assertGreaterEqual(d_disjoint["total_files"], 1)
+
+        # Clean up dirty files on main so tearDown stays tidy
+        run_git(self.main_wt, "reset", "--hard", "HEAD")
+
 
 if __name__ == "__main__":
     unittest.main()
