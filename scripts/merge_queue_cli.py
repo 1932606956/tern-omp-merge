@@ -490,13 +490,22 @@ def check_merge_conflict(cwd: str, target_ref: str, head_sha: str) -> tuple[str,
 
 def compute_changed_files(cwd: str, target_ref: str, head_sha: str) -> tuple[str, list[str]]:
     mb_res = run_git(cwd, ["merge-base", target_ref, head_sha])
+    if mb_res.returncode not in (0, 1):
+        raise RuntimeError(mb_res.stderr.strip() or "无法确定合入基线。")
     base_sha = mb_res.stdout.strip() if mb_res.returncode == 0 else ""
-    if base_sha:
-        df_res = run_git(cwd, ["diff", "--name-only", f"{base_sha}..{head_sha}"])
-    else:
-        df_res = run_git(cwd, ["diff", "--name-only", EMPTY_TREE_OID, head_sha])
-    files = [ln.strip().replace("\\", "/") for ln in df_res.stdout.splitlines() if ln.strip()] if df_res.returncode == 0 else []
-    return base_sha, files
+    # Include both ends of a rename; Git's quoted paths are not policy keys.
+    diff = run_git(cwd, ["diff", "--name-only", "--no-renames", "-z", base_sha or EMPTY_TREE_OID, head_sha, "--"])
+    if diff.returncode != 0:
+        raise RuntimeError(diff.stderr.strip() or "无法校验合入文件列表。")
+    return base_sha, [p.replace("\\", "/") for p in diff.stdout.split("\0") if p]
+
+
+def assert_board_untouched(files: list[str], todo_file: str) -> None:
+    board = _norm_rel_path(os.path.normpath(todo_file)).lower()
+    for file in files:
+        name = _norm_rel_path(file).lower()
+        if name == board or name.startswith(board + "/") or board.startswith(name + "/"):
+            raise RuntimeError(f"开发分支严禁修改或提交看板文件 {todo_file}，请移除该文件改动后重试。")
 
 
 def assert_main_branch(toplevel: str, meta: dict[str, Any], action_desc: str) -> tuple[str, str, bool]:
@@ -827,21 +836,12 @@ def sync_todo_task_on_mr_change(
     note: str = "",
 ) -> int | None:
     """阶段一：在同一个 SQLite 写事务内同步更新关联的 todo_tasks.status 并置 board_dirty=1。"""
-    req_row = conn.execute(
-        "SELECT todo_task_id FROM merge_requests WHERE id = ?",
+    task_row = conn.execute(
+        "SELECT t.* FROM merge_requests mr JOIN todo_tasks t ON t.id = mr.todo_task_id "
+        "WHERE mr.id = ? AND t.assigned_branch = mr.source_branch "
+        "AND (t.merge_request_id = mr.id OR t.merge_request_id IS NULL)",
         (req_id,),
     ).fetchone()
-    task_row = None
-    if req_row and req_row["todo_task_id"] is not None:
-        task_row = conn.execute(
-            "SELECT * FROM todo_tasks WHERE id = ?",
-            (int(req_row["todo_task_id"]),),
-        ).fetchone()
-    if task_row is None:
-        task_row = conn.execute(
-            "SELECT * FROM todo_tasks WHERE merge_request_id = ? ORDER BY id DESC LIMIT 1",
-            (req_id,),
-        ).fetchone()
     if task_row is None:
         return None
 
@@ -1252,12 +1252,7 @@ def cmd_submit(args: argparse.Namespace) -> dict[str, Any]:
             raise RuntimeError(f"分支 {branch} ({head_sha[:7]}) 相比 {target_branch} 没有新提交。")
 
         base_sha, changed_files = compute_changed_files(paths["toplevel"], target_branch, head_sha)
-        todo_file_norm = _norm_rel_path(meta["todo_file"]).lower()
-        for cf in changed_files:
-            if _norm_rel_path(cf).lower() == todo_file_norm:
-                raise RuntimeError(
-                    f"开发分支严禁修改或提交看板文件 {meta['todo_file']}（所有看板状态由主分支单写维护），请移除该文件改动后再提单。"
-                )
+        assert_board_untouched(changed_files, meta["todo_file"])
 
         conflict_status, conflicted_files = check_merge_conflict(paths["toplevel"], target_branch, head_sha)
         sensitive_hits = match_sensitive_files(changed_files, meta["blocked_globs"])
@@ -1324,8 +1319,8 @@ def cmd_submit(args: argparse.Namespace) -> dict[str, Any]:
         linked_task_id: int | None = int(active_task["id"]) if active_task else None
         if linked_task_id is None and inherited_task_id is not None:
             inh_row = conn.execute(
-                "SELECT id, status FROM todo_tasks WHERE id = ? AND status NOT IN ('DONE', 'CANCELLED', 'REJECTED')",
-                (inherited_task_id,),
+                "SELECT id FROM todo_tasks WHERE id = ? AND assigned_branch = ? AND status IN ('BLOCKED', 'IN_REVIEW')",
+                (inherited_task_id, branch),
             ).fetchone()
             if inh_row:
                 linked_task_id = int(inh_row["id"])
@@ -1624,6 +1619,10 @@ def cmd_begin_merge(args: argparse.Namespace) -> dict[str, Any]:
             raise RuntimeError(f"未找到单据 #{args.id}")
         if row["status"] != "APPROVED":
             raise RuntimeError(f"单据 #{args.id} 状态为 {row['status']}，须先通过审校 (APPROVED) 才能合入。")
+        if row["target_branch"] != branch:
+            raise RuntimeError("单据目标分支已变化，请重新提单。")
+        _, files = compute_changed_files(paths["toplevel"], main_head_sha, row["head_sha"])
+        assert_board_untouched(files, meta["todo_file"])
 
         ts = now_ms()
         conn.execute(
@@ -1642,14 +1641,14 @@ def cmd_begin_merge(args: argparse.Namespace) -> dict[str, Any]:
     merge_ok = False
     merge_err = ""
     if strategy in ("ff-first", "ff-only"):
-        ff_res = run_git(paths["toplevel"], ["merge", "--ff-only", head_sha], timeout=30.0)
+        ff_res = run_git(paths["toplevel"], ["merge", "--no-overwrite-ignore", "--ff-only", head_sha], timeout=30.0)
         if ff_res.returncode == 0:
             merge_ok = True
         elif strategy == "ff-only":
             merge_err = ff_res.stderr.strip() or ff_res.stdout.strip()
     if not merge_ok and strategy in ("ff-first", "no-ff"):
         msg = f"Merge branch '{source_branch}' ({head_sha[:7]}) via omp-merge #{args.id}"
-        noff_res = run_git(paths["toplevel"], ["merge", "--no-ff", "-m", msg, head_sha], timeout=30.0)
+        noff_res = run_git(paths["toplevel"], ["merge", "--no-overwrite-ignore", "--no-ff", "-m", msg, head_sha], timeout=30.0)
         if noff_res.returncode == 0:
             merge_ok = True
         else:
@@ -1806,6 +1805,8 @@ def cmd_human_gate(args: argparse.Namespace, action: str) -> dict[str, Any]:
         old_st = row["status"]
         ts = now_ms()
         note = (getattr(args, "note", "") or "").strip()
+        if args.expected_head is not None and args.expected_head != row["head_sha"]:
+            raise RuntimeError(f"单据 #{args.id} 的提交已变化，请刷新并重新审查。")
 
         if action == "approve":
             if old_st in TERMINAL_STATUSES:
@@ -1924,6 +1925,7 @@ def cmd_rework(args: argparse.Namespace) -> dict[str, Any]:
 
         head_sha = wt.get("head_sha") or current_branch_and_head(wt["path"])[1]
         base_sha, changed_files = compute_changed_files(paths["toplevel"], meta["target_branch"], head_sha)
+        assert_board_untouched(changed_files, meta["todo_file"])
         sensitive_hits = match_sensitive_files(changed_files, meta["blocked_globs"])
 
         conn.execute("BEGIN IMMEDIATE")
@@ -1944,14 +1946,15 @@ def cmd_rework(args: argparse.Namespace) -> dict[str, Any]:
             prev_round = int(existing["round"] or 1)
             max_rounds = int(existing["max_rounds"] or meta["max_rounds"])
             round_num = prev_round + 1 if (existing["status"] == "CHANGES_REQUESTED" and existing["head_sha"] != head_sha) else prev_round
-            if sensitive_hits and not existing["human_override"]:
+            override = int(existing["head_sha"] == head_sha and existing["human_override"])
+            if sensitive_hits and not override:
                 next_st = "BLOCKED_HUMAN"
                 final_fb = f"[命中敏感路径保护 ({', '.join(sensitive_hits[:5])})，转人工介入] {fb}"
             elif round_num > max_rounds:
                 next_st = "BLOCKED_HUMAN"
                 final_fb = f"[已达最大打回轮次 {round_num}/{max_rounds}，转人工介入] {fb}"
             conn.execute(
-                "UPDATE merge_requests SET status = ?, head_sha = ?, base_sha = ?, round = ?, "
+                "UPDATE merge_requests SET status = ?, head_sha = ?, base_sha = ?, round = ?, human_override = ?, "
                 "changed_files_json = ?, sensitive_hits_json = ?, review_feedback = ?, "
                 "claimed_by_pid = NULL, updated_at = ? WHERE id = ?",
                 (
@@ -1959,6 +1962,7 @@ def cmd_rework(args: argparse.Namespace) -> dict[str, Any]:
                     head_sha,
                     base_sha,
                     round_num,
+                    override,
                     json.dumps(changed_files, ensure_ascii=False),
                     json.dumps(sensitive_hits, ensure_ascii=False),
                     final_fb,
@@ -2385,6 +2389,7 @@ def _add_common_flags(sp: argparse.ArgumentParser) -> None:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="OMP + Tern Merge Queue SQLite WAL CLI")
     p.add_argument("--cwd", default=".", help="Git 工作树目录")
+    p.add_argument("--expected-common-dir", help="拒绝向其他仓库写入面板操作")
     p.add_argument("--json", action="store_true", help="输出 JSON")
 
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -2454,6 +2459,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp_req.add_argument("--id", type=int, required=True)
     sp_req.add_argument("--note", default="")
 
+    for gate in (sp_app, sp_rej, sp_req):
+        gate.add_argument("--expected-head", help="仅操作当前看到的提交 SHA")
+
     sp_rework = sub.add_parser("rework", help="主分支向指定开发分支主动下发返工单")
     _add_common_flags(sp_rework)
     sp_rework.add_argument("--branch", required=True)
@@ -2513,6 +2521,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common_flags(sp_t_assign)
     sp_t_assign.add_argument("--id", type=int, default=None)
     sp_t_assign.add_argument("--card-line", type=int, default=None)
+    sp_t_assign.add_argument("--card-fingerprint", help="手填待做卡在列表中的内容指纹")
     sp_t_assign.add_argument("--branch", required=True)
     sp_t_assign.add_argument("--note", default="")
 
@@ -2553,6 +2562,10 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
+        if args.expected_common_dir is not None:
+            current = resolve_repo_paths(args.cwd)["common_dir"]
+            if os.path.normcase(current) != os.path.normcase(norm_path(args.expected_common_dir)):
+                raise RuntimeError("工作树所属仓库已变化，请刷新队列后重试。")
         if args.cmd == "status":
             res = cmd_status(args)
         elif args.cmd == "init":
@@ -2606,6 +2619,7 @@ def main(argv: list[str] | None = None) -> int:
                     args.cwd,
                     task_id=args.id,
                     card_line=args.card_line,
+                    card_fingerprint=args.card_fingerprint,
                     branch=args.branch,
                     note=args.note,
                 )

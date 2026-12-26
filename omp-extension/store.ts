@@ -648,18 +648,23 @@ function syncPolicyFile(policyPath: string, meta: QueueMeta): void {
 
 export function computeChangedFiles(cwd: string, targetRef: string, headSha: string): { baseSha: string; files: string[] } {
 	const mb = runGit(cwd, ["merge-base", targetRef, headSha]);
+	if (mb.status !== 0 && mb.status !== 1) throw new Error(mb.stderr.trim() || "无法确定合入基线。");
 	const baseSha = mb.status === 0 ? mb.stdout.trim() : "";
-	const df = baseSha
-		? runGit(cwd, ["diff", "--name-only", `${baseSha}..${headSha}`])
-		: runGit(cwd, ["diff", "--name-only", EMPTY_TREE_OID, headSha]);
-	const files =
-		df.status === 0
-			? df.stdout
-					.split(/\r?\n/)
-					.map(s => s.trim().replace(/\\/g, "/"))
-					.filter(Boolean)
-			: [];
+	// Include both ends of a rename; Git's quoted paths are not policy keys.
+	const df = runGit(cwd, ["diff", "--name-only", "--no-renames", "-z", baseSha || EMPTY_TREE_OID, headSha, "--"]);
+	if (df.status !== 0) throw new Error(df.stderr.trim() || "无法校验合入文件列表。");
+	const files = df.stdout.split("\0").filter(Boolean).map(s => s.replace(/\\/g, "/"));
 	return { baseSha, files };
+}
+
+function assertBoardUntouched(files: string[], todoFile: string): void {
+	const board = normRelPath(path.normalize(todoFile)).toLowerCase();
+	for (const file of files) {
+		const name = normRelPath(file).toLowerCase();
+		if (name === board || name.startsWith(`${board}/`) || board.startsWith(`${name}/`)) {
+			throw new Error(`开发分支严禁修改或提交看板文件 ${todoFile}，请移除该文件改动后重试。`);
+		}
+	}
 }
 
 const TODO_SCHEMA_MIGRATION_SQL = `
@@ -955,14 +960,11 @@ export function syncTodoTaskOnMrChange(
 	_roundNum = 1,
 	note = "",
 ): number | null {
-	const reqRow = db.query("SELECT todo_task_id FROM merge_requests WHERE id = ?").get(reqId) as { todo_task_id: number | null } | null;
-	let taskRow: any = null;
-	if (reqRow && reqRow.todo_task_id !== null && reqRow.todo_task_id !== undefined) {
-		taskRow = db.query("SELECT * FROM todo_tasks WHERE id = ?").get(Number(reqRow.todo_task_id));
-	}
-	if (!taskRow) {
-		taskRow = db.query("SELECT * FROM todo_tasks WHERE merge_request_id = ? ORDER BY id DESC LIMIT 1").get(reqId);
-	}
+	const taskRow = db.query(
+		"SELECT t.* FROM merge_requests mr JOIN todo_tasks t ON t.id = mr.todo_task_id " +
+		"WHERE mr.id = ? AND t.assigned_branch = mr.source_branch " +
+		"AND (t.merge_request_id = mr.id OR t.merge_request_id IS NULL)",
+	).get(reqId) as TodoTaskRecord | null;
 	if (!taskRow) return null;
 
 	const curTaskStatus = String(taskRow.status);
@@ -1075,7 +1077,7 @@ export function todoAdd(cwd: string, title: string, body = "", branch = "", assi
 
 export function todoAssign(
 	cwd: string,
-	opts: { id?: number; cardLine?: number; branch: string; note?: string },
+	opts: { id?: number; cardLine?: number; cardFingerprint?: string; branch: string; note?: string },
 ): TodoAssignResult {
 	const args = ["todo", "assign"];
 	if (opts.id !== undefined && Number.isFinite(opts.id) && opts.id > 0) {
@@ -1083,6 +1085,7 @@ export function todoAssign(
 	}
 	if (opts.cardLine !== undefined && Number.isFinite(opts.cardLine) && opts.cardLine > 0) {
 		args.push(`--card-line=${Math.trunc(opts.cardLine)}`);
+		if (opts.cardFingerprint) args.push(`--card-fingerprint=${opts.cardFingerprint}`);
 	}
 	args.push(`--branch=${opts.branch}`);
 	if (opts.note) args.push(`--note=${opts.note}`);
@@ -1773,14 +1776,7 @@ export function submitMergeRequest(
 		}
 
 		const { baseSha, files: changedFiles } = computeChangedFiles(paths.toplevel, meta.target_branch, headSha);
-		const todoFileNorm = normRelPath(meta.todo_file).toLowerCase();
-		for (const cf of changedFiles) {
-			if (normRelPath(cf).toLowerCase() === todoFileNorm) {
-				throw new Error(
-					`开发分支严禁修改或提交看板文件 ${meta.todo_file}（所有看板状态由主分支单写维护），请移除该文件改动后再提单。`,
-				);
-			}
-		}
+		assertBoardUntouched(changedFiles, meta.todo_file);
 
 		const conflict = checkMergeConflict(paths.toplevel, meta.target_branch, headSha);
 		const sensitiveHits = matchSensitiveFiles(changedFiles, meta.blocked_globs);
@@ -1819,8 +1815,8 @@ export function submitMergeRequest(
 			let linkedTaskId: number | null = activeTask ? Number(activeTask.id) : null;
 			if (linkedTaskId === null && inheritedTaskId !== null) {
 				const inhRow = db
-					.query("SELECT id FROM todo_tasks WHERE id = ? AND status NOT IN ('DONE', 'CANCELLED', 'REJECTED')")
-					.get(inheritedTaskId) as { id: number } | null;
+					.query("SELECT id FROM todo_tasks WHERE id = ? AND assigned_branch = ? AND status IN ('BLOCKED', 'IN_REVIEW')")
+					.get(inheritedTaskId, branch) as { id: number } | null;
 				if (inhRow) linkedTaskId = Number(inhRow.id);
 			}
 
@@ -2133,6 +2129,9 @@ export function executeLocalMerge(cwd: string, requestId: number): {
 				if (r.status !== "APPROVED") {
 					throw new Error(`单据 #${requestId} 状态为 ${r.status}，须先通过审校 (APPROVED) 才能合入。`);
 				}
+				if (r.target_branch !== branch) throw new Error("单据目标分支已变化，请重新提单。");
+				const { files } = computeChangedFiles(paths.toplevel, mainHeadSha, r.head_sha);
+				assertBoardUntouched(files, meta.todo_file);
 				db.query("UPDATE merge_requests SET status = 'MERGING', pre_merge_main_sha = ?, claimed_by_pid = ?, updated_at = ? WHERE id = ?").run(
 					mainHeadSha,
 					process.pid,
@@ -2151,13 +2150,13 @@ export function executeLocalMerge(cwd: string, requestId: number): {
 	let mergeErr = "";
 	const headSha = String(row.head_sha);
 	if (meta.merge_strategy === "ff-first" || meta.merge_strategy === "ff-only") {
-		const ff = runGit(paths.toplevel, ["merge", "--ff-only", headSha], 30_000);
+		const ff = runGit(paths.toplevel, ["merge", "--no-overwrite-ignore", "--ff-only", headSha], 30_000);
 		if (ff.status === 0) mergeOk = true;
 		else if (meta.merge_strategy === "ff-only") mergeErr = ff.stderr.trim() || ff.stdout.trim();
 	}
 	if (!mergeOk && (meta.merge_strategy === "ff-first" || meta.merge_strategy === "no-ff")) {
 		const msg = `Merge branch '${row.source_branch}' (${headSha.slice(0, 7)}) via omp-merge #${requestId}`;
-		const noff = runGit(paths.toplevel, ["merge", "--no-ff", "-m", msg, headSha], 30_000);
+		const noff = runGit(paths.toplevel, ["merge", "--no-overwrite-ignore", "--no-ff", "-m", msg, headSha], 30_000);
 		if (noff.status === 0) mergeOk = true;
 		else {
 			mergeErr = noff.stderr.trim() || noff.stdout.trim();
@@ -2503,6 +2502,7 @@ export function issueReworkOrder(
 		}
 		const headSha = wt.head_sha || currentBranchAndHead(wt.path).headSha;
 		const { baseSha, files: changedFiles } = computeChangedFiles(paths.toplevel, meta.target_branch, headSha);
+		assertBoardUntouched(changedFiles, meta.todo_file);
 		const sensitiveHits = matchSensitiveFiles(changedFiles, meta.blocked_globs);
 
 		out = withImmediateTx(db, () => {
@@ -2523,7 +2523,8 @@ export function issueReworkOrder(
 				const prevRound = Number(existing.round ?? 1);
 				const maxRounds = Number(existing.max_rounds ?? meta.max_rounds);
 				roundNum = existing.status === "CHANGES_REQUESTED" && existing.head_sha !== headSha ? prevRound + 1 : prevRound;
-				if (sensitiveHits.length > 0 && !existing.human_override) {
+				const override = existing.head_sha === headSha ? existing.human_override : 0;
+				if (sensitiveHits.length > 0 && !override) {
 					nextSt = "BLOCKED_HUMAN";
 					finalFb = `[命中敏感路径保护 (${sensitiveHits.slice(0, 5).join(", ")})，转人工介入] ${fb}`;
 				} else if (roundNum > maxRounds) {
@@ -2531,8 +2532,8 @@ export function issueReworkOrder(
 					finalFb = `[已达最大打回轮次 ${roundNum}/${maxRounds}，转人工介入] ${fb}`;
 				}
 				db.query(
-					"UPDATE merge_requests SET status = ?, head_sha = ?, base_sha = ?, round = ?, changed_files_json = ?, sensitive_hits_json = ?, review_feedback = ?, claimed_by_pid = NULL, updated_at = ? WHERE id = ?",
-				).run(nextSt, headSha, baseSha, roundNum, JSON.stringify(changedFiles), JSON.stringify(sensitiveHits), finalFb, ts, reqId);
+					"UPDATE merge_requests SET status = ?, head_sha = ?, base_sha = ?, round = ?, human_override = ?, changed_files_json = ?, sensitive_hits_json = ?, review_feedback = ?, claimed_by_pid = NULL, updated_at = ? WHERE id = ?",
+				).run(nextSt, headSha, baseSha, roundNum, override, JSON.stringify(changedFiles), JSON.stringify(sensitiveHits), finalFb, ts, reqId);
 				syncTodoTaskOnMrChange(db, reqId, nextSt, roundNum, finalFb);
 				logEvent(db, reqId, "main", "issue_rework", existing.status, nextSt, finalFb.slice(0, 240));
 			} else {

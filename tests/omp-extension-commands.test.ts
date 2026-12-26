@@ -644,9 +644,17 @@ describe("OMP extension commands and tools contracts", () => {
 		const cardLine = injected.split(/\r?\n/).findIndex(l => l.includes("手填待做卡片行号派发")) + 1;
 		expect(cardLine).toBeGreaterThan(0);
 
+		const listed = await h.tools.get("todo_list_board")!.execute("list", {}, undefined, undefined, main.ctx);
+		const { fingerprint } = listed.details.untracked_cards.find((c: any) => c.line_no === cardLine);
+		expect(listed.content[0].text).toContain(fingerprint);
+		const stale = await h.tools.get("todo_assign_existing")!.execute(
+			"stale", { card_line: cardLine, card_fingerprint: "stale", branch: "feat/b" }, undefined, undefined, main.ctx,
+		);
+		expect(stale.isError).toBe(true);
+		expect(stale.details.error).toContain("指纹");
 		const lineAssign = await h.tools.get("todo_assign_existing")!.execute(
 			"ta2",
-			{ card_line: cardLine, branch: "feat/b", note: "按行号派发" },
+			{ card_line: cardLine, card_fingerprint: fingerprint, branch: "feat/b", note: "按行号派发" },
 			undefined,
 			undefined,
 			main.ctx,
@@ -802,9 +810,11 @@ describe("OMP extension commands and tools contracts", () => {
 		const lineOf = (sub: string) => fs.readFileSync(todoPath, "utf-8").split(/\r?\n/).findIndex(l => l.includes(sub)) + 1;
 
 		// task_id=0 + card_line=N -> succeeds
+		const snapshot = await h.tools.get("todo_list_board")!.execute("list", {}, undefined, undefined, main.ctx);
+		const card = snapshot.details.untracked_cards[0];
 		const assignZeroId = await h.tools.get("todo_assign_existing")!.execute(
 			"ta-zero-id",
-			{ task_id: 0, card_line: lineOf("受限模式手填卡"), branch: "feat/a" },
+			{ task_id: 0, card_line: card.line_no, card_fingerprint: card.fingerprint, branch: "feat/a" },
 			undefined,
 			undefined,
 			main.ctx,

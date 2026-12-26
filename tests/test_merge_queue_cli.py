@@ -326,6 +326,10 @@ class MergeQueueCliTests(unittest.TestCase):
         self.assertFalse(bad["ok"])
         self.assertIn("TODO.md", bad["error"])
 
+        bad_rework = run_cli(self.main_wt, "rework", "--branch=feat/agent-a", "--feedback=check", expect_ok=False)
+        self.assertFalse(bad_rework["ok"])
+        self.assertIn("TODO.md", bad_rework["error"])
+
         # Reset dev branch and commit a clean code file, seed active todo_task
         run_git(self.agent_a_wt, "reset", "--hard", "HEAD~1")
         (self.agent_a_wt / "clean.cpp").write_text("int clean() { return 7; }\n", encoding="utf-8")
@@ -356,6 +360,52 @@ class MergeQueueCliTests(unittest.TestCase):
             self.assertEqual(row[0], req["id"])
         finally:
             conn.close()
+
+    def test_direct_merge_rechecks_configured_board_before_touching_main(self) -> None:
+        run_cli(self.main_wt, "init")
+        before = run_git(self.main_wt, "rev-parse", "HEAD")
+        (self.agent_a_wt / "board.md").write_text("branch content", encoding="utf-8")
+        run_git(self.agent_a_wt, "add", "board.md")
+        run_git(self.agent_a_wt, "commit", "-m", "branch board")
+        rid = str(run_cli(self.agent_a_wt, "submit")["request"]["id"])
+        run_cli(self.main_wt, "approve", "--id", rid, "--direct-merge")
+        run_cli(self.main_wt, "config", "--todo-file=board.md")
+        local = self.main_wt / "board.md"
+        local.write_text("local notes", encoding="utf-8")
+        denied = run_cli(self.main_wt, "begin-merge", "--id", rid, expect_ok=False)
+        self.assertFalse(denied["ok"])
+        self.assertIn("board.md", denied["error"])
+        self.assertEqual(local.read_text(encoding="utf-8"), "local notes")
+        self.assertEqual(run_git(self.main_wt, "rev-parse", "HEAD"), before)
+
+    def test_human_gate_rejects_stale_head_and_foreign_repository(self) -> None:
+        common = run_cli(self.main_wt, "init")["common_dir"]
+        protected = self.agent_a_wt / "security.txt"
+        protected.write_text("v1", encoding="utf-8")
+        run_git(self.agent_a_wt, "add", "security.txt")
+        run_git(self.agent_a_wt, "commit", "-m", "first")
+        old = run_cli(self.agent_a_wt, "submit")["request"]
+        rid = str(old["id"])
+        run_cli(self.main_wt, "approve", "--id", rid, "--expected-head", old["head_sha"])
+        protected.write_text("v2", encoding="utf-8")
+        run_git(self.agent_a_wt, "commit", "-am", "second")
+        new = run_cli(self.main_wt, "rework", "--branch=feat/agent-a", "--feedback=review")["request"]
+        self.assertEqual(new["id"], old["id"])
+        self.assertFalse(new["human_override"])
+        self.assertEqual(new["status"], "BLOCKED_HUMAN")
+        for action in ("approve", "reject", "requeue"):
+            flags = ["--direct-merge"] if action == "approve" else []
+            stale = run_cli(self.main_wt, action, "--id", rid, "--expected-head", old["head_sha"], *flags, expect_ok=False)
+            self.assertFalse(stale["ok"])
+            self.assertIn("提交已变化", stale["error"])
+        wrong = run_cli(self.main_wt, "--expected-common-dir", common + "-other", "pause", expect_ok=False)
+        self.assertFalse(wrong["ok"])
+        snapshot = run_cli(self.main_wt, "status")
+        self.assertFalse(snapshot["meta"]["paused"])
+        self.assertEqual(snapshot["requests"][0]["status"], "BLOCKED_HUMAN")
+        approved = run_cli(self.main_wt, "--expected-common-dir", common, "approve", "--id", rid,
+                           "--expected-head", new["head_sha"], "--direct-merge")
+        self.assertEqual(approved["request"]["status"], "APPROVED")
 
     def test_rework_subcommand_round_melt_boundary(self) -> None:
         run_cli(self.main_wt, "init", "--max-rounds", "3")

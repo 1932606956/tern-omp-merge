@@ -151,6 +151,26 @@ describe("cross-engine TS + Python TODO.md lifecycle", () => {
 		expect(st.eligible_worktrees.some(w => w.branch === "feat/a")).toBe(true);
 	});
 
+	test("reassignment revokes stale wakes and detaches the previous MR across engines", () => {
+		const { task } = todoAdd(mainDir, "handoff", "", "feat/a", true);
+		const pending = pollWakeAndPendingWork(devADir);
+		expect(pending.kind).toBe("task_assigned");
+		todoUnbind(mainDir, task.id, true);
+		unconsumeWakeSignals(devADir, pending.signalIds!);
+		expect(pollWakeAndPendingWork(devADir).shouldWake).toBe(false);
+		todoAssign(mainDir, { id: task.id, branch: "feat/a" });
+		commitFile(devADir, "a.txt", "first", "first pass");
+		const { request } = submitMergeRequest(devADir, "first", "");
+		todoUnbind(mainDir, task.id, true);
+		todoAssign(mainDir, { id: task.id, branch: "feat/b" });
+		humanGateOverride(mainDir, request.id, "reject", "old branch");
+		const current = todoStatus(mainDir).tasks[0]!;
+		expect(current.assigned_branch).toBe("feat/b");
+		expect(current.status).toBe("IN_PROGRESS");
+		expect(current.merge_request_id).toBeNull();
+		expect(pollWakeAndPendingWork(devBDir).prompt).toContain("handoff");
+	});
+
 	test("test_merged_flush_failure_is_nonfatal_and_recovers_via_poll", () => {
 		const added = todoAdd(mainDir, "测试非致命刷盘降级", "", "feat/a", true);
 		expect(added.task.id).toBe(1);

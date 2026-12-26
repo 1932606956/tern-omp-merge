@@ -225,7 +225,7 @@ echo 'export { default } from "<path-to-tern-omp-merge>/omp-extension/index.ts";
 | `merge_issue_rework` | 主分支 | 主动向指定并行开发分支下发结构化返工单 |
 | `todo_list_board` | 全分支只读 | 读取 `TODO.md` 待做卡片、托管任务及各开发工作树实时准入池与不可用原因 |
 | `todo_create_and_assign` | 仅主分支 | 单条或批量（`items[]`）写入 `TODO.md` 并可选一步统筹派发至多个合格开发分支 |
-| `todo_assign_existing` | 仅主分支 | 将 `TODO.md` 已有待做卡片（按 `task_id` 或 `card_line`）分配给合格空闲开发分支 |
+| `todo_assign_existing` | 仅主分支 | 将 `TODO.md` 已有待做卡片（已编号卡用 `task_id`；手填卡传 `card_line`，并将 `todo_list_board` 返回的 `fingerprint` 传入 `card_fingerprint`，位置或内容变化后请刷新）分配给合格空闲开发分支 |
 | `todo_sync_board` | 仅主分支 | 触发主分支 `TODO.md` 与 SQLite 双向校准同步 |
 | `todo_unbind` | 仅主分支 | 解绑看板任务（可选退回「待做」列或取消托管），释放开发工作树锁定 |
 

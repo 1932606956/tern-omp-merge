@@ -24,6 +24,7 @@ import {
 	syncTodoTaskOnMrChange,
 	todoAdd,
 	todoAssign,
+	todoStatus,
 	todoSync,
 	todoUnbind,
 	updateHeartbeat,
@@ -310,6 +311,21 @@ describe("store.ts P0 state machine hardening", () => {
 		git(devADir, "add", "-f", "todo.md");
 		git(devADir, "commit", "-qm", "touch todo.md");
 		expect(() => submitMergeRequest(devADir, "modified todo", "")).toThrow(/TODO\.md/i);
+		expect(() => issueReworkOrder(mainDir, "feat/a", "review")).toThrow(/TODO\.md/i);
+	});
+
+	test("direct merge refuses to replace a newly configured local board", () => {
+		initQueue(mainDir, "", "main");
+		const before = git(mainDir, "rev-parse", "HEAD");
+		commitFile(devADir, "board.md", "dev content", "dev board");
+		const { request } = submitMergeRequest(devADir, "board", "");
+		humanGateOverride(mainDir, request.id, "approve", "reviewed", true);
+		updateQueueConfig(mainDir, { todo_file: "board.md" });
+		const board = path.join(mainDir, "board.md");
+		fs.writeFileSync(board, "private note");
+		expect(() => executeLocalMerge(mainDir, request.id)).toThrow(/board\.md/);
+		expect(fs.readFileSync(board, "utf-8")).toBe("private note");
+		expect(git(mainDir, "rev-parse", "HEAD")).toBe(before);
 	});
 
 	test("issueReworkOrder fixes roundNum > max_rounds melt boundary and runs sensitive path precheck", () => {
@@ -347,6 +363,11 @@ describe("store.ts P0 state machine hardening", () => {
 		const rwSens = issueReworkOrder(mainDir, "feat/b", "review security");
 		expect(rwSens.request.status).toBe("BLOCKED_HUMAN");
 		expect(rwSens.request.sensitive_hits).toContain("security_policy.ts");
+		humanGateOverride(mainDir, rwSens.request.id, "approve", "first commit only");
+		commitFile(devBDir, "security_policy.ts", "export const p = 2;\n", "change security");
+		const changed = issueReworkOrder(mainDir, "feat/b", "review again").request;
+		expect(changed.status).toBe("BLOCKED_HUMAN");
+		expect(changed.human_override).toBe(false);
 	});
 
 	test("updateQueueConfig updates SQLite meta and syncs policy.json", () => {
@@ -755,8 +776,9 @@ describe("store.ts P0 state machine hardening", () => {
 
 		const lineOf = (sub: string) => fs.readFileSync(todoPath, "utf-8").split(/\r?\n/).findIndex(l => l.includes(sub)) + 1;
 
-		// 1) id=0 + cardLine=positive -> only --card-line passed, succeeds
-		const r1 = todoAssign(mainDir, { id: 0, cardLine: lineOf("Store手填卡"), branch: "feat/a" });
+		// 1) id=0 + a hand-written card from the current snapshot
+		const card = todoStatus(mainDir).untracked_cards[0]!;
+		const r1 = todoAssign(mainDir, { id: 0, cardLine: card.line_no, cardFingerprint: card.fingerprint, branch: "feat/a" });
 		expect(r1.ok).toBe(true);
 		expect(r1.task.title).toBe("Store手填卡");
 		todoUnbind(mainDir, r1.task.id, false, "free");

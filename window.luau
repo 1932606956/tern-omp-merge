@@ -331,6 +331,14 @@ local function handle_prompt_op(cx: WindowCx, url: string)
 		return
 	end
 
+	local function reply(tcx: WindowCx, payload: { [string]: any })
+		payload.kind = "prompt_result"
+		payload.op = op
+		payload.cwd = cwd
+		payload.common_dir = parse_query_param(url, "common_dir")
+		send_prompt_result(tcx, payload)
+	end
+
 	if op == "todo_add" then
 		cx:prompt({
 			placeholder = t("window.prompt_todo_add_ph"),
@@ -345,10 +353,7 @@ local function handle_prompt_op(cx: WindowCx, url: string)
 				tcx:toast("warning", t("window.toast_empty_input"))
 				return
 			end
-			send_prompt_result(tcx, {
-				kind = "prompt_result",
-				op = "todo_add",
-				cwd = cwd,
+			reply(tcx, {
 				title = title,
 			})
 		end)
@@ -405,12 +410,10 @@ local function handle_prompt_op(cx: WindowCx, url: string)
 					if not pcx or type(chosen) ~= "table" or type(chosen.branch) ~= "string" or chosen.branch == "" then
 						return
 					end
-					send_prompt_result(pcx, {
-						kind = "prompt_result",
-						op = "todo_assign",
-						cwd = cwd,
+					reply(pcx, {
 						id = id_num,
 						card_line = card_line_num,
+						card_fingerprint = parse_query_param(url, "card_fingerprint"),
 						branch = chosen.branch,
 					})
 				end)
@@ -444,10 +447,7 @@ local function handle_prompt_op(cx: WindowCx, url: string)
 			if not tcx or type(chosen) ~= "table" then
 				return
 			end
-			send_prompt_result(tcx, {
-				kind = "prompt_result",
-				op = "todo_unbind",
-				cwd = cwd,
+			reply(tcx, {
 				id = id_num,
 				requeue_board = (chosen.requeue_board == true),
 			})
@@ -481,11 +481,9 @@ local function handle_prompt_op(cx: WindowCx, url: string)
 			if not tcx or type(chosen) ~= "table" then
 				return
 			end
-			send_prompt_result(tcx, {
-				kind = "prompt_result",
-				op = "approve_pick",
-				cwd = cwd,
+			reply(tcx, {
 				id = id_num,
+				head = parse_query_param(url, "head"),
 				direct_merge = (chosen.direct_merge == true),
 			})
 		end)
@@ -503,11 +501,9 @@ local function handle_prompt_op(cx: WindowCx, url: string)
 			if not tcx or text == nil then
 				return
 			end
-			send_prompt_result(tcx, {
-				kind = "prompt_result",
-				op = "reject_note",
-				cwd = cwd,
+			reply(tcx, {
 				id = id_num,
+				head = parse_query_param(url, "head"),
 				note = trim(text),
 			})
 		end)
@@ -529,10 +525,7 @@ local function handle_prompt_op(cx: WindowCx, url: string)
 				tcx:toast("warning", t("window.toast_empty_input"))
 				return
 			end
-			send_prompt_result(tcx, {
-				kind = "prompt_result",
-				op = "rework_peer",
-				cwd = cwd,
+			reply(tcx, {
 				branch = branch,
 				feedback = feedback,
 			})
@@ -548,10 +541,7 @@ local function handle_prompt_op(cx: WindowCx, url: string)
 			if not tcx or text == nil then
 				return
 			end
-			send_prompt_result(tcx, {
-				kind = "prompt_result",
-				op = "config_verify",
-				cwd = cwd,
+			reply(tcx, {
 				verify_cmd = trim(text),
 			})
 		end)

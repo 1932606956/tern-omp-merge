@@ -255,6 +255,7 @@ class TodoBoardTests(unittest.TestCase):
             "assign",
             "--card-line",
             str(first_card["line_no"]),
+            "--card-fingerprint", first_card["fingerprint"],
             "--branch",
             "feat/a",
         )
@@ -783,6 +784,55 @@ class TodoBoardTests(unittest.TestCase):
         uni_md = (uni_main / "TODO.md").read_text(encoding="utf-8")
         self.assertIn(f"- [x] 中文目录任务 [T{u_tid} @feat/中文分支 #MR{u_mr}]", uni_md)
 
+    def test_stale_card_line_cannot_assign_a_different_task(self) -> None:
+        self._register_online_idle(self.agent_a_wt)
+        self._register_online_idle(self.agent_b_wt)
+        self.todo_path.write_text("## Todo\n- [ ] A\n- [ ] B\n- [ ] C\n\n## Doing\n", encoding="utf-8")
+        a, b, _ = run_cli(self.main_wt, "todo", "status")["untracked_cards"]
+        run_cli(self.main_wt, "todo", "assign", "--branch=feat/a", "--card-line", str(a["line_no"]),
+                "--card-fingerprint", a["fingerprint"])
+        before = self.todo_path.read_bytes()
+        for extra in ([], ["--card-fingerprint", b["fingerprint"]]):
+            result = run_cli(self.main_wt, "todo", "assign", "--branch=feat/b", "--card-line", str(b["line_no"]),
+                             *extra, expect_ok=False)
+            self.assertFalse(result["ok"])
+            self.assertIn("指纹", result["error"])
+            self.assertEqual(self.todo_path.read_bytes(), before)
+        self.assertEqual(run_cli(self.agent_b_wt, "consume-wakes", "--role=dev", "--branch=feat/b")["signals"], [])
+        current = run_cli(self.main_wt, "todo", "status")["untracked_cards"][0]
+        assigned = run_cli(self.main_wt, "todo", "assign", "--branch=feat/b", "--card-line", str(current["line_no"]),
+                           "--card-fingerprint", current["fingerprint"])
+        self.assertEqual(assigned["task"]["title"], "B")
+
+    def test_unbind_revokes_wake_and_old_mr_cannot_reject_reassigned_task(self) -> None:
+        self._register_online_idle(self.agent_a_wt)
+        self._register_online_idle(self.agent_b_wt)
+        tid = str(run_cli(self.main_wt, "todo", "add", "--title=change", "--branch=feat/a", "--assign")["task"]["id"])
+        run_cli(self.main_wt, "todo", "unbind", "--id", tid, "--requeue-board")
+        self.assertEqual(run_cli(self.agent_a_wt, "consume-wakes", "--role=dev", "--branch=feat/a")["signals"], [])
+        run_cli(self.main_wt, "todo", "assign", "--id", tid, "--branch=feat/a")
+        mr = run_cli(self.main_wt, "rework", "--branch=feat/a", "--feedback=review")["request"]
+        self.assertEqual(mr["todo_task_id"], int(tid))
+        run_cli(self.main_wt, "todo", "unbind", "--id", tid, "--requeue-board")
+        run_cli(self.main_wt, "todo", "assign", "--id", tid, "--branch=feat/b")
+        old = run_cli(self.main_wt, "reject", "--id", str(mr["id"]))["request"]
+        self.assertIsNone(old["todo_task_id"])
+        task = run_cli(self.main_wt, "todo", "status")["tasks"][0]
+        self.assertEqual((task["status"], task["assigned_branch"], task["merge_request_id"]), ("IN_PROGRESS", "feat/b", None))
+
+    def test_manual_completion_wins_over_pending_mr_flush(self) -> None:
+        self._register_online_idle(self.agent_a_wt)
+        tid = run_cli(self.main_wt, "todo", "add", "--title=done", "--branch=feat/a", "--assign")["task"]["id"]
+        run_git(self.agent_a_wt, "commit", "--allow-empty", "-m", "task ready")
+        run_cli(self.agent_a_wt, "submit")
+        checked = self.todo_path.read_bytes().replace(b"[ ]", b"[x]")
+        self.todo_path.write_bytes(checked)
+        result = run_cli(self.main_wt, "todo", "sync")
+        self.assertEqual(result["sync"]["human_done"], [tid])
+        self.assertEqual(result["tasks"][0]["status"], "DONE")
+        self.assertFalse(result["tasks"][0]["board_dirty"])
+        self.assertEqual(self.todo_path.read_bytes(), checked)
+
     def test_assign_defensive_id_and_card_line_combinations(self) -> None:
         self._register_online_idle(self.agent_a_wt)
         self._register_online_idle(self.agent_b_wt)
@@ -807,12 +857,14 @@ class TodoBoardTests(unittest.TestCase):
 
         # 1) task_id=0 + card_line=N -> ignores task_id=0 and assigns untracked hand-written card
         ln_a = line_of("手填卡片甲")
+        card_a = run_cli(self.main_wt, "todo", "status")["untracked_cards"][0]
         res_zero_id = run_cli(
             self.main_wt,
             "todo",
             "assign",
             "--id=0",
             f"--card-line={ln_a}",
+            "--card-fingerprint", card_a["fingerprint"],
             "--branch=feat/a",
         )
         self.assertTrue(res_zero_id["ok"])

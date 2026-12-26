@@ -854,6 +854,17 @@ def cmd_todo_status(cwd: str) -> dict[str, Any]:
         conn.close()
 
 
+def _revoke_assignment(conn: sqlite3.Connection, task: sqlite3.Row) -> None:
+    # Eligibility permits only one active assignment per branch. Delete its wake
+    # even if just consumed: an asynchronous send failure must not re-arm it.
+    if task["status"] in ACTIVE_TASK_STATUSES and task["assigned_branch"]:
+        conn.execute(
+            "DELETE FROM wake_signals WHERE id = (SELECT id FROM wake_signals "
+            "WHERE target_role = 'dev' AND target_branch = ? AND kind = 'task_assigned' ORDER BY id DESC LIMIT 1)",
+            (task["assigned_branch"],),
+        )
+
+
 def _reconcile_board_with_db(
     conn: sqlite3.Connection,
     todo_path: Path,
@@ -922,7 +933,7 @@ def _reconcile_board_with_db(
                 continue
 
             # Human manually checked [x] or dragged card into done column while SQLite task is not DONE
-            if (card["checked"] or card["column_role"] == "done") and t_status != "DONE" and dirty == 0:
+            if (card["checked"] or card["column_role"] == "done") and t_status != "DONE":
                 db_updates.append(
                     (
                         "UPDATE todo_tasks SET status = 'DONE', board_dirty = 0, updated_at = ?, completed_at = ? WHERE id = ?",
@@ -983,6 +994,11 @@ def _reconcile_board_with_db(
         return cur_text
 
     _atomic_update_board(todo_path, _transform)
+    if human_done or human_deleted:
+        detached = set(human_done + human_deleted)
+        for task in task_rows:
+            if task["id"] in detached:
+                _revoke_assignment(conn, task)
     for sql, params in db_updates:
         conn.execute(sql, params)
     for ev in db_events:
@@ -1148,6 +1164,7 @@ def cmd_todo_assign(
     card_line: int | None,
     branch: str,
     note: str = "",
+    card_fingerprint: str | None = None,
 ) -> dict[str, Any]:
     target_branch = (branch or "").strip()
     if not target_branch:
@@ -1207,8 +1224,8 @@ def cmd_todo_assign(
                             f"但第 {norm_card_line} 行卡片属于 [T{card_for_line['task_id']}]，两者指向不一致。"
                         )
                     effective_tid = norm_task_id
-                elif card_for_line["task_id"] is not None:
-                    effective_tid = int(card_for_line["task_id"])
+                elif not card_fingerprint or card_for_line["task_id"] is not None or card_for_line["fingerprint"] != card_fingerprint:
+                    raise RuntimeError(f"第 {norm_card_line} 行手填卡指纹缺失或不一致，请刷新看板后按最新行号与指纹派发。")
 
             if effective_tid is not None:
                 row = conn.execute("SELECT * FROM todo_tasks WHERE id = ?", (effective_tid,)).fetchone()
@@ -1219,6 +1236,8 @@ def cmd_todo_assign(
                 matched_card = next((c for c in parsed["cards"] if c["task_id"] == effective_tid), None)
                 if matched_card is None:
                     raise RuntimeError(f"在 {meta['todo_file']} 中未找到任务 [T{effective_tid}] 对应的卡片。")
+                if matched_card["checked"] or matched_card["column_role"] != "todo":
+                    raise RuntimeError(f"任务 [T{effective_tid}] 已完成或不在待做列，请先同步看板。")
                 title = matched_card["title"]
                 body = matched_card["body"]
                 conn.execute(
@@ -1237,8 +1256,9 @@ def cmd_todo_assign(
                         tag=tag,
                         custom_columns=custom_columns,
                     )
-                    if found is None:
-                        raise RuntimeError(f"任务 [T{effective_tid}] 在重写期间已从看板消失。")
+                    if (not found or found["checked"] or found["column_role"] != "todo"
+                            or found["fingerprint"] != matched_card["fingerprint"]):
+                        raise RuntimeError(f"任务 [T{effective_tid}] 在派发期间发生变更，请刷新看板。")
                     return updated_text
 
                 _atomic_update_board(todo_path, _transform_existing)
@@ -1257,32 +1277,19 @@ def cmd_todo_assign(
                 )
                 tid = int(cur.lastrowid)
                 tag = format_card_tag(tid, "IN_PROGRESS", target_branch)
-                target_fp = fp
-                target_ln = int(norm_card_line)  # type: ignore[arg-type]
 
                 def _transform_untracked(orig_text: str, _existed: bool) -> str:
-                    # Prefer matching by exact line_no if fingerprint still matches, else fallback to fingerprint
-                    p_cur = parse_todo_markdown(orig_text, custom_columns)
-                    chosen_ln: int | None = None
-                    for c in p_cur["cards"]:
-                        if c["line_no"] == target_ln and c["task_id"] is None and c["fingerprint"] == target_fp:
-                            chosen_ln = c["line_no"]
-                            break
-                    if chosen_ln is None:
-                        for c in p_cur["cards"]:
-                            if c["column_role"] == "todo" and c["task_id"] is None and c["fingerprint"] == target_fp:
-                                chosen_ln = c["line_no"]
-                                break
-                    if chosen_ln is None:
-                        raise RuntimeError(f"第 {target_ln} 行卡片已变更或被移除，无法派发。")
-                    updated_text, _ = _update_or_move_card(
+                    updated_text, found = _update_or_move_card(
                         orig_text,
-                        line_no=chosen_ln,
+                        line_no=norm_card_line,
                         target_role="in_progress",
                         checked=False,
                         tag=tag,
                         custom_columns=custom_columns,
                     )
+                    if (not found or found["checked"] or found["column_role"] != "todo"
+                            or found["task_id"] is not None or found["fingerprint"] != card_fingerprint):
+                        raise RuntimeError(f"第 {norm_card_line} 行卡片已变更或被移除，无法派发。")
                     return updated_text
 
                 _atomic_update_board(todo_path, _transform_untracked)
@@ -1336,18 +1343,20 @@ def cmd_todo_unbind(
                 raise RuntimeError(f"任务 [T{task_id}] 已处于终态 {old_st}，无需解绑。")
 
             ts = mq.now_ms()
+            _revoke_assignment(conn, row)
+            conn.execute("UPDATE merge_requests SET todo_task_id = NULL WHERE todo_task_id = ?", (task_id,))
             if requeue_board:
                 new_st = "PENDING"
                 conn.execute(
                     "UPDATE todo_tasks SET status = 'PENDING', assigned_branch = '', assigned_worktree = '', "
-                    "merge_request_id = NULL, note = ?, board_dirty = 0, updated_at = ? WHERE id = ?",
+                    "merge_request_id = NULL, note = ?, board_dirty = 0, completed_at = 0, updated_at = ? WHERE id = ?",
                     (clean_note or str(row["note"] or ""), ts, task_id),
                 )
             else:
                 new_st = "CANCELLED"
                 conn.execute(
                     "UPDATE todo_tasks SET status = 'CANCELLED', assigned_branch = '', assigned_worktree = '', "
-                    "note = ?, board_dirty = 0, updated_at = ?, completed_at = ? WHERE id = ?",
+                    "merge_request_id = NULL, note = ?, board_dirty = 0, updated_at = ?, completed_at = ? WHERE id = ?",
                     (clean_note or str(row["note"] or ""), ts, ts, task_id),
                 )
 

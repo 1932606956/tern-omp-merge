@@ -220,7 +220,7 @@ function formatTodoBoardMarkdown(st: TodoStatusResult): string {
 	if (st.untracked_cards.length > 0) {
 		lines.push("\n#### 手填待做卡片（尚未分配编号）");
 		for (const c of st.untracked_cards.slice(0, 20)) {
-			lines.push(`- 行 ${c.line_no}: ${c.title}`);
+			lines.push(`- 行 ${c.line_no} (card_fingerprint: ${c.fingerprint}): ${c.title}`);
 		}
 	}
 
@@ -1111,10 +1111,11 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 		name: "todo_assign_existing",
 		label: "Assign Existing TODO Card to Worktree",
 		description:
-			"仅主分支可调用：将 TODO.md 中已有的待做卡片（按 task_id 或手填卡 card_line）分配给指定满足准入条件的空闲干净开发分支，移入「进行中」并唤醒对端。",
+			"仅主分支可调用：将 TODO.md 中已有的待做卡片（按 task_id 或手填卡 card_line + card_fingerprint）分配给指定满足准入条件的空闲干净开发分支，移入「进行中」并唤醒对端。",
 		parameters: z.object({
 			task_id: z.number().optional().describe("已入库 PENDING 任务的正整数编号；手填卡省略或传 0"),
 			card_line: z.number().optional().describe("手填待做卡在 TODO.md 中的行号（从 1 开始）；按编号派发时省略或传 0"),
+			card_fingerprint: z.string().optional().describe("手填卡必填：从 todo_list_board 复制同一行的 fingerprint；按编号派发时省略"),
 			branch: z.string().describe("目标合格空闲开发分支名"),
 			note: z.string().optional().describe("派发给开发分支的补充说明"),
 		}),
@@ -1132,6 +1133,7 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 				const res = todoAssign(ctx.cwd, {
 					id: taskId,
 					cardLine,
+					cardFingerprint: params.card_fingerprint,
 					branch: params.branch,
 					note: params.note,
 				});
@@ -1153,7 +1155,7 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 				return toolError(
 					"派发已有看板任务",
 					err,
-					"请用 todo_list_board 重新核对卡片和目标分支。手填卡用 card_line，已编号卡用 task_id。参数和看板状态未变时不要重复派发。",
+					"请用 todo_list_board 重新核对卡片和目标分支。手填卡用最新的 card_line 和 card_fingerprint，已编号卡用 task_id。参数和看板状态未变时不要重复派发。",
 				);
 			}
 		},
