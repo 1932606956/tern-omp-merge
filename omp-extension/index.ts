@@ -255,6 +255,7 @@ function formatTodoBoardMarkdown(st: TodoStatusResult): string {
 function toolError(action: string, err: unknown, hint?: string) {
 	const msg = errText(err);
 	return {
+		isError: true,
 		content: [
 			{
 				type: "text" as const,
@@ -908,6 +909,7 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 				const res = executeLocalMerge(ctx.cwd, params.request_id);
 				if (!res.ok) {
 					return {
+						isError: true,
 						content: [{ type: "text", text: `本地合入未成功：${res.error}${formatSyncWarning(res.todoSyncWarning)}` }],
 						details: res,
 					};
@@ -1091,7 +1093,11 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 				for (const e of errors) {
 					lines.push(`- 失败 (#${e.index + 1} ${e.title}): ${e.error}`);
 				}
+				if (errors.length && results.length) {
+					lines.push("已成功的卡片已写入看板，请仅处理失败项，不要重新提交整批任务。");
+				}
 				return {
+					isError: errors.length > 0,
 					content: [{ type: "text", text: lines.join("\n") }],
 					details: { ok: errors.length === 0, results, errors },
 				};
@@ -1107,8 +1113,8 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 		description:
 			"仅主分支可调用：将 TODO.md 中已有的待做卡片（按 task_id 或手填卡 card_line）分配给指定满足准入条件的空闲干净开发分支，移入「进行中」并唤醒对端。",
 		parameters: z.object({
-			task_id: z.number().optional().describe("已入库 PENDING 任务编号（与 card_line 二选一）"),
-			card_line: z.number().optional().describe("TODO.md 中手填待做卡片行号（与 task_id 二选一）"),
+			task_id: z.number().optional().describe("已入库 PENDING 任务的正整数编号；手填卡省略或传 0"),
+			card_line: z.number().optional().describe("手填待做卡在 TODO.md 中的行号（从 1 开始）；按编号派发时省略或传 0"),
 			branch: z.string().describe("目标合格空闲开发分支名"),
 			note: z.string().optional().describe("派发给开发分支的补充说明"),
 		}),
@@ -1144,7 +1150,11 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 					details: { ...res, devOmpPid: res.dev_omp_pid },
 				};
 			} catch (err) {
-				return toolError("派发已有看板任务", err, "请调用 todo_list_board 确认卡片行号/编号及目标工作树是否满足 5 条准入条件。");
+				return toolError(
+					"派发已有看板任务",
+					err,
+					"请用 todo_list_board 重新核对卡片和目标分支。手填卡用 card_line，已编号卡用 task_id。参数和看板状态未变时不要重复派发。",
+				);
 			}
 		},
 	});

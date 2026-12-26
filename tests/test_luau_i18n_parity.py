@@ -393,10 +393,8 @@ class TestLuauI18nParity(unittest.TestCase):
                 f"host.luau must use '--opt=' .. val format instead of two-arg {forbidden_two_arg}",
             )
 
-        # 2. Userdata-safe probing in window.luau (no type(git_cx/git_api) == "table")
-        self.assertNotIn('type(git_cx) == "table"', self.window_code)
+        # 2. Userdata-safe Git button probing in window.luau
         self.assertNotIn('type(git_api) == "table"', self.window_code)
-        self.assertIn("git_cx.annotate", self.window_code)
         self.assertIn(".button", self.window_code)
 
         # 3. No cross-repo fallback `or active_snapshot` or statusbar hijack `or snap.initialized`

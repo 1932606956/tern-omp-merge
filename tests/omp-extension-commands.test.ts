@@ -258,6 +258,7 @@ describe("OMP extension commands and tools contracts", () => {
 		const assignRes = await h.tools
 			.get("todo_assign_existing")!
 			.execute("2", { task_id: 1, branch: "feat/b" }, undefined, undefined, dev.ctx);
+		expect(assignRes.isError).toBe(true);
 		expect(assignRes.content[0].text).toMatch(/主.*分支|main/);
 
 		const syncRes = await h.tools.get("todo_sync_board")!.execute("3", {}, undefined, undefined, dev.ctx);
@@ -296,6 +297,7 @@ describe("OMP extension commands and tools contracts", () => {
 			undefined,
 			main.ctx,
 		);
+		expect(batchRes.isError).not.toBe(true);
 		expect(batchRes.details.results.length).toBe(2);
 		expect(batchRes.details.errors.length).toBe(0);
 		expect(batchRes.content[0].text).toContain("[T1]");
@@ -412,6 +414,23 @@ describe("OMP extension commands and tools contracts", () => {
 		expect(fs.readFileSync(path.join(mainDir, "TODO.md"), "utf-8")).toContain("- [ ] 补充文档 [T3]");
 		await h.commands.get("todo-auto")!.handler("on 12", main.ctx);
 		expect(h.notices[h.notices.length - 1]!).toContain("12");
+	});
+
+	test("merge_execute_local reports an unsuccessful fast-forward as a tool error with the rework status", async () => {
+		const h = createHarness();
+		const { ctx } = h.makeCtx(mainDir);
+		await h.commands.get("merge-config")!.handler("merge_strategy=ff-only", ctx);
+		commitFile(devADir, "feature.txt", "dev\n", "feature");
+		const { request } = submitMergeRequest(devADir, "feature", "");
+		await h.commands.get("merge-approve")!.handler(`--direct ${request.id}`, ctx);
+		const base = commitFile(mainDir, "main.txt", "main\n", "advance main");
+
+		const result = await h.tools.get("merge_execute_local")!.execute(
+			"ff", { request_id: request.id }, undefined, undefined, ctx,
+		);
+		expect(result.isError).toBe(true);
+		expect(result.details.request.status).toBe("CHANGES_REQUESTED");
+		expect(git(mainDir, "rev-parse", "HEAD")).toBe(base);
 	});
 
 	test("tryAutoWake rolls back consumed wake_signals when sendUserMessage fails", async () => {
@@ -608,12 +627,14 @@ describe("OMP extension commands and tools contracts", () => {
 			undefined,
 			main.ctx,
 		);
+		expect(mixedRes.isError).toBe(true);
 		expect(mixedRes.details.ok).toBe(false);
 		expect(mixedRes.details.results.length).toBe(2);
 		expect(mixedRes.details.errors.length).toBe(1);
 		expect(mixedRes.content[0].text).toContain("已派发至 `feat/a`");
 		expect(mixedRes.content[0].text).toContain("状态 PENDING");
 		expect(mixedRes.content[0].text).toContain("失败");
+		expect(mixedRes.content[0].text).toContain("仅处理失败项");
 
 		// 7. todo_assign_existing using hand-written card_line
 		const todoPath = path.join(mainDir, "TODO.md");
@@ -788,6 +809,7 @@ describe("OMP extension commands and tools contracts", () => {
 			undefined,
 			main.ctx,
 		);
+		expect(assignZeroId.isError).not.toBe(true);
 		expect(assignZeroId.details.ok).toBe(true);
 		expect(assignZeroId.details.task.title).toBe("受限模式手填卡");
 		await h.tools.get("todo_unbind")!.execute(
@@ -835,6 +857,7 @@ describe("OMP extension commands and tools contracts", () => {
 			undefined,
 			main.ctx,
 		);
+		expect(assignConflict.isError).toBe(true);
 		expect(assignConflict.details.ok).toBe(false);
 		expect(assignConflict.details.error).toContain("不一致");
 	});

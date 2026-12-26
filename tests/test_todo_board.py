@@ -713,6 +713,16 @@ class TodoBoardTests(unittest.TestCase):
         run_git(self.agent_b_wt, "commit", "-m", "feat: reg b")
         mr_b = run_cli(self.agent_b_wt, "submit", "--summary", "b1")["request"]["id"]
 
+        # Task A must still open the exact resubmitted range when only B fits on the MR page.
+        limited = run_cli(self.main_wt, "status", "--limit=1")
+        self.assertEqual([r["id"] for r in limited["requests"]], [mr_b])
+        linked = next(t for t in limited["todo"]["tasks"] if t["id"] == tid_a)["merge_request"]
+        self.assertEqual(linked["id"], mr2)
+        self.assertEqual(linked["source_worktree"], sub2["request"]["source_worktree"])
+        diff = run_cli(self.main_wt, "diff", f"--base={linked['base_sha']}", f"--head={linked['head_sha']}")
+        self.assertEqual(diff["selected_file"], "reg_a.cpp")
+        self.assertIn("+int a() { return 2; }", diff["patch"])
+
         run_cli(self.main_wt, "reject", "--id", str(mr_b), "--note", "方案废弃")
         conn = sqlite3.connect(self.db_path)
         try:

@@ -112,6 +112,7 @@ export interface TodoTaskRecord {
 	assigned_branch: string;
 	assigned_worktree: string;
 	merge_request_id: number | null;
+	merge_request?: Pick<MergeRequestRecord, "id" | "status" | "source_branch" | "source_worktree" | "base_sha" | "head_sha">;
 	card_fingerprint?: string;
 	origin: string;
 	note: string;

@@ -52,15 +52,18 @@ type PeerItem = {
 	ineligible_reason: string?,
 }
 
-type MergeRequestItem = {
+type MergeRequestRef = {
 	id: number,
 	source_branch: string,
 	source_worktree: string,
-	target_branch: string,
 	head_sha: string,
-	short_sha: string,
 	base_sha: string,
 	status: string,
+}
+
+type MergeRequestItem = MergeRequestRef & {
+	target_branch: string,
+	short_sha: string,
 	round: number,
 	max_rounds: number,
 	summary: string,
@@ -109,6 +112,7 @@ type TodoTaskItem = {
 	assigned_branch: string,
 	assigned_worktree: string,
 	merge_request_id: number?,
+	merge_request: MergeRequestRef?,
 	origin: string,
 	note: string,
 	board_dirty: any?,
@@ -2074,36 +2078,21 @@ local function build_todo_board_summary(snap: QueueSnapshot): string
 	})
 end
 
-local function build_selected_todo_diff_href(state: QueueBlockState, fallback_wt: string?): string?
+local function build_request_diff_href(state: QueueBlockState, req: MergeRequestRef): string
+	return build_diff_href(state, req.source_worktree, req.base_sha, req.head_sha, req.source_branch, req.id)
+end
+
+local function build_selected_todo_diff_href(state: QueueBlockState): string?
 	local entry = find_selected_todo(state)
-	if entry and entry.kind == "task" and entry.task then
-		local task = entry.task
-		local linked_mr = if task.merge_request_id ~= nil
-			then find_request_by_id(state.snap, task.merge_request_id)
-			else nil
-		if linked_mr then
-			local wt = if type(linked_mr.source_worktree) == "string" and linked_mr.source_worktree ~= ""
-				then linked_mr.source_worktree
-				else (
-					if type(task.assigned_worktree) == "string" and task.assigned_worktree ~= ""
-						then task.assigned_worktree
-						else (fallback_wt or state.cwd)
-				)
-			return build_diff_href(
-				state,
-				wt,
-				linked_mr.base_sha,
-				linked_mr.head_sha,
-				linked_mr.source_branch,
-				linked_mr.id
-			)
-		end
-		if type(task.assigned_worktree) == "string" and task.assigned_worktree ~= "" then
-			return build_diff_href(state, task.assigned_worktree, nil, nil, task.assigned_branch, nil)
-		end
+	local task = if entry then entry.task else nil
+	if not task then
+		return nil
 	end
-	if type(fallback_wt) == "string" and fallback_wt ~= "" then
-		return build_diff_href(state, fallback_wt, nil, nil, nil, nil)
+	if task.merge_request then
+		return build_request_diff_href(state, task.merge_request)
+	end
+	if task.merge_request_id == nil and task.assigned_worktree ~= "" then
+		return build_diff_href(state, task.assigned_worktree, nil, nil, task.assigned_branch, nil)
 	end
 	return nil
 end
@@ -2197,7 +2186,7 @@ local function build_todo_detail(state: QueueBlockState, snap: QueueSnapshot): N
 		table.insert(left_badges, ui.badge(t("queue.badge_board_dirty"), "warning"))
 	end
 
-	local linked_mr = if task.merge_request_id ~= nil then find_request_by_id(snap, task.merge_request_id) else nil
+	local linked_mr = task.merge_request
 	local acts: { Node } = {}
 	if task.status == "PENDING" then
 		table.insert(acts, ui.button(t("queue.btn_todo_assign"), {
@@ -2216,15 +2205,11 @@ local function build_todo_detail(state: QueueBlockState, snap: QueueSnapshot): N
 			actions = { click = "focus_todo=" .. task.assigned_worktree },
 		}))
 	end
-	if has_assigned_wt or linked_mr ~= nil then
-		local diff_wt = if has_assigned_wt
-			then task.assigned_worktree
-			elseif linked_mr then linked_mr.source_worktree
-			else state.cwd
+	if linked_mr or (task.merge_request_id == nil and has_assigned_wt) then
 		table.insert(acts, ui.button(t("queue.btn_open_diff"), {
 			keys = { "d" },
 			size = "sm",
-			actions = { click = "diff_todo=" .. diff_wt },
+			actions = { click = "diff_todo" },
 		}))
 	end
 	if can_unbind_todo_task(task) then
@@ -2244,7 +2229,6 @@ local function build_todo_detail(state: QueueBlockState, snap: QueueSnapshot): N
 
 	local mr_cell: Spans = "-"
 	if task.merge_request_id ~= nil then
-		local linked_mr = find_request_by_id(snap, task.merge_request_id)
 		if linked_mr then
 			mr_cell = ui.span(
 				string.format("#MR%d · %s", linked_mr.id, status_label(linked_mr.status)),
@@ -2982,7 +2966,7 @@ tern.block.define("queue", {
 		elseif act == "toggle_auto" then
 			trigger_toggle_auto(state)
 		elseif act == "todo_sync" then
-			execute_block_op(state, { "todo", "sync" }, t("queue.toast_todo_synced"), true)
+			execute_block_op(state, { "todo", "sync", "--init-board" }, t("queue.toast_todo_synced"), true)
 		elseif act == "todo_add" then
 			if ensure_main_worktree_before_prompt(state, cx) then
 				cx:open(build_prompt_op_href("todo_add", { cwd = state.cwd }), { window = ev.window })
@@ -3009,15 +2993,12 @@ tern.block.define("queue", {
 		elseif act == "diff_req" then
 			local req = find_selected_request(state)
 			if req then
-				cx:open(
-					build_diff_href(state, req.source_worktree, req.base_sha, req.head_sha, req.source_branch, req.id),
-					{ window = ev.window }
-				)
+				cx:open(build_request_diff_href(state, req), { window = ev.window })
 			end
 		elseif act == "focus_todo" and type(val) == "string" then
 			cx:open("tern-omp-merge:focus?cwd=" .. url_encode(val), { window = ev.window })
 		elseif act == "diff_todo" then
-			local href = build_selected_todo_diff_href(state, if type(val) == "string" then val else nil)
+			local href = build_selected_todo_diff_href(state)
 			if href then
 				cx:open(href, { window = ev.window })
 			end
@@ -3202,21 +3183,12 @@ tern.block.define("queue", {
 			if state.tab == "active" or state.tab == "all" then
 				local req = find_selected_request(state)
 				if req then
-					cx:open(
-						build_diff_href(
-							state,
-							req.source_worktree,
-							req.base_sha,
-							req.head_sha,
-							req.source_branch,
-							req.id
-						)
-					)
+					cx:open(build_request_diff_href(state, req))
 					return true
 				end
 				return false
 			elseif state.tab == "todo" then
-				local href = build_selected_todo_diff_href(state, nil)
+				local href = build_selected_todo_diff_href(state)
 				if href then
 					cx:open(href)
 					return true

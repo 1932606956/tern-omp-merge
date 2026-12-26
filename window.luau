@@ -289,7 +289,7 @@ local function open_worktree_diff(
 
 	if head_sha and head_sha ~= "" then
 		local pane = cx:new_block(
-			"omp-merge.diff",
+			DIFF_BLOCK_KIND,
 			{
 				worktree_path,
 				base_sha or "",
@@ -300,52 +300,24 @@ local function open_worktree_diff(
 			},
 			"glimpse"
 		)
-		if pane ~= nil then
-			pcall(function()
-				cx.layout:focus(pane)
-			end)
-			tern.timer(40, function(tcx: WindowCx?)
-				if tcx then
-					pcall(function()
-						tcx.layout:focus(pane)
-					end)
-				end
-			end)
+		if pane == nil then
+			cx:toast("error", t("diff.error_title"), t("window.host_not_loaded_sub"))
 			return
 		end
-	end
-
-	pcall(function()
-		local opened = cx.git:open(worktree_path, { how = "glimpse" })
-		if opened ~= nil then
-			local ok_next, next_fn = pcall(function()
-				return (opened :: any).next
-			end)
-			if ok_next and type(next_fn) == "function" then
-				(opened :: any):next(function(pane: any, _err: string?, tcx: WindowCx?)
-					if pane ~= nil and tcx and base_sha and base_sha ~= "" and head_sha and head_sha ~= "" then
-						pcall(function()
-							local git_cx: any = tcx.git
-							if git_cx ~= nil then
-								local ok_fn, annotate_fn = pcall(function()
-									return git_cx.annotate
-								end)
-								if ok_fn and type(annotate_fn) == "function" then
-									git_cx:annotate(pane, {
-										source = {
-											kind = "range",
-											oldest = base_sha,
-											newest = head_sha,
-										},
-									})
-								end
-							end
-						end)
-					end
+		pcall(function()
+			cx.layout:focus(pane)
+		end)
+		tern.timer(40, function(tcx: WindowCx?)
+			if tcx then
+				pcall(function()
+					tcx.layout:focus(pane)
 				end)
 			end
-		end
-	end)
+		end)
+		return
+	end
+
+	cx.git:open(worktree_path, { how = "glimpse" })
 end
 
 -- ==========================================================================

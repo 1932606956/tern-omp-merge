@@ -748,12 +748,25 @@ def build_todo_status_block(
 
     tasks: list[dict[str, Any]] = []
     if conn is not None:
+        # The queue page is independently limited; a visible task may reference an older MR.
         task_rows = conn.execute(
-            "SELECT * FROM todo_tasks ORDER BY "
-            "CASE WHEN status IN ('BLOCKED','IN_REVIEW','IN_PROGRESS','ASSIGNED','PENDING') THEN 0 ELSE 1 END, "
-            "id DESC LIMIT 100"
-        ).fetchall()
-        tasks = [row_to_todo_task(r) for r in task_rows]
+            "SELECT t.*, mr.status AS mr_status, mr.source_branch, mr.source_worktree, mr.base_sha, mr.head_sha "
+            "FROM todo_tasks t LEFT JOIN merge_requests mr ON mr.id = t.merge_request_id "
+            "ORDER BY CASE WHEN t.status IN ('BLOCKED','IN_REVIEW','IN_PROGRESS','ASSIGNED','PENDING') THEN 0 ELSE 1 END, "
+            "t.id DESC LIMIT 100"
+        )
+        for row in task_rows:
+            task = row_to_todo_task(row)
+            if row["mr_status"] is not None:
+                task["merge_request"] = {
+                    "id": task["merge_request_id"],
+                    "status": row["mr_status"],
+                    "source_branch": row["source_branch"],
+                    "source_worktree": row["source_worktree"],
+                    "base_sha": row["base_sha"],
+                    "head_sha": row["head_sha"],
+                }
+            tasks.append(task)
 
     peers = evaluated_peers
     if peers is None and conn is not None:
