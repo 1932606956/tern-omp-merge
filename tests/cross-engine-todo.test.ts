@@ -9,6 +9,7 @@ import {
 	finalizeVerification,
 	humanGateOverride,
 	initQueue,
+	joinSession,
 	openDb,
 	pollWakeAndPendingWork,
 	recordVerdict,
@@ -23,7 +24,6 @@ import {
 	todoSync,
 	todoUnbind,
 	unconsumeWakeSignals,
-	updateHeartbeat,
 } from "../omp-extension/store";
 
 let tmp: string;
@@ -72,9 +72,9 @@ beforeEach(() => {
 	git(mainDir, "worktree", "add", "-q", "-b", "feat/b", devBDir);
 
 	initQueue(mainDir, "echo verify-ok", "main");
-	updateHeartbeat(mainDir, "idle", "main-sess");
-	updateHeartbeat(devADir, "idle", "dev-a-sess");
-	updateHeartbeat(devBDir, "idle", "dev-b-sess");
+	joinSession(mainDir, "main-sess");
+	joinSession(devADir, "dev-a-sess");
+	joinSession(devBDir, "dev-b-sess");
 });
 
 afterEach(() => {
@@ -104,7 +104,7 @@ describe("cross-engine TS + Python TODO.md lifecycle", () => {
 		expect(fs.readFileSync(todoPath, "utf-8")).toContain("[T1 @feat/a]");
 
 		// 2. Dev branch pollWakeAndPendingWork receives task_assigned wake with sync main & no-TODO.md rules
-		const devWake = pollWakeAndPendingWork(devADir);
+		const devWake = pollWakeAndPendingWork(devADir, "dev-a-sess");
 		expect(devWake.shouldWake).toBe(true);
 		expect(devWake.role).toBe("dev");
 		expect(devWake.kind).toBe("task_assigned");
@@ -115,7 +115,7 @@ describe("cross-engine TS + Python TODO.md lifecycle", () => {
 
 		// Verify unconsumeWakeSignals rolls back consumption if delivery fails
 		unconsumeWakeSignals(devADir, devWake.signalIds!);
-		const devWakeRetry = pollWakeAndPendingWork(devADir);
+		const devWakeRetry = pollWakeAndPendingWork(devADir, "dev-a-sess");
 		expect(devWakeRetry.shouldWake).toBe(true);
 		expect(devWakeRetry.prompt).toContain("[T1]");
 
@@ -153,11 +153,11 @@ describe("cross-engine TS + Python TODO.md lifecycle", () => {
 
 	test("reassignment revokes stale wakes and detaches the previous MR across engines", () => {
 		const { task } = todoAdd(mainDir, "handoff", "", "feat/a", true);
-		const pending = pollWakeAndPendingWork(devADir);
+		const pending = pollWakeAndPendingWork(devADir, "dev-a-sess");
 		expect(pending.kind).toBe("task_assigned");
 		todoUnbind(mainDir, task.id, true);
 		unconsumeWakeSignals(devADir, pending.signalIds!);
-		expect(pollWakeAndPendingWork(devADir).shouldWake).toBe(false);
+		expect(pollWakeAndPendingWork(devADir, "dev-a-sess").shouldWake).toBe(false);
 		todoAssign(mainDir, { id: task.id, branch: "feat/a" });
 		commitFile(devADir, "a.txt", "first", "first pass");
 		const { request } = submitMergeRequest(devADir, "first", "");
@@ -168,7 +168,7 @@ describe("cross-engine TS + Python TODO.md lifecycle", () => {
 		expect(current.assigned_branch).toBe("feat/b");
 		expect(current.status).toBe("IN_PROGRESS");
 		expect(current.merge_request_id).toBeNull();
-		expect(pollWakeAndPendingWork(devBDir).prompt).toContain("handoff");
+		expect(pollWakeAndPendingWork(devBDir, "dev-b-sess").prompt).toContain("handoff");
 	});
 
 	test("test_merged_flush_failure_is_nonfatal_and_recovers_via_poll", () => {
@@ -207,7 +207,7 @@ describe("cross-engine TS + Python TODO.md lifecycle", () => {
 		git(mainDir, "rm", "--cached", "-q", "TODO.md");
 		setPausedState(mainDir, true, "manual pause");
 
-		const pollRes = pollWakeAndPendingWork(mainDir);
+		const pollRes = pollWakeAndPendingWork(mainDir, "main-sess");
 		expect(pollRes.shouldWake).toBe(false);
 		expect(pollRes.todoSyncWarning).toBeUndefined();
 
@@ -236,7 +236,7 @@ describe("cross-engine TS + Python TODO.md lifecycle", () => {
 		expect(fs.readFileSync(todoPath, "utf-8")).toBe(beforeText);
 
 		// Main poll flushes TODO.md automatically
-		pollWakeAndPendingWork(mainDir);
+		pollWakeAndPendingWork(mainDir, "main-sess");
 		const afterText = fs.readFileSync(todoPath, "utf-8");
 		expect(afterText).toContain("✕ 已驳回");
 	});
@@ -256,7 +256,7 @@ describe("cross-engine TS + Python TODO.md lifecycle", () => {
 		expect(autoRes.cooldown_sec).toBe(30);
 
 		// Fresh mtime (< 30s cooldown) -> should NOT wake for TODO dispatch
-		const pollCooldown = pollWakeAndPendingWork(mainDir);
+		const pollCooldown = pollWakeAndPendingWork(mainDir, "main-sess");
 		expect(pollCooldown.shouldWake).toBe(false);
 
 		// Backdate TODO.md mtime by 60s -> past cooldown
@@ -267,27 +267,27 @@ describe("cross-engine TS + Python TODO.md lifecycle", () => {
 		commitFile(devADir, "prio.ts", "export const p = 1;\n", "prio");
 		const sub = submitMergeRequest(devADir, "prio mr", "");
 
-		const pollMerge = pollWakeAndPendingWork(mainDir);
+		const pollMerge = pollWakeAndPendingWork(mainDir, "main-sess");
 		expect(pollMerge.shouldWake).toBe(true);
 		expect(pollMerge.kind).toBe("merge");
 		expect(pollMerge.prompt).toContain(`#${sub.request.id}`);
 
 		// Immediate second poll for same (request_id, status) is suppressed by backoff
-		const pollMergeBackoff = pollWakeAndPendingWork(mainDir);
+		const pollMergeBackoff = pollWakeAndPendingWork(mainDir, "main-sess");
 		expect(pollMergeBackoff.shouldWake).toBe(false);
 
 		// Reject MR so merge queue becomes idle (feat/b is still clean & idle!)
 		humanGateOverride(mainDir, sub.request.id, "reject", "done testing priority");
 
 		// Now queue is idle, TODO.md mtime > cooldown, and feat/a & feat/b are eligible -> Priority 2 wakes!
-		const pollTodo = pollWakeAndPendingWork(mainDir);
+		const pollTodo = pollWakeAndPendingWork(mainDir, "main-sess");
 		expect(pollTodo.shouldWake).toBe(true);
 		expect(pollTodo.kind).toBe("todo_dispatch");
 		expect(pollTodo.prompt).toContain("todo_list_board");
 		expect(pollTodo.prompt).toContain("todo_assign_existing");
 
 		// Immediate second poll with identical (mtimeMs, eligibleSig) is suppressed by dedupe backoff
-		const pollTodoBackoff = pollWakeAndPendingWork(mainDir);
+		const pollTodoBackoff = pollWakeAndPendingWork(mainDir, "main-sess");
 		expect(pollTodoBackoff.shouldWake).toBe(false);
 
 		// Unbind helper check
@@ -331,7 +331,7 @@ describe("cross-engine TS + Python TODO.md lifecycle", () => {
 		}
 
 		// Main branch poll flushes board_dirty=1 and refreshes #MR2 in TODO.md
-		const pollRes = pollWakeAndPendingWork(mainDir);
+		const pollRes = pollWakeAndPendingWork(mainDir, "main-sess");
 		expect(pollRes.todoSyncWarning).toBeUndefined();
 		const boardAfter = fs.readFileSync(todoPath, "utf-8");
 		expect(boardAfter).toContain("#MR2");
@@ -358,8 +358,8 @@ describe("cross-engine TS + Python TODO.md lifecycle", () => {
 		git(cnMainDir, "worktree", "add", "-q", "-b", "feat/cn", cnDevDir);
 
 		initQueue(cnMainDir, "", "main");
-		updateHeartbeat(cnMainDir, "idle", "cn-main");
-		updateHeartbeat(cnDevDir, "idle", "cn-dev");
+		joinSession(cnMainDir, "cn-main");
+		joinSession(cnDevDir, "cn-dev");
 
 		// --title=--assign and --body=-fix must NOT confuse Python argparse
 		const added = todoAdd(cnMainDir, "--assign", "-fix", "feat/cn", true);
@@ -387,7 +387,7 @@ describe("cross-engine TS + Python TODO.md lifecycle", () => {
 		const subA = submitMergeRequest(devADir, "rej1", "");
 		humanGateOverride(mainDir, subA.request.id, "reject", "需求已取消");
 
-		const wakeRej = pollWakeAndPendingWork(devADir);
+		const wakeRej = pollWakeAndPendingWork(devADir, "dev-a-sess");
 		expect(wakeRej.shouldWake).toBe(true);
 		expect(wakeRej.role).toBe("dev");
 		expect(wakeRej.kind).toBe("human_rejected");
@@ -402,7 +402,7 @@ describe("cross-engine TS + Python TODO.md lifecycle", () => {
 		humanGateOverride(mainDir, subB.request.id, "reject", "旧实现废弃");
 		todoAdd(mainDir, "全新看板任务B", "  - 独立实现模块B", "feat/b", true);
 
-		const wakeMixed = pollWakeAndPendingWork(devBDir);
+		const wakeMixed = pollWakeAndPendingWork(devBDir, "dev-b-sess");
 		expect(wakeMixed.shouldWake).toBe(true);
 		expect(wakeMixed.role).toBe("dev");
 		expect(wakeMixed.kind).toBe("task_assigned");

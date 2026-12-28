@@ -4,6 +4,11 @@
   "private": true,
   "description": "OMP multi-worktree serial review & merge queue extension (paired with Tern omp-merge plugin)",
   "type": "module",
+  "dependencies": {
+    "@oh-my-pi/pi-ai": "19.8.15",
+    "@oh-my-pi/pi-coding-agent": "19.8.15",
+    "@oh-my-pi/pi-utils": "19.8.15"
+  },
   "omp": {
     "extensions": [
       "./index.ts"

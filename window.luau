@@ -530,20 +530,18 @@ local function handle_prompt_op(cx: WindowCx, url: string)
 				feedback = feedback,
 			})
 		end)
-	elseif op == "config_verify" then
-		local current_cmd = parse_query_param(url, "current") or ""
+	elseif op == "config_verify" or op == "config_cooldown" then
+		local cooldown = op == "config_cooldown"
 		cx:prompt({
-			value = current_cmd,
-			placeholder = t("window.prompt_config_verify_ph"),
-			icon = "terminal",
+			value = parse_query_param(url, "current") or "",
+			placeholder = if cooldown then t("queue.invalid_cooldown") else t("window.prompt_config_verify_ph"),
+			icon = if cooldown then "sliders" else "terminal",
 			action = t("window.prompt_config_verify_act"),
 		}):next(function(text: string?, _err: string?, tcx: WindowCx?)
 			if not tcx or text == nil then
 				return
 			end
-			reply(tcx, {
-				verify_cmd = trim(text),
-			})
+			reply(tcx, if cooldown then { cooldown = trim(text) } else { verify_cmd = trim(text) })
 		end)
 	end
 end
@@ -563,6 +561,127 @@ tern.css(
 		.. "}\n"
 )
 
+-- Native Tern tabs only. ACP auto-open must be enabled: never fall back to the agent's CLI UI.
+local function open_team_tab(cx: WindowCx, launch: any): number?
+	local agy = launch.agent == "agy"
+	local sid = launch.sid
+	local command = if agy then "tern acp --typed=agy --dangerously-skip-permissions" else "omp"
+	if agy and cx.settings:get("agents.auto_acp") ~= true then error(t("queue.acp_required")) end
+	if agy and launch.resume then
+		if type(sid) ~= "string" or string.sub(sid, 1, 4) ~= "agy:" then error(t("queue.toast_resume_changed")) end
+		sid = string.sub(sid, 5)
+	end
+	if not agy or launch.resume then
+		if type(sid) ~= "string" or not string.match(sid, "^%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x$") then
+			error(t("queue.toast_resume_changed"))
+		end
+		command ..= (if agy then " --conversation " elseif launch.resume then " --resume " else " --session-id ") .. sid
+	end
+	return cx.layout:new_tab({ cwd = launch.cwd, command = command })
+end
+
+-- Tern reports the native OMP Fast / Ultrafast markers in the model label.
+-- Match OMP's font, Unicode and ASCII themes; a model name alone is not a speed.
+local fast_icons = { "\u{f0e7}", "\u{26a1}", ">>", "\u{f135}", "\u{1f680}" }
+local function model_fast(model: string?): boolean?
+	if not model or model == "" then return nil end
+	for _, icon in fast_icons do
+		if string.find(model, icon, 1, true) then return true end
+	end
+	return false
+end
+
+local function team_agent(a: any): any
+	if not a or a.state == "exited" or not a.pid or not a.cwd or a.cwd == "" then return nil end
+	local omp = if a.omp_session_file then string.match(a.omp_session_file, "([%x%-]+)%.jsonl$") else nil
+	if not omp then
+		local line = string.lower(a.command or (a.running and a.running.line) or "")
+		if not (string.find(line, "acp", 1, true) and string.find(line, "agy", 1, true)) then return nil end
+	end
+	return {pane = a.pane, pty = a.pid, cwd = a.cwd, state = a.state, omp = omp}
+end
+
+local function live_team_agent(cx: WindowCx, pane: number): any
+	for _, a in cx.agents:list() do
+		if a.pane == pane then return team_agent(a) end
+	end
+	return nil
+end
+
+local function confirm_team(cx: WindowCx, token: string, accepted: boolean, pane: number?)
+	cx.hosts:send(nil, {kind="team", op="ack", token=token, accepted=accepted, pane=pane}):next(function() end)
+end
+
+local function deliver_team(cx: WindowCx, action: any)
+	if action.error then
+		cx:toast("error", t("queue.toast_op_failed"), action.error)
+		return
+	end
+	local ok, result = pcall(function()
+		local a = live_team_agent(cx, action.pane)
+		if not a or a.pty ~= action.pty or a.cwd ~= action.cwd or (a.omp and a.omp ~= action.sid)
+			or (not a.omp and string.sub(action.sid,1,4) ~= "agy:") then return false end
+		if action.launch then return open_team_tab(cx, action.launch) end
+		if a.state ~= "idle" then return false end
+		local admission = cx.agents:try_ask(action.pane, action.prompt)
+		return admission.status == "accepted" or admission.status == "queued"
+	end)
+	if not ok then cx:toast("error", t("queue.toast_op_failed"), tostring(result)) end
+	if action.launch or not ok or not result then
+		confirm_team(cx, action.token, ok and type(result) == "number", if ok and type(result) == "number" then result else nil)
+		return
+	end
+	-- Admission isn't delivery. A closed or replaced chat must leave the wake pending.
+	local function check(tcx: WindowCx?, attempts: number)
+		if not tcx then return end
+		local found, a = pcall(function() return live_team_agent(tcx, action.pane) end)
+		if not found or not a or a.pty ~= action.pty or a.cwd ~= action.cwd or (a.omp and a.omp ~= action.sid) then
+			confirm_team(tcx, action.token, false, nil)
+		elseif a.state == "working" or a.state == "waiting_input" then
+			confirm_team(tcx, action.token, true, nil)
+		elseif attempts > 0 then
+			tern.timer(250, function(next_cx: WindowCx?) check(next_cx, attempts - 1) end)
+		else
+			confirm_team(tcx, action.token, false, nil)
+		end
+	end
+	check(cx, 40)
+end
+
+local team_error = ""
+local pane_errors: {[number]: string} = {}
+local function team_tick(cx: WindowCx?)
+	local function later() tern.timer(3000, team_tick) end
+	if not cx then later() return end
+	local agents: {any} = {}
+	for _, a in cx.agents:list() do
+		local info = team_agent(a)
+		if info then
+			if info.omp then info.fast = model_fast(a.model) end
+			table.insert(agents, info)
+		end
+	end
+	if #agents == 0 then later() return end
+	cx.hosts:send(nil, {kind="team", op="tick", agents=agents}, {timeout_ms=15000}):next(function(reply: any, err: string?, tcx: WindowCx?)
+		later()
+		if not tcx then return end
+		if type(reply) ~= "table" or not reply.ok then
+			local message = (reply and reply.error) or err or t("window.host_not_loaded")
+			if team_error ~= message then tcx:toast("error", t("queue.toast_op_failed"), message) end
+			team_error = message
+			return
+		end
+		team_error = ""
+		local errors: {[number]: string} = {}
+		for _, action in reply.actions do
+			if not action.error or pane_errors[action.pane] ~= action.error then deliver_team(tcx, action) end
+			if action.error then errors[action.pane] = action.error end
+		end
+		pane_errors = errors
+	end)
+end
+tern.timer(500, team_tick)
+
 tern.route.link(function(link: LinkRequest, cx: WindowCx): RouteDecision?
 	local url = link.url
 	if string.sub(url, 1, 15) ~= "tern-omp-merge:" then
@@ -573,6 +692,14 @@ tern.route.link(function(link: LinkRequest, cx: WindowCx): RouteDecision?
 	if action == "close" then
 		pcall(function()
 			cx.layout:close(link.pane)
+		end)
+		return { handled = true }
+	elseif action == "resume_team" then
+		local token = parse_query_param(url, "token")
+		cx.hosts:send(nil, {kind="resume_team", token=token}):next(function(launch: any, _err: string?, tcx: WindowCx?)
+			if not tcx or not launch or not launch.cwd then return end
+			local opened, reason = pcall(open_team_tab, tcx, launch)
+			if not opened then tcx:toast("error", t("queue.toast_resume_failed"), tostring(reason)) end
 		end)
 		return { handled = true }
 	elseif action == "focus" then

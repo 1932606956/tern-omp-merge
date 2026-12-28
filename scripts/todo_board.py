@@ -18,6 +18,7 @@ import re
 import sqlite3
 import sys
 import time
+from collections import Counter
 from pathlib import Path
 from typing import Any, Callable
 
@@ -551,31 +552,34 @@ def evaluate_worktree_eligibility(
 ) -> list[dict[str, Any]]:
     """结合 git worktree list、实时 git status --porcelain 与 SQLite 计算每个工作树的 5 条件准入状态。"""
     wts = worktrees if worktrees is not None else mq.list_git_worktrees(cwd)
+    # 只读查看升级前的 v2 数据库时，旧心跳不能充当绑定。
+    bindings = dict(conn.execute("SELECT worktree_key, session_id FROM session_bindings")) if mq.has_session_bindings(conn) else {}
     peer_rows = {
         r["worktree_key"]: dict(r)
-        for r in conn.execute("SELECT * FROM peers ORDER BY role DESC, branch ASC").fetchall()
+        for r in conn.execute("SELECT * FROM peers ORDER BY role DESC, branch ASC")
     }
 
-    active_mr_by_branch: dict[str, tuple[int, str]] = {}
+    # 切分支不能释放原树；原分支转到其他树时也不能接管旧任务。
+    active_branches: set[str] = set()
+    active_mrs: dict[str, sqlite3.Row] = {}
     mr_placeholders = ",".join("?" for _ in mq.ACTIVE_STATUSES)
     for r in conn.execute(
-        f"SELECT id, source_branch, status FROM merge_requests WHERE status IN ({mr_placeholders}) ORDER BY id DESC",
-        list(mq.ACTIVE_STATUSES),
-    ).fetchall():
-        br = str(r["source_branch"])
-        if br not in active_mr_by_branch:
-            active_mr_by_branch[br] = (int(r["id"]), str(r["status"]))
+        "SELECT id, source_worktree, source_branch, status FROM merge_requests "
+        f"WHERE status IN ({mr_placeholders}) ORDER BY id DESC", mq.ACTIVE_STATUSES,
+    ):
+        active_mrs.setdefault(mq.worktree_key(r["source_worktree"]), r)
+        active_branches.add(r["source_branch"])
 
-    active_task_by_branch: dict[str, tuple[int, str]] = {}
+    active_tasks: dict[str, sqlite3.Row] = {}
     t_placeholders = ",".join("?" for _ in ACTIVE_TASK_STATUSES)
     for r in conn.execute(
-        f"SELECT id, assigned_branch, status FROM todo_tasks WHERE assigned_branch != '' AND status IN ({t_placeholders}) ORDER BY id DESC",
-        list(ACTIVE_TASK_STATUSES),
-    ).fetchall():
-        br = str(r["assigned_branch"])
-        if br not in active_task_by_branch:
-            active_task_by_branch[br] = (int(r["id"]), str(r["status"]))
+        "SELECT id, title, assigned_worktree, assigned_branch, status FROM todo_tasks "
+        f"WHERE status IN ({t_placeholders}) ORDER BY id DESC", ACTIVE_TASK_STATUSES,
+    ):
+        active_tasks.setdefault(mq.worktree_key(r["assigned_worktree"]), r)
+        active_branches.add(r["assigned_branch"])
 
+    branch_counts = Counter(wt.get("branch") for wt in wts)
     merged_peers: list[dict[str, Any]] = []
     seen_keys: set[str] = set()
 
@@ -587,8 +591,12 @@ def evaluate_worktree_eligibility(
         pr: dict[str, Any],
         exists_in_git: bool,
     ) -> dict[str, Any]:
-        pid = pr.get("omp_pid")
-        online = mq.is_pid_alive(int(pid)) if pid else False
+        session_id = bindings.get(wkey)
+        pid = mq.online_peer_pid(pr, session_id, wkey, br) if exists_in_git else None
+        online = pid is not None
+        agent = ("agy" if session_id.startswith("agy:") else "omp") if session_id else None
+        task = active_tasks.get(wkey)
+        mr = active_mrs.get(wkey)
         role = "main" if br == meta["target_branch"] else "dev"
         agent_state = (pr.get("agent_state") or "idle") if online else "offline"
         dirty = bool(pr.get("dirty", 0))
@@ -603,25 +611,28 @@ def evaluate_worktree_eligibility(
             reason = f"主集成分支 {meta['target_branch']} 不可分配"
         elif not br or br == "(detached)":
             reason = "处于游离 HEAD 状态"
-        # Condition 2: OMP online & idle
+        elif branch_counts[br] > 1:
+            reason = "多个工作树检出了同一分支，无法确定派发目标"
+        # Condition 2: explicitly bound, online and idle
+        elif not session_id:
+            reason = "尚未绑定会话，请在工作树面板选择 OMP 或 agy"
         elif not online:
-            reason = "OMP 离线"
+            reason = f"{agent} 离线"
         elif agent_state != "idle":
-            reason = f"OMP 忙碌中 ({agent_state})"
+            reason = f"{agent} 忙碌中 ({agent_state})"
         else:
             # Condition 3: real-time clean check including untracked files
             is_clean, dirty_reason = _check_worktree_completely_clean(wpath)
             if not is_clean:
                 dirty = True
                 reason = dirty_reason
-            # Condition 4: no active/pending MR on this branch
-            elif br in active_mr_by_branch:
-                mr_id, mr_st = active_mr_by_branch[br]
-                reason = f"存在待处理合入单据 #MR{mr_id} ({mr_st})"
-            # Condition 5: no active todo_task on this branch
-            elif br in active_task_by_branch:
-                tid, tst = active_task_by_branch[br]
-                reason = f"已有在途任务 [T{tid}] ({tst})"
+            # Conditions 4 and 5: neither the tree nor the branch can be in use.
+            elif mr:
+                reason = f"存在待处理合入单据 #MR{mr['id']} ({mr['status']})"
+            elif task:
+                reason = f"已有在途任务 [T{task['id']}] ({task['status']})"
+            elif br in active_branches:
+                reason = "该分支在其他工作树仍有在途任务或 MR"
             else:
                 dispatchable = True
                 reason = ""
@@ -631,10 +642,14 @@ def evaluate_worktree_eligibility(
             "worktree_path": wpath,
             "branch": br,
             "role": role,
-            "omp_pid": int(pid) if (pid and online) else None,
+            "agent": agent,
+            "pid": pid,
+            "omp_pid": pid if agent == "omp" else None,
             "online": online,
-            "session_id": pr.get("session_id") if online else None,
-            "tern_pane": pr.get("tern_pane"),
+            "session_id": session_id,
+            "tern_pane": pr.get("tern_pane") if online else None,
+            **({"active_task_id": task["id"], "active_task_title": task["title"]} if task else {}),
+            **({"active_mr_id": mr["id"]} if mr else {}),
             "agent_state": agent_state,
             "head_sha": head_sha,
             "short_sha": head_sha[:7],
@@ -648,7 +663,7 @@ def evaluate_worktree_eligibility(
         wkey = wt["key"]
         seen_keys.add(wkey)
         pr = peer_rows.get(wkey, {})
-        br = wt.get("branch") or pr.get("branch") or "(detached)"
+        br = wt.get("branch") or "(detached)"
         head_sha = wt.get("head_sha") or pr.get("head_sha") or ""
         merged_peers.append(_eval_peer(wkey, wt["path"], br, head_sha, pr, True))
 
@@ -670,7 +685,8 @@ def _build_eligible_worktrees_list(evaluated_peers: list[dict[str, Any]]) -> lis
                     "worktree_key": str(p["worktree_key"]),
                     "worktree_path": str(p["worktree_path"]),
                     "branch": str(p["branch"]),
-                    "omp_pid": int(p["omp_pid"] or 0),
+                    "agent": p["agent"],
+                    "omp_pid": p["omp_pid"],
                     "head_sha": str(p["head_sha"] or ""),
                     "short_sha": str(p["short_sha"] or ""),
                 }
@@ -725,6 +741,7 @@ def build_todo_status_block(
     exists = False
     tracked_warning = ""
     untracked_cards: list[dict[str, Any]] = []
+    manual_cards: list[dict[str, Any]] = []
     try:
         todo_path = resolve_todo_file_path(main_top, todo_file)
         exists = todo_path.is_file()
@@ -733,30 +750,45 @@ def build_todo_status_block(
             raw_text = todo_path.read_bytes().decode("utf-8-sig")
             parsed = parse_todo_markdown(raw_text, custom_columns)
             for c in parsed["cards"]:
-                if c["column_role"] == "todo" and not c["checked"] and c["task_id"] is None:
-                    untracked_cards.append(
-                        {
-                            "line_no": int(c["line_no"]),
-                            "title": str(c["title"]),
-                            "body": str(c["body"]),
-                            "column": "todo",
-                            "fingerprint": str(c["fingerprint"]),
-                        }
-                    )
+                if c["task_id"] is not None or c["column_role"] is None:
+                    continue
+                column = "done" if c["checked"] else c["column_role"]
+                cards = untracked_cards if column == "todo" else manual_cards
+                cards.append(
+                    {
+                        "line_no": c["line_no"],
+                        "title": c["title"],
+                        "body": c["body"],
+                        "column": column,
+                        "fingerprint": c["fingerprint"],
+                    }
+                )
     except Exception as exc:
         tracked_warning = str(exc)
 
     tasks: list[dict[str, Any]] = []
+    counts = {"pending": 0, "in_progress": 0, "in_review": 0, "blocked": 0, "done": 0}
     if conn is not None:
-        # The queue page is independently limited; a visible task may reference an older MR.
+        # Only limit terminal rows. Count all completions in the same SQLite snapshot.
         task_rows = conn.execute(
-            "SELECT t.*, mr.status AS mr_status, mr.source_branch, mr.source_worktree, mr.base_sha, mr.head_sha "
-            "FROM todo_tasks t LEFT JOIN merge_requests mr ON mr.id = t.merge_request_id "
-            "ORDER BY CASE WHEN t.status IN ('BLOCKED','IN_REVIEW','IN_PROGRESS','ASSIGNED','PENDING') THEN 0 ELSE 1 END, "
-            "t.id DESC LIMIT 100"
+            "WITH recent_history AS ("
+            "  SELECT id FROM todo_tasks WHERE status IN ('DONE','CANCELLED','REJECTED') ORDER BY id DESC LIMIT 100"
+            "), visible AS ("
+            "  SELECT id, 0 AS history FROM todo_tasks WHERE status IN ('BLOCKED','IN_REVIEW','IN_PROGRESS','ASSIGNED','PENDING') "
+            "  UNION ALL SELECT id, 1 FROM recent_history"
+            ") "
+            "SELECT t.*, v.history, (SELECT COUNT(*) FROM todo_tasks WHERE status = 'DONE') AS total_done, "
+            "mr.status AS mr_status, mr.source_branch, mr.source_worktree, mr.base_sha, mr.head_sha "
+            "FROM visible v JOIN todo_tasks t ON t.id = v.id LEFT JOIN merge_requests mr ON mr.id = t.merge_request_id "
+            "ORDER BY v.history, t.id DESC"
         )
         for row in task_rows:
             task = row_to_todo_task(row)
+            if row["history"]:
+                counts["done"] = row["total_done"]
+            else:
+                status = task["status"]
+                counts["in_progress" if status == "ASSIGNED" else status.lower()] += 1
             if row["mr_status"] is not None:
                 task["merge_request"] = {
                     "id": task["merge_request_id"],
@@ -773,14 +805,11 @@ def build_todo_status_block(
         peers = evaluate_worktree_eligibility(conn, paths["toplevel"], meta, wts)
     eligible_worktrees = _build_eligible_worktrees_list(peers or [])
 
-    counts = {
-        "pending": sum(1 for t in tasks if t["status"] == "PENDING"),
-        "in_progress": sum(1 for t in tasks if t["status"] in ("ASSIGNED", "IN_PROGRESS")),
-        "in_review": sum(1 for t in tasks if t["status"] == "IN_REVIEW"),
-        "blocked": sum(1 for t in tasks if t["status"] == "BLOCKED"),
-        "done": sum(1 for t in tasks if t["status"] == "DONE"),
-        "untracked": len(untracked_cards),
-    }
+    progress = counts.copy()
+    counts["untracked"] = len(untracked_cards)
+    progress["pending"] += counts["untracked"]
+    for card in manual_cards:
+        progress[card["column"]] += 1
 
     return {
         "exists": exists,
@@ -789,13 +818,15 @@ def build_todo_status_block(
         "auto_dispatch": bool(meta.get("todo_auto_dispatch", False)),
         "cooldown_sec": int(meta.get("todo_cooldown_sec", mq.DEFAULT_TODO_COOLDOWN_SEC)),
         "counts": counts,
+        "progress": progress,
         "tasks": tasks,
         "untracked_cards": untracked_cards,
+        "manual_cards": manual_cards,
         "eligible_worktrees": eligible_worktrees,
     }
 
 
-def cmd_todo_status(cwd: str) -> dict[str, Any]:
+def cmd_todo_status(cwd: str, *, readonly: bool = False) -> dict[str, Any]:
     paths = mq.resolve_repo_paths(cwd)
     wts = mq.list_git_worktrees(cwd)
     if not os.path.isfile(paths["db_path"]):
@@ -815,9 +846,11 @@ def cmd_todo_status(cwd: str) -> dict[str, Any]:
             "board_columns": [],
         }
 
-    conn = mq.open_db(paths["db_path"], create=False)
+    conn = mq.open_db(paths["db_path"], readonly=readonly)
     try:
-        mq.reconcile_stale_locks(conn)
+        if not readonly:
+            mq.reconcile_stale_locks(conn)
+        conn.execute("BEGIN")
         meta = mq.get_meta(conn)
         peers = evaluate_worktree_eligibility(conn, paths["toplevel"], meta, wts)
         block = build_todo_status_block(conn, paths, meta, wts, peers)

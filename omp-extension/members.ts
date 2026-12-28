@@ -1,0 +1,164 @@
+import { Database } from "bun:sqlite";
+import { spawnSync } from "node:child_process";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import {
+	bindingFor, currentBranchAndHead, getMeta, isPidAlive, listGitWorktrees, logEvent, openDb, resolveRepoPaths,
+	ownsSession, runGit, withImmediateTx, worktreeKey,
+} from "./store";
+
+interface MemberRequest {
+	branch: string;
+	agent?: "omp" | "agy";
+	create?: boolean;
+	task?: string;
+	resumeId?: string;
+}
+
+function clean(dir: string) {
+	const status = runGit(dir, ["status", "--porcelain", "--untracked-files=normal"]);
+	return status.status === 0 && !status.stdout;
+}
+
+// The E-SafeNet authorization is per Git common dir, not per branch or agent.
+// A legacy request-only permission must never opt another repo into this policy.
+function commitConfigWriter(commonDir: string): string | undefined {
+	if (process.platform !== "win32") return;
+	const home = os.homedir();
+	const file = path.join(home, ".omp", "esafenet-commit.sqlite");
+	if (!fs.existsSync(file)) return;
+	const grants = new Database(file, { readonly: true });
+	try {
+		if (!grants.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='direct_commits'").get() ||
+			!grants.query("SELECT 1 FROM direct_commits WHERE common=?").get(path.normalize(commonDir))) return;
+	} finally { grants.close(); }
+	const exe = path.join(home, ".agents", "skills", "esafenet", "runtime", "bin", "esafenet.exe");
+	if (!fs.existsSync(exe)) throw new Error("找不到已授权仓库所需的亿赛通技能，请检查安装。");
+	return exe;
+}
+
+function initCommitConfig(dir: string, exe: string) {
+	const folder = path.join(dir, ".omp");
+	const existing = fs.lstatSync(folder, { throwIfNoEntry: false });
+	if (!existing) fs.mkdirSync(folder);
+	else if (!existing.isDirectory() || existing.isSymbolicLink()) throw new Error("工作树的 .omp 目录异常，未写入配置：" + dir);
+	const files = [
+		{ path: ".omp/.gitignore", content: "/.gitignore\n/config.yml\n" },
+		{ path: ".omp/config.yml", content: "commit:\n  enabled: false\n" },
+	];
+	for (const item of files) {
+		if (fs.lstatSync(path.join(dir, item.path), { throwIfNoEntry: false })) {
+			throw new Error("新工作树已有 " + item.path + "，未覆盖。请先确认 commit.enabled 已关闭：" + dir);
+		}
+	}
+	const write = spawnSync(exe, ["batch-write"], {
+		cwd: dir, windowsHide: true, timeout: 15_000, encoding: "utf8", input: JSON.stringify({ files }),
+	});
+	if (write.status !== 0 || !JSON.parse(write.stdout).ok) {
+		throw new Error("初始化 OMP 提交配置失败，未启动成员。请检查新工作树：" + dir);
+	}
+}
+
+// Only the owning Tern window can open a tab. Never put a prompt, executable
+// path, branch name or user-provided arguments into a shell command.
+export function launchMember(cwd: string, mainSessionId: string, request?: MemberRequest, pid = process.pid) {
+	const paths = resolveRepoPaths(cwd);
+	if (!paths) throw new Error("需要 Git 工作树。");
+	const db = openDb(paths.dbPath, false);
+	try {
+		const main = currentBranchAndHead(paths.toplevel);
+		const meta = getMeta(db);
+		if (main.branch !== meta.target_branch || !main.headSha || main.branch === "(detached)") throw new Error("只有主集成分支可以启动成员。");
+		const requireOwner = () => {
+			if (!ownsSession(db, worktreeKey(paths.toplevel), main.branch, mainSessionId, pid)) throw new Error("仅绑定主会话可补员。");
+		};
+		requireOwner();
+		if (meta.paused) throw new Error("队列已暂停。");
+		const configured = request?.agent === undefined;
+		const preferred = request?.agent ?? meta.member_agent;
+		if (request && (preferred !== "omp" && preferred !== "agy" || request.branch === main.branch ||
+			!request.branch || request.branch === "(detached)" || request.branch.startsWith("-") ||
+			(request.task && (preferred !== "agy" || request.task.length > 4096 || request.task.includes("\0"))))) {
+			throw new Error("请指定开发分支及 omp 或 agy；仅 agy 接受初始任务（最多 4096 字）。");
+		}
+		const worktrees = listGitWorktrees(paths.toplevel);
+		if (!worktrees.some(w => w.key === worktreeKey(paths.toplevel) && w.branch === main.branch)) throw new Error("无法确认主工作树。");
+		const mainKey = worktreeKey(paths.toplevel);
+		if (!bindingFor(db, mainKey)?.tern_pane) throw new Error("请从 Tern 内的主会话启动成员。");
+		const online = (key: string) => {
+			const peer = bindingFor(db, key);
+			return isPidAlive(peer?.omp_pid);
+		};
+		if (!request && !meta.todo_auto_dispatch) throw new Error("看板值守未开启。");
+		const auto = !request || !!request.resumeId;
+		if (!request) {
+			const free = worktrees.find(w => w.branch && w.branch !== main.branch && w.branch !== "(detached)" &&
+				bindingFor(db, w.key) && !online(w.key) && clean(w.path) &&
+				!db.query("SELECT 1 FROM merge_requests WHERE source_branch=? AND status NOT IN ('MERGED','SUPERSEDED','REJECTED')").get(w.branch) &&
+				!db.query("SELECT 1 FROM todo_tasks WHERE assigned_branch=? AND status IN ('ASSIGNED','IN_PROGRESS','IN_REVIEW','BLOCKED')").get(w.branch));
+			request = free ? { branch: free.branch } : { branch: `feat/${preferred}-${Date.now()}`, create: true };
+		}
+		const { branch, create, task } = request;
+		let wt = worktrees.find(w => w.branch === branch);
+		if (create) {
+			if (wt || !/^[\p{L}\p{N}_.\/-]+$/u.test(branch) || runGit(paths.toplevel, ["check-ref-format", `refs/heads/${branch}`]).status !== 0) {
+				throw new Error("需要尚未使用的合法新分支名。");
+			}
+			const dir = `${paths.toplevel}--${branch.replaceAll("/", "-")}`;
+			if (fs.existsSync(dir)) throw new Error(`工作树路径已存在：${dir}`);
+			const writer = commitConfigWriter(paths.commonDir);
+			const added = runGit(paths.toplevel, ["worktree", "add", "-b", branch, dir, main.headSha], 60_000);
+			if (added.status !== 0) throw new Error(added.stderr || "创建工作树失败。");
+			wt = listGitWorktrees(paths.toplevel).find(w => w.branch === branch && w.key === worktreeKey(dir));
+			if (wt && writer) initCommitConfig(wt.path, writer);
+		}
+		if (!wt) throw new Error(`没有找到分支 ${branch} 的工作树，新建请显式指定 --new。`);
+		const { path: dir, key } = wt;
+		const binding = bindingFor(db, key);
+		if (request.resumeId && binding?.session_id !== request.resumeId) throw new Error("原会话绑定已变化，已取消补员。");
+		const agent = binding ? (binding.session_id.startsWith("agy:") ? "agy" : "omp") : preferred;
+		if (request.agent && agent !== request.agent || task && agent !== "agy") throw new Error("工作树已绑定其他程序，只能恢复原会话。");
+		const target = resolveRepoPaths(dir);
+		if (!target || worktreeKey(target.commonDir) !== worktreeKey(paths.commonDir) || worktreeKey(target.toplevel) !== key ||
+			currentBranchAndHead(dir).branch !== branch || (!binding && !clean(dir))) throw new Error("目标工作树不可用、分支已变化或含未提交文件。");
+		if (!binding && (db.query("SELECT 1 FROM todo_tasks WHERE assigned_branch=? AND status IN ('ASSIGNED','IN_PROGRESS','IN_REVIEW','BLOCKED')").get(branch) ||
+			db.query("SELECT 1 FROM merge_requests WHERE source_branch=? AND status NOT IN ('MERGED','SUPERSEDED','REJECTED')").get(branch))) {
+			throw new Error("已有在途任务，请原会话使用 /merge-join，禁止自动接管。");
+		}
+		const action = "start_member:" + branch;
+		const fresh = currentBranchAndHead(paths.toplevel);
+		const sessionId = binding?.session_id ?? (agent === "omp" ? crypto.randomUUID() : null);
+		const ticket = crypto.randomUUID();
+		withImmediateTx(db, () => {
+			requireOwner();
+			const policy = getMeta(db);
+			if (policy.paused || policy.target_branch !== main.branch || fresh.branch !== main.branch || fresh.headSha !== main.headSha ||
+				(auto && !policy.todo_auto_dispatch) || (configured && policy.member_agent !== meta.member_agent)) {
+				throw new Error("配置或主分支已变化，已取消启动。");
+			}
+			if (bindingFor(db, key)?.session_id !== binding?.session_id) throw new Error("绑定已变化，请刷新。");
+			if (online(key)) throw new Error(`${branch} 已有在线成员。`);
+			if (db.query("SELECT 1 FROM queue_events WHERE action = ? AND created_at > ? LIMIT 1").get(action, Date.now() - 30_000)) {
+				throw new Error(`${branch} 近期已请求启动，请 30 秒后重试。`);
+			}
+			if (auto) {
+				if (db.query("SELECT 1 FROM team_launch WHERE expires>? LIMIT 1").get(Date.now())) throw new Error("已有成员正在启动。");
+				if (!db.query("UPDATE team_runtime SET budget=budget-1 WHERE worktree_key=? AND session_id=? AND pid=? AND budget>0")
+					.run(mainKey, mainSessionId, pid).changes) throw new Error("没有自动补员额度。");
+			}
+			db.query("DELETE FROM team_launch WHERE expires<=?").run(Date.now());
+			db.query("INSERT INTO team_launch(worktree_key,branch,directory,agent,session_id,resume,owner,owner_pid,ticket,expires,task) VALUES(?,?,?,?,?,?,?,?,?,?,?)")
+				.run(key, branch, dir, agent, sessionId, Number(!!binding), mainSessionId, pid, ticket, Date.now() + 90_000, task ?? null);
+			if (sessionId && !binding) {
+				db.query("INSERT INTO session_bindings(worktree_key,session_id) VALUES(?,?)").run(key, sessionId);
+				db.query("INSERT INTO peers(worktree_key,worktree_path,branch,role,agent_state,updated_at) VALUES(?,?,?,'dev','offline',?) " +
+					"ON CONFLICT(worktree_key) DO UPDATE SET worktree_path=excluded.worktree_path, branch=excluded.branch, role='dev', " +
+					"agent_state='offline', omp_pid=NULL, session_id=NULL, tern_pane=NULL, updated_at=excluded.updated_at").run(key, dir, branch, Date.now());
+			}
+			logEvent(db, null, "main", action, null, null, sessionId ?? agent);
+		});
+		return { branch, agent, session_id: sessionId, resumed: !!binding, worktree_path: dir, created: Boolean(create),
+			message: "已请求 Tern 在新标签页启动 " + branch + " · " + agent + "。请等待工作树面板显示在线后再派发。" };
+	} finally { db.close(); }
+}

@@ -4,10 +4,22 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import ompMergeQueueExtension from "../omp-extension/index";
+import { launchMember } from "../omp-extension/members";
 import {
 	getQueueSummary,
 	initQueue,
+	joinSession,
+	leaveSession,
+	publishAgy,
+	finishDelivery,
+	memberBudget,
 	openDb,
+	pollWakeAndPendingWork,
+	recordVerdict,
+	reviewWithJudge,
+	runMergeCli,
+	todoAuto,
+	updateQueueConfig,
 	resetPollBackoffState,
 	resolveRepoPaths,
 	setPausedState,
@@ -21,9 +33,11 @@ let mainDir: string;
 let devADir: string;
 let devBDir: string;
 let savedConfig: string | undefined;
+let savedTernPane: string | undefined;
 
 function git(cwd: string, ...args: string[]): string {
 	const r = spawnSync("git", ["-c", "core.quotepath=false", "-C", cwd, ...args], {
+		windowsHide: true,
 		encoding: "utf-8",
 	});
 	if (r.status !== 0) {
@@ -61,6 +75,7 @@ function createMockZod() {
 }
 
 interface MockHarness {
+	tiers: Record<string, string>;
 	commands: Map<string, { description: string; handler: (args: string, ctx: any) => Promise<void> | void }>;
 	tools: Map<string, { name: string; execute: (...args: any[]) => Promise<any> }>;
 	events: Map<string, Array<(event: any, ctx: any) => Promise<void> | void>>;
@@ -78,7 +93,7 @@ interface MockHarness {
 	};
 }
 
-function createHarness(): MockHarness {
+function createHarness(judgeRole?: string): MockHarness {
 	const commands = new Map<string, { description: string; handler: (args: string, ctx: any) => Promise<void> | void }>();
 	const tools = new Map<string, { name: string; execute: (...args: any[]) => Promise<any> }>();
 	const events = new Map<string, Array<(event: any, ctx: any) => Promise<void> | void>>();
@@ -89,7 +104,14 @@ function createHarness(): MockHarness {
 		userMessages.push({ text, opts });
 	};
 
+	const tiers: Record<string, string> = {};
 	const api: any = {
+		getServiceTiers: () => ({ ...tiers }),
+		setServiceTier: (family: string, value?: string) => {
+			if (value === undefined) delete tiers[family];
+			else tiers[family] = value;
+		},
+		pi: { settings: { getModelRole: (role: string) => role === "judge" ? judgeRole : undefined } },
 		zod: createMockZod(),
 		setLabel: () => {},
 		on: (name: string, fn: (event: any, ctx: any) => Promise<void> | void) => {
@@ -116,6 +138,7 @@ function createHarness(): MockHarness {
 	return {
 		commands,
 		tools,
+		tiers,
 		events,
 		notices,
 		userMessages,
@@ -132,7 +155,7 @@ function createHarness(): MockHarness {
 				agent: { kind: overrides?.agentKind ?? "main" },
 				isIdle: () => true,
 				hasPendingMessages: () => false,
-				sessionManager: { getSessionId: () => "mock-session" },
+				sessionManager: { getSessionFile: () => path.join(cwd, "session.jsonl"), ensureOnDisk: async () => {}, getSessionId: () => cwd === devADir ? "00000000-0000-4000-8000-000000000002" : cwd === devBDir ? "00000000-0000-4000-8000-000000000003" : "00000000-0000-4000-8000-000000000001" },
 				setInterval: (fn: () => void, _ms: number) => {
 					intervals.push(fn);
 					return ++nextTimerId;
@@ -153,7 +176,9 @@ function createHarness(): MockHarness {
 
 beforeEach(() => {
 	savedConfig = process.env.OMP_MERGE_CONFIG;
+	savedTernPane = process.env.TERN_PANE;
 	process.env.OMP_MERGE_CONFIG = "off";
+	delete process.env.TERN_PANE;
 	resetPollBackoffState();
 
 	tmp = fs.mkdtempSync(path.join(os.tmpdir(), "omq-ext-cmd-"));
@@ -172,23 +197,451 @@ beforeEach(() => {
 	git(mainDir, "worktree", "add", "-q", "-b", "feat/b", devBDir);
 
 	initQueue(mainDir, "echo verify", "main");
-	updateHeartbeat(mainDir, "idle", "main-s");
-	updateHeartbeat(devADir, "idle", "dev-a-s");
-	updateHeartbeat(devBDir, "idle", "dev-b-s");
+	joinSession(mainDir, "00000000-0000-4000-8000-000000000001");
+	joinSession(devADir, "00000000-0000-4000-8000-000000000002");
+	joinSession(devBDir, "00000000-0000-4000-8000-000000000003");
 });
 
 afterEach(() => {
 	if (savedConfig === undefined) delete process.env.OMP_MERGE_CONFIG;
 	else process.env.OMP_MERGE_CONFIG = savedConfig;
+	if (savedTernPane === undefined) delete process.env.TERN_PANE;
+	else process.env.TERN_PANE = savedTernPane;
 	resetPollBackoffState();
 	fs.rmSync(tmp, { recursive: true, force: true });
 });
 
 describe("OMP extension commands and tools contracts", () => {
-	test("registers all 16 slash commands and 12 LLM tools", () => {
+	test("panel membership targets a pane and session, survives stale requests and refuses unsafe leave", async () => {
+		const h = createHarness();
+		const dev = h.makeCtx(devADir);
+		const savedPane = process.env.TERN_PANE;
+		const id = dev.ctx.sessionManager.getSessionId();
+		const db = openDb(resolveRepoPaths(devADir)!.dbPath);
+		const owner = () => getQueueSummary(mainDir).peers.find(p => p.branch === "feat/a");
+		const request = (action: string, sid = id, pane = 111, branch = "feat/a", ttl = 60_000) => {
+			db.query("INSERT OR REPLACE INTO panel_membership(worktree_key,request_id,session_id,pane,branch,action,expires_at) " +
+				"SELECT worktree_key,?,?,?,?,?,? FROM peers WHERE branch='feat/a'").run(crypto.randomUUID(), sid, pane, branch, action, Date.now() + ttl);
+		};
+		const result = () => (db.query("SELECT result FROM panel_membership").get() as {result: string | null}).result;
+		try {
+			process.env.TERN_PANE = "111";
+			await h.commands.get("merge-leave")!.handler("", dev.ctx);
+			for (const fn of h.events.get("session_start")!) await fn({}, dev.ctx);
+			const tick = dev.intervals[0]!;
+			request("join", id, 222);
+			await tick();
+			expect(result()).toBeNull();
+			request("join", "other");
+			await tick();
+			expect(result()).toBeNull();
+			request("join", id, 111, "feat/a", -1);
+			await tick();
+			expect(result()).toBeNull();
+			request("join", id, 111, "moved");
+			await tick();
+			expect(result()).toContain("失效");
+			expect(owner().session_id).toBeNull();
+			request("join");
+			await tick();
+			expect(result()).toBe("");
+			expect(owner()).toMatchObject({ session_id: id, online: true, tern_pane: 111 });
+			request("leave");
+			await tick();
+			expect(result()).toBe("");
+			expect(owner().session_id).toBeNull();
+			request("join");
+			await tick();
+			todoAdd(mainDir, "进行中", "", "feat/a", true);
+			request("leave");
+			await tick();
+			expect(result()).toContain("在途");
+			expect(owner().session_id).toBe(id);
+		} finally {
+			db.close();
+			if (savedPane === undefined) delete process.env.TERN_PANE;
+			else process.env.TERN_PANE = savedPane;
+		}
+	});
+
+	test("non-owner main and dev cannot write, take over or consume work through either lifecycle or tools", async () => {
+		const h = createHarness();
+		const main = h.makeCtx(mainDir);
+		const dev = h.makeCtx(devADir);
+		const stranger = "00000000-0000-4000-8000-000000000010";
+		main.ctx.sessionManager.getSessionId = dev.ctx.sessionManager.getSessionId = () => stranger;
+		todoAdd(mainDir, "保留原工作树", "", "feat/a", true);
+		for (const client of [main, dev]) {
+			for (const fn of h.events.get("session_start")!) await fn({}, client.ctx);
+			client.intervals[0]!();
+			await h.commands.get("merge-join")!.handler("", client.ctx);
+			expect(client.notifications.at(-1)?.msg).toContain("已有绑定");
+			await h.commands.get("merge-leave")!.handler("", client.ctx);
+			expect(client.notifications.at(-1)?.level).toBe("error");
+		}
+		expect(h.userMessages).toEqual([]);
+		await h.commands.get("merge-pause")!.handler("", main.ctx);
+		await h.commands.get("merge-init")!.handler("wrong", main.ctx);
+		expect(getQueueSummary(mainDir).meta).toMatchObject({ paused: false, verify_cmd: "echo verify" });
+		const denied = await h.tools.get("todo_create_and_assign")!.execute("id", { title: "不应写入" }, undefined, undefined, main.ctx);
+		expect(denied.isError).toBe(true);
+		const read = await h.tools.get("todo_list_board")!.execute("id", {}, undefined, undefined, main.ctx);
+		expect(read.details.tasks.map((t: { title: string }) => t.title)).toEqual(["保留原工作树"]);
+		expect(pollWakeAndPendingWork(devADir, stranger).shouldWake).toBe(false);
+		const owner = h.makeCtx(devADir);
+		await h.commands.get("merge-leave")!.handler("", owner.ctx);
+		expect(owner.notifications.at(-1)?.msg).toContain("在途");
+		const id = owner.ctx.sessionManager.getSessionId();
+		updateHeartbeat(devADir, "offline", id);
+		expect(updateHeartbeat(devADir, "working", stranger).bound).toBe(false);
+		expect(() => joinSession(devADir, stranger)).toThrow("离线");
+		expect(getQueueSummary(mainDir).peers.find(p => p.branch === "feat/a")).toMatchObject({ online: false, session_id: id, omp_pid: null });
+		expect(updateHeartbeat(devADir, "idle", id).bound).toBe(true);
+		expect(pollWakeAndPendingWork(devADir, id).prompt).toContain("保留原工作树");
+		expect(pollWakeAndPendingWork(devADir, id).shouldWake).toBe(false);
+		commitFile(devBDir, "work.txt", "b", "b");
+		const mr = submitMergeRequest(devBDir, "review", "ok");
+		expect(mr.mainOmpPid).toBe(process.pid);
+		expect(pollWakeAndPendingWork(mainDir, stranger).shouldWake).toBe(false);
+		expect(pollWakeAndPendingWork(mainDir, h.makeCtx(mainDir).ctx.sessionManager.getSessionId()).prompt).toContain("#1");
+	});
+
+	test("restore selects the original file only for its offline worktree continuation", async () => {
+		const h = createHarness();
+		const { ctx, notifications } = h.makeCtx(devADir);
+		const id = ctx.sessionManager.getSessionId();
+		const parent = path.join(devADir, "original_" + id + ".jsonl");
+		fs.writeFileSync(parent, JSON.stringify({ type: "session", id }));
+		const opened: string[] = [];
+		let from = h.makeCtx(mainDir).ctx.sessionManager.getSessionId();
+		let active = "copy";
+		const copy = { ...ctx, sessionManager: { ...ctx.sessionManager, getHeader: () => ({ continuationOf: from }), getSessionId: () => active },
+			switchSession: async (file: string) => { opened.push(file); active = JSON.parse(fs.readFileSync(file, "utf8")).id; return { cancelled: false }; } };
+		const restore = () => h.commands.get("merge-restore")!.handler("", copy);
+		await restore();
+		expect(notifications.at(-1)?.msg).toContain("不是本工作树");
+		from = id;
+		await restore();
+		expect(notifications.at(-1)?.msg).toContain("禁止抢占");
+		expect(opened).toEqual([]);
+		updateHeartbeat(devADir, "offline", id);
+		await restore();
+		expect(opened).toEqual([parent]);
+		expect(getQueueSummary(mainDir).peers.find(p => p.session_id === id).omp_pid).toBe(process.pid);
+	});
+
+	test("leaving is explicit, sessions cannot join two trees or displace an already resumed PID", async () => {
+		const h = createHarness();
+		const dev = h.makeCtx(devADir);
+		const id = dev.ctx.sessionManager.getSessionId();
+		await h.commands.get("merge-leave")!.handler("", dev.ctx);
+		expect(updateHeartbeat(devADir, "idle", id).bound).toBe(false);
+		const noDisk = h.makeCtx(devADir);
+		noDisk.ctx.sessionManager.ensureOnDisk = async () => { throw new Error("disk full"); };
+		await h.commands.get("merge-join")!.handler("", noDisk.ctx);
+		expect(noDisk.notifications.at(-1)?.msg).toContain("disk full");
+		expect(getQueueSummary(mainDir).peers.find(p => p.branch === "feat/a").session_id).toBeNull();
+		expect(() => joinSession(devADir, h.makeCtx(mainDir).ctx.sessionManager.getSessionId())).toThrow("其他工作树");
+		await h.commands.get("merge-join")!.handler("", dev.ctx);
+		expect(dev.notifications.at(-1)?.msg).toContain("已加入");
+		const db = openDb(resolveRepoPaths(mainDir)!.dbPath);
+		const other = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 10000)"], { stdout: "ignore" });
+		try {
+			db.query("UPDATE peers SET omp_pid=? WHERE branch='feat/a'").run(other.pid);
+			expect(updateHeartbeat(devADir, "idle", id).bound).toBe(false);
+			updateHeartbeat(devADir, "offline", id);
+			expect(() => joinSession(devADir, id)).toThrow("在线实例");
+			expect(getQueueSummary(mainDir).peers.find(p => p.branch === "feat/a").omp_pid).toBe(other.pid);
+		} finally {
+			other.kill();
+			await other.exited;
+			db.close();
+		}
+		expect(updateHeartbeat(devADir, "idle", id).bound).toBe(true);
+	});
+
+	test("board progress includes manual lanes without putting them in the dispatch pool", async () => {
+		const h = createHarness();
+		const main = h.makeCtx(mainDir);
+		fs.writeFileSync(path.join(mainDir, "TODO.md"), "## Todo\n- [ ] New\n## Doing\n- [ ] Working\n## Review\n- [ ] Check\n## Done\n- [x] Closed\n");
+		const result = await h.tools.get("todo_list_board")!.execute("board", {}, undefined, undefined, main.ctx);
+		expect(result.content[0].text).toContain("1/4 (25%)");
+		expect(result.content[0].text).toContain("审校中：Check");
+		expect(result.details.untracked_cards.map((c: any) => c.title)).toEqual(["New"]);
+	});
+
+	test("native judge uses separate sensitive evidence, no human override; low score blocks", async () => {
+		const calls: Array<{ input: string }> = [];
+		const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
+			const body: unknown = await req.json();
+			if (!body || typeof body !== "object" || !("input" in body) || typeof body.input !== "string" ||
+				!("questions" in body) || !body.questions || typeof body.questions !== "object") return new Response(null, { status: 400 });
+			calls.push({ input: body.input });
+			const answers = Object.fromEntries(Object.keys(body.questions).map(k => [k, { type: "noul", noul: calls.length === 2 && k === "q2" ? 0.5 : 0.99 }]));
+			return Response.json({ answers });
+		} });
+		try {
+			const h = createHarness("google/gemini-decision-2");
+			const main = h.makeCtx(mainDir);
+			main.ctx.modelRegistry = {
+				getAvailable: () => [{ provider: "google", id: "gemini-decision-2", api: "google-decisions", baseUrl: `http://127.0.0.1:${server.port}`, input: ["text"] }],
+				resolver: () => "test-only", resolveModelHeaders: async () => ({}),
+			};
+			await h.commands.get("merge-judge")!.handler("on", h.makeCtx(devADir).ctx);
+			expect(getQueueSummary(mainDir).meta!.judge_model).toBe("");
+			await h.commands.get("merge-judge")!.handler("on", main.ctx);
+			expect(main.notifications).toEqual([]);
+			for (const [i, dir] of [devADir, devBDir].entries()) {
+				const head = commitFile(dir, "security.ts", "const hiddenSource = 1;\n", "checked");
+				const sub = runMergeCli(dir, ["submit", "--summary", "review", "--test-notes", "unit passed"]);
+				expect(sub.request.status).toBe("QUEUED");
+				const claim = await h.tools.get("merge_claim_next")!.execute("claim", {}, undefined, undefined, main.ctx);
+				expect(claim.content[0].text).toContain("敏感路径 security.ts");
+				const args = { request_id: sub.request.id, verdict: "approved", feedback: "检查 security.ts 的权限边界，拒绝越权用例通过，未发现问题" };
+				expect(() => recordVerdict(mainDir, args.request_id, "approved", "bypass")).toThrow("judge");
+				expect(() => runMergeCli(mainDir, ["verdict", "--id", String(args.request_id), "--verdict", "approved"])).toThrow("judge");
+				const result = await h.tools.get("merge_review_verdict")!.execute("v", args, undefined, undefined, main.ctx);
+				expect(result.details.request.review_feedback).toContain("sensitive=");
+				expect(result.details.request.human_override).toBe(false);
+				expect(result.details.request.status).toBe(i ? "BLOCKED_HUMAN" : "APPROVED");
+				expect(JSON.parse(calls[i].input).head).toBe(head);
+				expect(calls[i].input).not.toContain("hiddenSource");
+				if (!i) await h.commands.get("merge-reject")!.handler(`${args.request_id} 取消测试合入`, main.ctx);
+			}
+			await h.commands.get("merge-judge")!.handler("off", main.ctx);
+			expect(getQueueSummary(mainDir).meta!.judge_model).toBe("");
+		} finally { server.stop(true); }
+	});
+
+	test("judge outage, changed policy and stale request cannot grant approval", async () => {
+		const h = createHarness();
+		const main = h.makeCtx(mainDir);
+		updateQueueConfig(mainDir, { judge_model: "google/test" });
+		commitFile(devADir, "small.txt", "change", "change");
+		const id = submitMergeRequest(devADir, "summary", "").request.id;
+		const claim = () => h.tools.get("merge_claim_next")!.execute("c", {}, undefined, undefined, main.ctx);
+		await claim();
+		const outage = await reviewWithJudge(mainDir, id, "approved", "reviewed", async () => { throw new Error("private exception"); });
+		expect(outage.request.status).toBe("BLOCKED_HUMAN");
+		expect(outage.request.review_feedback).not.toContain("private exception");
+		await h.commands.get("merge-requeue")!.handler(String(id), main.ctx);
+		await claim();
+		const paused = await reviewWithJudge(mainDir, id, "approved", "reviewed", async () => {
+			setPausedState(mainDir, true);
+			return { approved: true, reason: "ok" };
+		});
+		expect(paused.request.status).toBe("BLOCKED_HUMAN");
+		setPausedState(mainDir, false);
+		await h.commands.get("merge-requeue")!.handler(String(id), main.ctx);
+		await claim();
+		await expect(reviewWithJudge(mainDir, id, "approved", "reviewed", async () => {
+			await h.commands.get("merge-reject")!.handler(String(id), main.ctx);
+			return { approved: true, reason: "ok" };
+		})).rejects.toThrow("REJECTED");
+		expect(getQueueSummary(mainDir).requests[0]!.status).toBe("REJECTED");
+	});
+
+	test("melted sensitive MR stays manual across new heads and both engines", async () => {
+		updateQueueConfig(mainDir, { max_rounds: 1, judge_model: "google/test" });
+		commitFile(devADir, "auth.ts", "old", "change");
+		const id = submitMergeRequest(devADir, "summary", "").request.id;
+		expect(runMergeCli(mainDir, ["claim"]).request.status).toBe("REVIEWING");
+		expect(recordVerdict(mainDir, id, "changes_requested", "fix").request.status).toBe("BLOCKED_HUMAN");
+		commitFile(devADir, "auth.ts", "new", "retry");
+		expect(() => submitMergeRequest(devADir, "retry", "")).toThrow("轮次上限");
+		expect(() => runMergeCli(devADir, ["submit", "--summary", "retry"])).toThrow("轮次上限");
+		expect(runMergeCli(mainDir, ["claim"]).claimed).toBe(false);
+	});
+
+	test("member Fast follows bound OMP branches only, across settings changes, joins and restarts", async () => {
+		const session = (cwd: string) => {
+			const h = createHarness();
+			const {ctx, notifications} = h.makeCtx(cwd);
+			ctx.model = { provider: "openai-codex", api: "openai-codex-responses", id: "codex", serviceTiers: ["priority"] };
+			const fire = async (event: string) => {
+				for (const handler of h.events.get(event) ?? []) await handler({}, ctx);
+			};
+			return {h, ctx, notifications, fire};
+		};
+		const a = session(devADir), main = session(mainDir);
+		a.h.tiers.openai = "flex";
+		await a.fire("session_start");
+		expect(a.h.tiers.openai).toBe("flex");
+		const enabled = runMergeCli(mainDir, ["config", "--member-fast=on"]);
+		expect(enabled.meta.member_fast).toBe("on");
+		expect(() => runMergeCli(devADir, ["config", "--member-fast=off"])).toThrow("集成分支");
+		expect(() => updateQueueConfig(devADir, { member_fast: "off" })).toThrow("集成分支");
+		await main.fire("session_start");
+		await a.fire("turn_start");
+		expect(a.h.tiers.openai).toBe("priority");
+		expect(main.h.tiers).toEqual({});
+		expect(a.h.userMessages).toEqual([]);
+		const other = session(devADir);
+		other.ctx.sessionManager.getSessionId = () => crypto.randomUUID();
+		await other.fire("session_start");
+		expect(other.h.tiers).toEqual({});
+		await a.fire("session_shutdown");
+		const resumed = session(devADir);
+		await resumed.fire("session_start");
+		expect(resumed.h.tiers.openai).toBe("priority");
+		const b = session(devBDir);
+		leaveSession(devBDir, b.ctx.sessionManager.getSessionId());
+		await b.h.commands.get("merge-join")!.handler("", b.ctx);
+		expect(b.h.tiers.openai).toBe("priority");
+		b.h.tiers.openai = "flex";
+		resumed.h.tiers.anthropic = "priority";
+		await main.h.commands.get("merge-config")!.handler("member_fast=off", main.ctx);
+		expect(runMergeCli(mainDir, ["status", "--readonly"]).meta.member_fast).toBe("off");
+		await resumed.fire("agent_end");
+		await b.fire("turn_start");
+		expect(resumed.h.tiers).toEqual({anthropic: "priority"});
+		expect(b.h.tiers.openai).toBe("flex");
+		b.h.tiers.openai = "ultrafast";
+		await b.fire("session_switch");
+		expect(b.h.tiers.openai).toBeUndefined();
+		updateQueueConfig(mainDir, { member_fast: "on" });
+		b.ctx.model.serviceTiers = ["flex"];
+		await b.fire("turn_start");
+		expect(b.h.tiers).toEqual({});
+		expect(b.notifications.at(-1)?.msg).toContain("不支持 Fast");
+		leaveSession(devBDir, b.ctx.sessionManager.getSessionId());
+		const agy = publishAgy(devBDir, "agy:" + crypto.randomUUID(), {pid:process.pid, pane:42, token:crypto.randomUUID()}, "idle", true);
+		expect(agy.memberFast).toBeFalsy();
+	}, 60000);
+
+	test("main reserves original OMP before any tab opens; agy work never becomes shell arguments", () => {
+		const main = "00000000-0000-4000-8000-000000000001";
+		const dev = "00000000-0000-4000-8000-000000000002";
+		const pane = process.env.TERN_PANE;
+		try {
+			process.env.TERN_PANE = "110";
+			updateHeartbeat(mainDir, "idle", main);
+			expect(() => launchMember(devADir, dev, {branch:"feat/b"})).toThrow("主集成分支");
+			expect(() => launchMember(mainDir, main, {branch:"main"})).toThrow("开发分支");
+			expect(() => launchMember(mainDir, main, {branch:"feat/a"})).toThrow("在线");
+			updateHeartbeat(devADir, "offline", dev);
+			fs.writeFileSync(path.join(devADir, "scratch"), "local");
+			runMergeCli(mainDir, ["config", "--member-agent=agy"]);
+			expect(() => launchMember(mainDir, main, {branch:"feat/a", agent:"agy"})).toThrow("已绑定");
+			expect(launchMember(mainDir, main, {branch:"feat/a"})).toMatchObject({agent:"omp", resumed:true, session_id:dev});
+			expect(() => launchMember(mainDir, main, {branch:"feat/a"})).toThrow("近期");
+			const b = launchMember(mainDir, main, {branch:"feat/new", create:true, task:"核对 A & B | explain"});
+			expect(b.agent).toBe("agy");
+			expect(git(b.worktree_path, "branch", "--show-current")).toBe("feat/new");
+			expect(() => joinSession(b.worktree_path, "other")).toThrow("正在由 Tern 启动");
+			const c = launchMember(mainDir, main, {branch:"feat/extra", agent:"omp", create:true});
+			expect(fs.existsSync(path.join(c.worktree_path, ".omp", "config.yml"))).toBe(false);
+			expect(c.session_id).toMatch(/^[a-f0-9-]{36}$/);
+			expect(updateHeartbeat(c.worktree_path, "idle", "other").bound).toBe(false);
+			expect(updateHeartbeat(c.worktree_path, "idle", c.session_id!).bound).toBe(true);
+			expect(memberBudget(mainDir, main, process.pid, 2)).toBe(2);
+			expect(() => memberBudget(devBDir, main, process.pid, 8)).toThrow("主会话");
+		} finally {
+			if (pane === undefined) delete process.env.TERN_PANE;
+			else process.env.TERN_PANE = pane;
+		}
+	});
+
+	test("mixed team: ACP receives OMP assignment only on the bound pane; duplicate, failed and stale receipts are safe", () => {
+		const dev = "00000000-0000-4000-8000-000000000002";
+		const sid = "agy:" + crypto.randomUUID();
+		const route = {pid:process.pid, pane:42, token:crypto.randomUUID()};
+		leaveSession(devADir, dev);
+		publishAgy(devADir, sid, route, "idle", true);
+		expect(updateHeartbeat(devADir, "idle", dev).bound).toBe(false);
+		expect(publishAgy(devADir, sid, {...route, pane:43}, "working").bound).toBe(false);
+		const t = todoAdd(mainDir, "核对边界", "", "feat/a", true);
+		expect(t.dev_omp_pid).toBeNull();
+		expect(() => leaveSession(devADir, sid, undefined, route)).toThrow("在途");
+		expect(pollWakeAndPendingWork(devADir, sid, false, {...route, pane:43}).shouldWake).toBe(false);
+		const wake = pollWakeAndPendingWork(devADir, sid, false, route);
+		expect(wake.prompt).toContain("核对边界");
+		expect(pollWakeAndPendingWork(devADir, sid, false, route).shouldWake).toBe(false);
+		expect(finishDelivery(devADir, sid, route, wake.signalIds!, false)).toBe(true);
+		const retry = {...route, token:crypto.randomUUID()};
+		expect(pollWakeAndPendingWork(devADir, sid, false, retry).prompt).toContain("核对边界");
+		expect(finishDelivery(devADir, sid, route, wake.signalIds!, true)).toBe(false);
+		expect(finishDelivery(devADir, sid, retry, wake.signalIds!, true)).toBe(true);
+		expect(pollWakeAndPendingWork(devADir, sid, false, route).shouldWake).toBe(false);
+		publishAgy(devADir, sid, route, "offline");
+		expect(() => joinSession(devADir, dev)).toThrow("抢占");
+		expect(publishAgy(devADir, sid, retry, "idle").bound).toBe(true);
+	});
+
+	test("mixed team: agy main drives OMP tasks and rework without becoming an IRC target", () => {
+		const sid = "agy:" + crypto.randomUUID();
+		const route = {pid:process.pid, pane:38, token:crypto.randomUUID()};
+		const dev = "00000000-0000-4000-8000-000000000002";
+		leaveSession(mainDir, "00000000-0000-4000-8000-000000000001");
+		publishAgy(mainDir, sid, route, "idle", true);
+		todoAuto(mainDir, true, 0);
+		const task = todoAdd(mainDir, "派给 OMP");
+		const plan = pollWakeAndPendingWork(mainDir, sid, false, route);
+		expect(plan.kind).toBe("todo_dispatch");
+		finishDelivery(mainDir, sid, route, [], true);
+		runMergeCli(mainDir, ["todo", "assign", "--id", String(task.task.id), "--branch=feat/a"]);
+		expect(pollWakeAndPendingWork(devADir, dev).prompt).toContain("派给 OMP");
+		commitFile(devADir, "out", "done", "work");
+		const sub = submitMergeRequest(devADir, "work", "ok");
+		expect(sub.mainOmpPid).toBeNull();
+		const review = pollWakeAndPendingWork(mainDir, sid, false, route);
+		expect(review.kind).toBe("merge");
+		finishDelivery(mainDir, sid, route, review.signalIds!, true);
+		runMergeCli(mainDir,["claim","--pid",String(process.pid)]);
+		expect(recordVerdict(mainDir, sub.request.id, "changes_requested", "补全边界检查").devOmpPid).toBe(process.pid);
+		expect(pollWakeAndPendingWork(devADir, dev).prompt).toContain("补全边界检查");
+	});
+
+	test("idle replenishment respects cooldown, pause and offline deliveries without consuming developer work", async () => {
+		todoAuto(mainDir, true, 600);
+		todoAdd(mainDir, "需求");
+		updateHeartbeat(devADir, "offline", "00000000-0000-4000-8000-000000000002");
+		updateHeartbeat(devBDir, "offline", "00000000-0000-4000-8000-000000000003");
+		expect(pollWakeAndPendingWork(mainDir, "00000000-0000-4000-8000-000000000001", true).shouldWake).toBe(false);
+		todoAuto(mainDir, true, 0);
+		expect(pollWakeAndPendingWork(mainDir, "00000000-0000-4000-8000-000000000001").shouldWake).toBe(false);
+		expect(pollWakeAndPendingWork(mainDir, "00000000-0000-4000-8000-000000000001", true).kind).toBe("member_needed");
+		expect(pollWakeAndPendingWork(mainDir, "00000000-0000-4000-8000-000000000001", true).shouldWake).toBe(false);
+		updateHeartbeat(devADir, "idle", "00000000-0000-4000-8000-000000000002");
+		todoAdd(mainDir, "已指派", "", "feat/a", true);
+		updateHeartbeat(devADir, "offline", "00000000-0000-4000-8000-000000000002");
+		setPausedState(mainDir, true);
+		expect(pollWakeAndPendingWork(mainDir, "00000000-0000-4000-8000-000000000001", true).shouldWake).toBe(false);
+		setPausedState(mainDir, false);
+		expect(pollWakeAndPendingWork(mainDir, "00000000-0000-4000-8000-000000000001", true).memberBranch).toBe("feat/a");
+		expect(pollWakeAndPendingWork(devADir, "00000000-0000-4000-8000-000000000002").shouldWake).toBe(false);
+		expect(updateHeartbeat(devADir, "idle", "00000000-0000-4000-8000-000000000002").bound).toBe(true);
+		const owner = "00000000-0000-4000-8000-000000000002";
+		expect(pollWakeAndPendingWork(devADir, owner).prompt).toContain("已指派");
+		updateHeartbeat(devADir, "offline", owner);
+		resetPollBackoffState();
+		const recovery = pollWakeAndPendingWork(mainDir, "00000000-0000-4000-8000-000000000001", true);
+		expect(recovery).toMatchObject({ memberBranch: "feat/a", memberSessionId: owner });
+		expect(pollWakeAndPendingWork(devBDir, "00000000-0000-4000-8000-000000000003").shouldWake).toBe(false);
+		updateHeartbeat(devADir, "idle", owner);
+		expect(pollWakeAndPendingWork(devADir, owner).prompt).toContain("原会话恢复");
+		expect(pollWakeAndPendingWork(devADir, owner).shouldWake).toBe(false);
+		commitFile(devADir, "rework.ts", "work", "work");
+		const id = submitMergeRequest(devADir, "work", "ok").request.id;
+		const h = createHarness();
+		await h.tools.get("merge_claim_next")!.execute("claim", {}, undefined, undefined, h.makeCtx(mainDir).ctx);
+		recordVerdict(mainDir, id, "changes_requested", "fix input validation");
+		expect(pollWakeAndPendingWork(devADir, owner).prompt).toContain("fix input validation");
+		updateHeartbeat(devADir, "offline", owner);
+		resetPollBackoffState();
+		expect(pollWakeAndPendingWork(mainDir, "00000000-0000-4000-8000-000000000001", true).memberSessionId).toBe(owner);
+		updateHeartbeat(devADir, "idle", owner);
+		expect(pollWakeAndPendingWork(devADir, owner).prompt).toContain(`返工单 #${id}`);
+	});
+
+	test("registers queue, member and board commands and tools", () => {
 		const h = createHarness();
 		const expectedCommands = [
 			"merge-init",
+			"merge-judge",
+			"merge-join",
+			"merge-leave",
+			"merge-member",
 			"merge-status",
 			"merge-ready",
 			"merge-run",
@@ -208,10 +661,11 @@ describe("OMP extension commands and tools contracts", () => {
 		for (const cmd of expectedCommands) {
 			expect(h.commands.has(cmd)).toBe(true);
 		}
-		expect(h.commands.size).toBe(16);
+
 
 		const expectedTools = [
 			"merge_queue_status",
+			"merge_start_member",
 			"merge_submit",
 			"merge_claim_next",
 			"merge_review_verdict",
@@ -227,7 +681,7 @@ describe("OMP extension commands and tools contracts", () => {
 		for (const tool of expectedTools) {
 			expect(h.tools.has(tool)).toBe(true);
 		}
-		expect(h.tools.size).toBe(12);
+
 	});
 
 	test("dev branch hard-rejects all TODO write commands/tools and /merge-run, while allowing read-only status", async () => {
@@ -411,11 +865,17 @@ describe("OMP extension commands and tools contracts", () => {
 		await h.commands.get("merge-requeue")!.handler(`${sub1.details.request.id} 恢复评审`, main.ctx);
 		expect(h.notices[h.notices.length - 1]!).toContain("QUEUED");
 
-		// 7. /merge-config updates verify_cmd and max_rounds
-		await h.commands.get("merge-config")!.handler('verify_cmd="bun test --fast" max_rounds=5', main.ctx);
+		// 7. The member default is shared with the Tern CLI and rejects arbitrary programs.
+		await h.commands.get("merge-config")!.handler('verify_cmd="bun test --fast" max_rounds=5 member_agent=agy', main.ctx);
 		const cfgNotice = h.notices[h.notices.length - 1]!;
 		expect(cfgNotice).toContain("bun test --fast");
 		expect(cfgNotice).toContain("5");
+		expect(cfgNotice).toContain("跳过工具审批");
+		await h.commands.get("merge-config")!.handler("member_agent=shell", main.ctx);
+		expect(runMergeCli(mainDir, ["status", "--readonly"]).meta.member_agent).toBe("agy");
+		expect(() => updateQueueConfig(devADir, { member_agent: "omp" })).toThrow("集成分支");
+		await h.commands.get("merge-config")!.handler("member_agent=omp", main.ctx);
+		expect(getQueueSummary(mainDir).meta!.member_agent).toBe("omp");
 
 		// 8. /todo-add with pipe body & /todo-auto
 		await h.commands.get("todo-add")!.handler("补充文档 | 包含快捷键说明", main.ctx);

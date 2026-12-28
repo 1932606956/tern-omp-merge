@@ -19,7 +19,9 @@ import sys
 import time
 from pathlib import Path
 from typing import Any
+from uuid import UUID, uuid4
 
+_NO_WINDOW = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
@@ -136,6 +138,7 @@ def run_git(cwd: str, args: list[str], timeout: float = 15.0) -> subprocess.Comp
     env["GIT_OPTIONAL_LOCKS"] = "0"
     return subprocess.run(
         ["git", "-c", "core.quotepath=false", "-C", cwd, *args],
+        creationflags=_NO_WINDOW,
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -363,6 +366,7 @@ def build_review_plan(cwd: str, base_sha: str, head_sha: str, files: list[str] |
     try:
         res = subprocess.run(
             cmd_argv,
+            creationflags=_NO_WINDOW,
             cwd=top,
             capture_output=True,
             text=True,
@@ -458,6 +462,7 @@ def _require_readable_review(cwd: str, row: sqlite3.Row) -> None:
     try:
         output = subprocess.run(
             cmd_argv,
+            creationflags=_NO_WINDOW,
             cwd=cwd,
             capture_output=True,
             text=True,
@@ -667,13 +672,41 @@ CREATE INDEX IF NOT EXISTS idx_todo_dirty ON todo_tasks(board_dirty) WHERE board
 
 
 def ensure_schema_migrations(conn: sqlite3.Connection) -> None:
-    """幂等将 Schema v1 升级至 v2（补齐 todo_tasks 表与 merge_requests.todo_task_id 列）。"""
+    """幂等升级至 v2，并为已有 v2 队列补充显式 OMP 会话绑定。"""
     tables = {
         r[0]
         for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
     }
     if "merge_requests" not in tables:
         return
+
+    if "session_bindings" not in tables:
+        # 历史 peers.session_id 只是心跳，不能据此推断用户已加入。
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS session_bindings ("
+            "worktree_key TEXT PRIMARY KEY, session_id TEXT NOT NULL UNIQUE)"
+        )
+
+    if "team_launch" not in tables:
+        conn.execute("""CREATE TABLE IF NOT EXISTS team_launch (
+    worktree_key TEXT PRIMARY KEY, branch TEXT NOT NULL, directory TEXT NOT NULL, agent TEXT NOT NULL,
+    session_id TEXT, resume INTEGER NOT NULL, owner TEXT NOT NULL, owner_pid INTEGER NOT NULL,
+    ticket TEXT NOT NULL UNIQUE, expires INTEGER NOT NULL, pane INTEGER, task TEXT
+)""")
+
+    if "team_runtime" not in tables:
+        conn.execute("""CREATE TABLE IF NOT EXISTS team_runtime (
+    worktree_key TEXT PRIMARY KEY, session_id TEXT NOT NULL, pid INTEGER NOT NULL, pane INTEGER NOT NULL,
+    budget INTEGER NOT NULL DEFAULT 0, token TEXT, expires INTEGER NOT NULL DEFAULT 0
+)""")
+
+    if "panel_membership" not in tables:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS panel_membership ("
+            "worktree_key TEXT PRIMARY KEY, request_id TEXT NOT NULL UNIQUE, branch TEXT NOT NULL, "
+            "session_id TEXT NOT NULL, pane INTEGER NOT NULL, action TEXT NOT NULL CHECK(action IN ('join','leave')), "
+            "expires_at INTEGER NOT NULL, result TEXT)"
+        )
 
     mr_cols = {r[1] for r in conn.execute("PRAGMA table_info(merge_requests)").fetchall()}
     has_todo_table = "todo_tasks" in tables
@@ -711,13 +744,19 @@ def ensure_schema_migrations(conn: sqlite3.Connection) -> None:
         raise
 
 
-def open_db(db_path: str, create: bool = False) -> sqlite3.Connection:
+def open_db(db_path: str, create: bool = False, *, readonly: bool = False, migrate: bool = True) -> sqlite3.Connection:
+    if readonly:
+        conn = sqlite3.connect(Path(db_path).as_uri() + "?mode=ro", uri=True, timeout=3.0, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        return conn
     if not create and not os.path.isfile(db_path):
         raise FileNotFoundError(db_path)
     os.makedirs(os.path.dirname(db_path), exist_ok=True)
     conn = sqlite3.connect(db_path, timeout=3.0, isolation_level=None)
     try:
         conn.row_factory = sqlite3.Row
+        if not migrate:
+            return conn
         conn.execute("PRAGMA journal_mode = WAL;")
         conn.execute("PRAGMA synchronous = NORMAL;")
         conn.execute("PRAGMA foreign_keys = ON;")
@@ -758,6 +797,9 @@ def get_meta(conn: sqlite3.Connection) -> dict[str, Any]:
         "verify_cmd": raw.get("verify_cmd", ""),
         "max_rounds": _parse_int_meta(raw.get("max_rounds"), 3, 1),
         "blocked_globs": blocked,
+        "judge_model": raw.get("judge_model", ""),
+        "member_agent": "agy" if raw.get("member_agent") == "agy" else "omp",
+        "member_fast": raw["member_fast"] if raw.get("member_fast") in ("on", "off") else "",
         "merge_strategy": raw.get("merge_strategy", "ff-first"),
         "todo_auto_dispatch": raw.get("todo_auto_dispatch", "0") == "1",
         "todo_cooldown_sec": _parse_int_meta(raw.get("todo_cooldown_sec"), DEFAULT_TODO_COOLDOWN_SEC, 0),
@@ -787,6 +829,9 @@ def sync_policy_file(policy_path: str, meta: dict[str, Any]) -> None:
         "max_rounds": meta["max_rounds"],
         "merge_strategy": meta["merge_strategy"],
         "blocked_globs": meta["blocked_globs"],
+        "judge_model": meta["judge_model"],
+        "member_agent": meta["member_agent"],
+        "member_fast": meta["member_fast"],
         "todo_auto_dispatch": meta["todo_auto_dispatch"],
         "todo_cooldown_sec": meta["todo_cooldown_sec"],
         "todo_file": meta["todo_file"],
@@ -854,12 +899,12 @@ def sync_todo_task_on_mr_change(
 ) -> int | None:
     """阶段一：在同一个 SQLite 写事务内同步更新关联的 todo_tasks.status 并置 board_dirty=1。"""
     task_row = conn.execute(
-        "SELECT t.* FROM merge_requests mr JOIN todo_tasks t ON t.id = mr.todo_task_id "
+        "SELECT t.*, mr.source_worktree FROM merge_requests mr JOIN todo_tasks t ON t.id = mr.todo_task_id "
         "WHERE mr.id = ? AND t.assigned_branch = mr.source_branch "
         "AND (t.merge_request_id = mr.id OR t.merge_request_id IS NULL)",
         (req_id,),
     ).fetchone()
-    if task_row is None:
+    if task_row is None or worktree_key(task_row["assigned_worktree"]) != worktree_key(task_row["source_worktree"]):
         return None
 
     cur_task_status = str(task_row["status"])
@@ -1064,6 +1109,7 @@ def cmd_status(args: argparse.Namespace) -> dict[str, Any]:
             "max_rounds": 3,
             "blocked_globs": DEFAULT_BLOCKED_GLOBS,
             "merge_strategy": "ff-first",
+            "member_agent": "omp",
             "todo_auto_dispatch": False,
             "todo_cooldown_sec": DEFAULT_TODO_COOLDOWN_SEC,
             "todo_file": DEFAULT_TODO_FILE,
@@ -1099,11 +1145,22 @@ def cmd_status(args: argparse.Namespace) -> dict[str, Any]:
             "diff_block": _cfg_diff_block(),
         }
 
-    conn = open_db(paths["db_path"], create=False)
+    readonly = getattr(args, "readonly", False)
+    conn = open_db(paths["db_path"], readonly=readonly)
     try:
-        reconcile_stale_locks(conn)
+        if not readonly:
+            reconcile_stale_locks(conn)
+        conn.execute("BEGIN")
         meta = get_meta(conn)
         merged_peers = tb.evaluate_worktree_eligibility(conn, paths["toplevel"], meta, worktrees)
+
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='team_runtime'").fetchone():
+            for peer in merged_peers:
+                if peer["role"] == "main" and peer["online"]:
+                    runtime = conn.execute("SELECT budget FROM team_runtime WHERE worktree_key=? AND session_id=? AND pid=?",
+                                           (peer["worktree_key"], peer["session_id"], peer["pid"])).fetchone()
+                    if runtime:
+                        peer["member_budget"] = runtime[0]
 
         limit = int(getattr(args, "limit", 50) or 50)
         req_rows = conn.execute(
@@ -1165,69 +1222,85 @@ def cmd_status(args: argparse.Namespace) -> dict[str, Any]:
         conn.close()
 
 
+def _bound_peer(conn: sqlite3.Connection, wkey: str) -> sqlite3.Row | None:
+    return conn.execute(
+        "SELECT b.session_id AS bound_session, p.* FROM session_bindings b "
+        "LEFT JOIN peers p ON p.worktree_key = b.worktree_key AND p.session_id = b.session_id "
+        "WHERE b.worktree_key = ?", (wkey,),
+    ).fetchone()
+
+
+def has_session_bindings(conn: sqlite3.Connection) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session_bindings'"
+    ).fetchone() is not None
+
+
 def cmd_heartbeat(args: argparse.Namespace) -> dict[str, Any]:
     paths = resolve_repo_paths(args.cwd)
     if not os.path.isfile(paths["db_path"]):
-        return {"ok": True, "initialized": False}
+        if args.join:
+            raise RuntimeError("当前仓库尚未初始化合入队列，请先执行 init。")
+        return {"ok": True, "initialized": False, "updated": False}
+    session_id = (args.session_id or "").strip()
+    offline = args.state == "offline"
+    ignored = {"ok": True, "initialized": True, "updated": False}
+    if not session_id or session_id.startswith("agy:") or not args.pid or args.pid <= 0 or (not offline and not is_pid_alive(args.pid)):
+        if args.join:
+            raise RuntimeError("加入团队需要有效的 --session-id 和在线 OMP --pid。")
+        return ignored
+    if args.join and offline:
+        raise RuntimeError("离线通知不能同时加入团队。")
+
+    wkey = worktree_key(paths["toplevel"])
     branch, head_sha, dirty = current_branch_and_head(paths["toplevel"])
-    conn = open_db(paths["db_path"], create=False)
+    conn = open_db(paths["db_path"], migrate=args.join)
     try:
+        if not args.join and not has_session_bindings(conn):
+            return ignored
         conn.execute("BEGIN IMMEDIATE")
-        meta = get_meta(conn)
-        role = "main" if branch == meta["target_branch"] else "dev"
-        wkey = worktree_key(paths["toplevel"])
-        ts = now_ms()
-        state_val = args.state or "idle"
-        if state_val == "offline":
-            existing = conn.execute(
-                "SELECT omp_pid FROM peers WHERE worktree_key = ?",
-                (wkey,),
-            ).fetchone()
-            existing_pid = int(existing["omp_pid"]) if (existing and existing["omp_pid"] is not None) else None
-            should_clear = (args.pid is None) or (existing_pid is None) or (int(args.pid) == existing_pid)
-            if existing is None:
-                conn.execute(
-                    "INSERT INTO peers(worktree_key, worktree_path, branch, role, omp_pid, session_id, tern_pane, agent_state, head_sha, dirty, updated_at) "
-                    "VALUES(?, ?, ?, ?, NULL, NULL, ?, 'offline', ?, ?, ?)",
-                    (wkey, paths["toplevel"], branch, role, args.pane, head_sha, 1 if dirty else 0, ts),
-                )
-            elif should_clear:
-                conn.execute(
-                    "UPDATE peers SET worktree_path = ?, branch = ?, role = ?, "
-                    "omp_pid = NULL, session_id = NULL, tern_pane = COALESCE(?, tern_pane), "
-                    "agent_state = 'offline', head_sha = ?, dirty = ?, updated_at = ? "
-                    "WHERE worktree_key = ?",
-                    (paths["toplevel"], branch, role, args.pane, head_sha, 1 if dirty else 0, ts, wkey),
-                )
+        binding = _bound_peer(conn, wkey)
+        if not binding:
+            if not args.join:
+                return ignored
+            if conn.execute("SELECT 1 FROM session_bindings WHERE session_id = ?", (session_id,)).fetchone():
+                raise RuntimeError("此 OMP 会话已绑定其他工作树。")
+            conn.execute("INSERT INTO session_bindings(worktree_key, session_id) VALUES (?, ?)", (wkey, session_id))
+        elif binding["bound_session"] != session_id:
+            if args.join:
+                raise RuntimeError("当前工作树已绑定其他 OMP 会话，请恢复原会话。")
+            return ignored
+
+        old_pid = binding["omp_pid"] if binding else None
+        role = "main" if branch == get_meta(conn)["target_branch"] else "dev"
+        if offline:
+            if old_pid != args.pid:
+                return ignored
+            conn.execute(
+                "UPDATE peers SET omp_pid = NULL, agent_state = 'offline', updated_at = ? WHERE worktree_key = ?",
+                (now_ms(), wkey),
+            )
         else:
+            if old_pid != args.pid and is_pid_alive(old_pid):
+                if args.join:
+                    raise RuntimeError("原 OMP 进程仍在线，不能抢占该会话。")
+                return ignored
+            pane = binding["tern_pane"] if args.pane is None and old_pid == args.pid else args.pane
             conn.execute(
                 "INSERT INTO peers(worktree_key, worktree_path, branch, role, omp_pid, session_id, tern_pane, agent_state, head_sha, dirty, updated_at) "
                 "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(worktree_key) DO UPDATE SET "
                 "worktree_path = excluded.worktree_path, branch = excluded.branch, role = excluded.role, "
-                "omp_pid = COALESCE(excluded.omp_pid, peers.omp_pid), "
-                "session_id = COALESCE(excluded.session_id, peers.session_id), "
-                "tern_pane = COALESCE(excluded.tern_pane, peers.tern_pane), "
+                "omp_pid = excluded.omp_pid, session_id = excluded.session_id, tern_pane = excluded.tern_pane, "
                 "agent_state = excluded.agent_state, head_sha = excluded.head_sha, "
                 "dirty = excluded.dirty, updated_at = excluded.updated_at",
-                (
-                    wkey,
-                    paths["toplevel"],
-                    branch,
-                    role,
-                    args.pid,
-                    args.session_id,
-                    args.pane,
-                    state_val,
-                    head_sha,
-                    1 if dirty else 0,
-                    ts,
-                ),
+                (wkey, paths["toplevel"], branch, role, args.pid, session_id, pane, args.state, head_sha, int(dirty), now_ms()),
             )
         conn.execute("COMMIT")
         return {
             "ok": True,
             "initialized": True,
+            "updated": True,
             "branch": branch,
             "role": role,
             "head_sha": head_sha,
@@ -1235,6 +1308,126 @@ def cmd_heartbeat(args: argparse.Namespace) -> dict[str, Any]:
         }
     finally:
         conn.close()
+
+
+def _member_target(args: argparse.Namespace) -> tuple[dict[str, Any], dict[str, Any]]:
+    paths = resolve_repo_paths(args.cwd)
+    session_id = args.session_id.removeprefix("agy:") if getattr(args, "cmd", "") == "reserve-resume" else args.session_id
+    try:
+        canonical = str(UUID(session_id))
+    except ValueError:
+        canonical = ""
+    if not canonical or canonical != session_id.lower():
+        raise RuntimeError("必须提供完整的会话 UUID。")
+    branch = args.branch
+    matches = [w for w in list_git_worktrees(paths["toplevel"]) if w.get("branch") == branch]
+    if not branch or branch == "(detached)" or len(matches) != 1:
+        raise RuntimeError("无法确定该分支唯一的 Git 工作树，请刷新队列。")
+    wt = matches[0]
+    if args.worktree_path is not None and worktree_key(args.worktree_path) != wt["key"]:
+        raise RuntimeError("目标工作树已变化，请刷新队列。")
+    actual = resolve_repo_paths(wt["path"])
+    if (worktree_key(actual["toplevel"]) != wt["key"]
+            or os.path.normcase(actual["common_dir"]) != os.path.normcase(paths["common_dir"])
+            or _branch_head(actual["toplevel"])[0] != branch):
+        raise RuntimeError("目标工作树的仓库或分支已变化，请刷新队列。")
+    return paths, wt
+
+
+def cmd_panel_membership(args: argparse.Namespace) -> dict[str, Any]:
+    """Only the selected running OMP can acknowledge and change its membership."""
+    paths, wt = _member_target(args)
+    if args.pane <= 0:
+        raise RuntimeError("无效的 Tern 窗格。")
+    conn = open_db(paths["db_path"])
+    rid = uuid4().hex
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        owner = _bound_peer(conn, wt["key"])
+        if args.action == "join":
+            if owner:
+                raise RuntimeError("工作树已有绑定，不能抢占。请刷新面板。")
+            if conn.execute("SELECT 1 FROM session_bindings WHERE session_id=?", (args.session_id,)).fetchone():
+                raise RuntimeError("该会话已绑定其他工作树。")
+        elif (not owner or owner["bound_session"] != args.session_id or owner["tern_pane"] != args.pane
+              or not is_pid_alive(owner["omp_pid"])):
+            raise RuntimeError("仅允许原在线绑定会话退出团队；离线请先恢复原会话。")
+        now = now_ms()
+        conn.execute("DELETE FROM panel_membership WHERE expires_at <= ?", (now,))
+        if not conn.execute(
+            "INSERT OR IGNORE INTO panel_membership(worktree_key,request_id,branch,session_id,pane,action,expires_at) "
+            "VALUES(?,?,?,?,?,?,?)", (wt["key"], rid, args.branch, args.session_id, args.pane, args.action, now + 7000),
+        ).rowcount:
+            raise RuntimeError("该工作树有待确认的绑定操作，请勿重复提交。")
+        conn.execute("COMMIT")
+
+        # Wait without a write lock. Consume the result under the same lock as cancellation,
+        # so a late acknowledgement cannot succeed after reporting a timeout.
+        deadline = time.monotonic() + 7
+        while time.monotonic() < deadline:
+            row = conn.execute("SELECT result FROM panel_membership WHERE request_id=?", (rid,)).fetchone()
+            if not row or row[0] is not None:
+                break
+            time.sleep(0.15)
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT result FROM panel_membership WHERE request_id=?", (rid,)).fetchone()
+        conn.execute("DELETE FROM panel_membership WHERE request_id=?", (rid,))
+        conn.execute("COMMIT")
+        if not row or row[0] is None:
+            raise RuntimeError("目标 OMP 未确认，请在原窗格执行 /reload 后重试。")
+        if row[0]:
+            raise RuntimeError(row[0])
+        return {"ok": True, "session_id": args.session_id, "action": args.action}
+    finally:
+        conn.close()
+
+
+def cmd_reserve_resume(args: argparse.Namespace) -> dict[str, Any]:
+    paths, wt = _member_target(args)
+    branch, session_id = args.branch, args.session_id
+    conn = open_db(paths["db_path"])
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        binding = _bound_peer(conn, wt["key"])
+        if not binding or binding["bound_session"] != session_id:
+            raise RuntimeError("该工作树未绑定此会话，请刷新队列。")
+        if is_pid_alive(binding["omp_pid"]):
+            raise RuntimeError("原 进程仍在线，不能重复启动。")
+        action = "start_member:" + branch
+        if conn.execute(
+            "SELECT 1 FROM queue_events WHERE action = ? AND created_at > ? LIMIT 1",
+            (action, now_ms() - 30_000),
+        ).fetchone():
+            raise RuntimeError("30 秒内已请求恢复此会话，请勿重复启动。")
+        log_event(conn, None, "human", action, None, None, f"恢复 {branch} 原 会话")
+        conn.execute("COMMIT")
+        return {"ok": True, "worktree_path": wt["path"], "session_id": session_id}
+    finally:
+        conn.close()
+
+
+def online_peer_pid(peer: dict[str, Any] | sqlite3.Row, session_id: str | None, wkey: str, branch: str) -> int | None:
+    """只有当前 Git 工作树、分支和持久绑定全部匹配时，心跳才可用于派发。"""
+    if (not peer or not session_id or peer["session_id"] != session_id or peer["branch"] != branch
+            or worktree_key(peer["worktree_path"]) != wkey or not os.path.isdir(peer["worktree_path"])):
+        return None
+    if session_id.startswith("agy:") and not 0 <= now_ms() - peer["updated_at"] <= 20_000:
+        return None
+    pid = peer["omp_pid"]
+    return pid if is_pid_alive(pid) else None
+
+
+def _target_pid(
+    conn: sqlite3.Connection, worktrees: list[dict[str, Any]], branch: str, source_worktree: str | None = None,
+) -> int | None:
+    candidates = (w for w in worktrees if w.get("branch") == branch)
+    wt = next(candidates, None)
+    if not wt or next(candidates, None) or (source_worktree is not None and wt["key"] != worktree_key(source_worktree)):
+        return None
+    row = _bound_peer(conn, wt["key"])
+    if row and row["bound_session"].startswith("agy:"):
+        return None  # Never route OMP IRC messages to an ACP server PID.
+    return online_peer_pid(row, row["bound_session"], wt["key"], branch) if row else None
 
 
 def cmd_submit(args: argparse.Namespace) -> dict[str, Any]:
@@ -1276,6 +1469,7 @@ def cmd_submit(args: argparse.Namespace) -> dict[str, Any]:
         conflict_status, conflicted_files = check_merge_conflict(paths["toplevel"], target_branch, head_sha)
         sensitive_hits = match_sensitive_files(changed_files, meta["blocked_globs"])
 
+        worktrees = list_git_worktrees(paths["toplevel"])
         conn.execute("BEGIN IMMEDIATE")
         # Check if exact same SHA is already active
         same_sha_row = conn.execute(
@@ -1295,7 +1489,7 @@ def cmd_submit(args: argparse.Namespace) -> dict[str, Any]:
 
         # Supersede earlier non-terminal requests on the same branch & inherit rework round
         prev_rows = conn.execute(
-            "SELECT id, status, round, todo_task_id FROM merge_requests "
+            "SELECT id, status, round, max_rounds, todo_task_id, source_worktree FROM merge_requests "
             "WHERE source_branch = ? AND status IN ('QUEUED','CHANGES_REQUESTED','BLOCKED_HUMAN','APPROVED') "
             "ORDER BY id DESC",
             (branch,),
@@ -1309,6 +1503,10 @@ def cmd_submit(args: argparse.Namespace) -> dict[str, Any]:
         )
         inherited_task_id: int | None = None
         for pr in prev_rows:
+            if worktree_key(pr["source_worktree"]) != worktree_key(paths["toplevel"]):
+                raise RuntimeError("此分支已有其他工作树的在途单据，请在原工作树处理。")
+            if pr["status"] == "BLOCKED_HUMAN" and pr["round"] >= pr["max_rounds"]:
+                raise RuntimeError(f"单据 #{pr['id']} 已到轮次上限且待人工处理，不可用新提交替代。")
             if pr["status"] == "CHANGES_REQUESTED":
                 next_round = max(next_round, int(pr["round"]) + 1)
             else:
@@ -1331,23 +1529,25 @@ def cmd_submit(args: argparse.Namespace) -> dict[str, Any]:
 
         # Link active todo_task for this branch in SQLite only (never touch TODO.md from dev branch)
         active_task = conn.execute(
-            "SELECT id, status FROM todo_tasks WHERE assigned_branch = ? AND status IN ('ASSIGNED', 'IN_PROGRESS') "
+            "SELECT id, assigned_worktree FROM todo_tasks WHERE assigned_branch = ? AND status IN ('ASSIGNED', 'IN_PROGRESS') "
             "ORDER BY id DESC LIMIT 1",
             (branch,),
         ).fetchone()
+        if active_task and worktree_key(active_task["assigned_worktree"]) != worktree_key(paths["toplevel"]):
+            raise RuntimeError("此分支的在途任务属于其他工作树，请在原工作树处理。")
         linked_task_id: int | None = int(active_task["id"]) if active_task else None
         if linked_task_id is None and inherited_task_id is not None:
             inh_row = conn.execute(
-                "SELECT id FROM todo_tasks WHERE id = ? AND assigned_branch = ? AND status IN ('BLOCKED', 'IN_REVIEW')",
+                "SELECT id, assigned_worktree FROM todo_tasks WHERE id = ? AND assigned_branch = ? AND status IN ('BLOCKED', 'IN_REVIEW')",
                 (inherited_task_id, branch),
             ).fetchone()
-            if inh_row:
+            if inh_row and worktree_key(inh_row["assigned_worktree"]) == worktree_key(paths["toplevel"]):
                 linked_task_id = int(inh_row["id"])
 
         max_rounds = meta["max_rounds"]
         initial_status = "QUEUED"
         feedback = ""
-        if sensitive_hits:
+        if sensitive_hits and not meta["judge_model"]:
             initial_status = "BLOCKED_HUMAN"
             feedback = f"命中敏感路径保护 ({', '.join(sensitive_hits[:5])})，需人工确认放行。"
         elif next_round > max_rounds:
@@ -1414,10 +1614,7 @@ def cmd_submit(args: argparse.Namespace) -> dict[str, Any]:
                 f"[合入队列] 单据 #{req_id} 来自 {branch} ({head_sha[:7]}，第 {next_round} 轮) 已入队待审。请调用 merge_claim_next 认领并执行代码差异审校。",
             )
 
-        main_peer = conn.execute(
-            "SELECT omp_pid FROM peers WHERE role = 'main' ORDER BY updated_at DESC LIMIT 1"
-        ).fetchone()
-        main_pid = int(main_peer["omp_pid"]) if (main_peer and main_peer["omp_pid"] and is_pid_alive(int(main_peer["omp_pid"]))) else None
+        main_pid = _target_pid(conn, worktrees, target_branch)
         req_row = conn.execute("SELECT * FROM merge_requests WHERE id = ?", (req_id,)).fetchone()
         conn.execute("COMMIT")
         return {
@@ -1507,7 +1704,7 @@ def cmd_claim(args: argparse.Namespace) -> dict[str, Any]:
                 "reason": "conflict_rejected",
                 "request": row_to_request(updated),
             }
-        elif sensitive_hits and not row["human_override"]:
+        elif sensitive_hits and not row["human_override"] and not meta["judge_model"]:
             fb = f"命中敏感路径保护 ({', '.join(sensitive_hits[:5])})，已挂起等待人工放行。"
             conn.execute(
                 "UPDATE merge_requests SET status = 'BLOCKED_HUMAN', base_sha = ?, conflict_status = 'clean', "
@@ -1528,8 +1725,9 @@ def cmd_claim(args: argparse.Namespace) -> dict[str, Any]:
             new_status = "APPROVED" if row["status"] == "APPROVED" else "REVIEWING"
             conn.execute(
                 "UPDATE merge_requests SET status = ?, base_sha = ?, conflict_status = 'clean', "
-                "changed_files_json = ?, claimed_by_pid = ?, updated_at = ? WHERE id = ?",
-                (new_status, base_sha, json.dumps(changed_files, ensure_ascii=False), args.pid, ts, req_id),
+                "changed_files_json = ?, sensitive_hits_json = ?, claimed_by_pid = ?, updated_at = ? WHERE id = ?",
+                (new_status, base_sha, json.dumps(changed_files, ensure_ascii=False),
+                 json.dumps(sensitive_hits, ensure_ascii=False), args.pid, ts, req_id),
             )
             conn.execute(
                 "UPDATE wake_signals SET consumed_at = ? WHERE consumed_at IS NULL AND target_role = 'main'",
@@ -1567,6 +1765,7 @@ def cmd_verdict(args: argparse.Namespace) -> dict[str, Any]:
             if candidate["status"] != "REVIEWING":
                 raise RuntimeError(f"单据 #{args.id} 当前状态为 {candidate['status']}，必须先 claim 进入 REVIEWING 状态后才能提交审校结论。")
             _require_readable_review(paths["toplevel"], candidate)
+        worktrees = list_git_worktrees(paths["toplevel"]) if args.verdict == "changes_requested" else []
         conn.execute("BEGIN IMMEDIATE")
         row = conn.execute("SELECT * FROM merge_requests WHERE id = ?", (args.id,)).fetchone()
         if not row:
@@ -1579,6 +1778,12 @@ def cmd_verdict(args: argparse.Namespace) -> dict[str, Any]:
         fb = (args.feedback or "").strip()
         ts = now_ms()
         if verdict == "approved":
+            current = get_meta(conn)
+            if not row["human_override"]:
+                if current["judge_model"]:
+                    raise RuntimeError("已开启 judge 审批，请使用主分支 OMP 的 merge_review_verdict。")
+                if match_sensitive_files(json.loads(row["changed_files_json"]), current["blocked_globs"]):
+                    raise RuntimeError("敏感变更未经授权，禁止批准。")
             if candidate is None or (row["base_sha"], row["head_sha"]) != (candidate["base_sha"], candidate["head_sha"]):
                 raise RuntimeError("审查范围已变化，请重新认领。")
             new_st = "APPROVED"
@@ -1609,12 +1814,7 @@ def cmd_verdict(args: argparse.Namespace) -> dict[str, Any]:
                 "changes_requested",
                 f"[合入队列] 单据 #{args.id} ({row['head_sha'][:7]}，第 {row['round']} 轮) 审校未通过，请修复并提交新 Commit 后重新执行 merge_submit / /merge-ready：\n{fb}",
             )
-            peer = conn.execute(
-                "SELECT omp_pid FROM peers WHERE branch = ? ORDER BY updated_at DESC LIMIT 1",
-                (row["source_branch"],),
-            ).fetchone()
-            if peer and peer["omp_pid"] and is_pid_alive(int(peer["omp_pid"])):
-                dev_pid = int(peer["omp_pid"])
+            dev_pid = _target_pid(conn, worktrees, row["source_branch"], row["source_worktree"])
 
         updated = conn.execute("SELECT * FROM merge_requests WHERE id = ?", (args.id,)).fetchone()
         conn.execute("COMMIT")
@@ -1771,6 +1971,7 @@ def cmd_finish_verify(args: argparse.Namespace) -> dict[str, Any]:
         else:
             rollback_note = "主树在验证期间出现额外提交或未提交改动，未执行自动 reset，请人工核查。"
 
+    worktrees = [] if passed else list_git_worktrees(paths["toplevel"])
     conn = open_db(paths["db_path"], create=False)
     try:
         conn.execute("BEGIN IMMEDIATE")
@@ -1815,12 +2016,7 @@ def cmd_finish_verify(args: argparse.Namespace) -> dict[str, Any]:
                     "verify_failed",
                     f"[合入队列] 单据 #{args.id} ({row['head_sha'][:7]}) 在主分支门禁构建失败，主分支已回滚，请修复后重提：\n{full_fb}",
                 )
-                peer = conn.execute(
-                    "SELECT omp_pid FROM peers WHERE branch = ? ORDER BY updated_at DESC LIMIT 1",
-                    (row["source_branch"],),
-                ).fetchone()
-                if peer and peer["omp_pid"] and is_pid_alive(int(peer["omp_pid"])):
-                    dev_pid = int(peer["omp_pid"])
+                dev_pid = _target_pid(conn, worktrees, row["source_branch"], row["source_worktree"])
 
         updated = conn.execute("SELECT * FROM merge_requests WHERE id = ?", (args.id,)).fetchone()
         conn.execute("COMMIT")
@@ -1984,12 +2180,16 @@ def cmd_rework(args: argparse.Namespace) -> dict[str, Any]:
         final_fb = fb
 
         if existing:
+            if worktree_key(existing["source_worktree"]) != wt["key"]:
+                raise RuntimeError("此分支的在途单据属于其他工作树，不能向当前工作树下发返工单。")
             req_id = int(existing["id"])
             prev_round = int(existing["round"] or 1)
             max_rounds = int(existing["max_rounds"] or meta["max_rounds"])
             round_num = prev_round + 1 if (existing["status"] == "CHANGES_REQUESTED" and existing["head_sha"] != head_sha) else prev_round
             override = int(existing["head_sha"] == head_sha and existing["human_override"])
-            if sensitive_hits and not override:
+            if existing["status"] == "BLOCKED_HUMAN" and prev_round >= max_rounds:
+                raise RuntimeError(f"单据 #{req_id} 已到轮次上限，请先人工裁决。")
+            if sensitive_hits and not override and not meta["judge_model"]:
                 next_st = "BLOCKED_HUMAN"
                 final_fb = f"[命中敏感路径保护 ({', '.join(sensitive_hits[:5])})，转人工介入] {fb}"
             elif round_num > max_rounds:
@@ -2015,14 +2215,16 @@ def cmd_rework(args: argparse.Namespace) -> dict[str, Any]:
             sync_todo_task_on_mr_change(conn, req_id, next_st, round_num, final_fb)
             log_event(conn, req_id, "main", "issue_rework", existing["status"], next_st, final_fb[:240])
         else:
-            if sensitive_hits:
+            if sensitive_hits and not meta["judge_model"]:
                 next_st = "BLOCKED_HUMAN"
                 final_fb = f"[命中敏感路径保护 ({', '.join(sensitive_hits[:5])})，转人工介入] {fb}"
             active_task = conn.execute(
-                "SELECT id FROM todo_tasks WHERE assigned_branch = ? AND status IN ('ASSIGNED', 'IN_PROGRESS', 'IN_REVIEW', 'BLOCKED') "
+                "SELECT id, assigned_worktree FROM todo_tasks WHERE assigned_branch = ? AND status IN ('ASSIGNED', 'IN_PROGRESS', 'IN_REVIEW', 'BLOCKED') "
                 "ORDER BY id DESC LIMIT 1",
                 (target_br,),
             ).fetchone()
+            if active_task and worktree_key(active_task["assigned_worktree"]) != wt["key"]:
+                raise RuntimeError("此分支的在途任务属于其他工作树，不能向当前工作树下发返工单。")
             linked_task_id = int(active_task["id"]) if active_task else None
             cur = conn.execute(
                 "INSERT INTO merge_requests("
@@ -2061,12 +2263,7 @@ def cmd_rework(args: argparse.Namespace) -> dict[str, Any]:
                 "changes_requested",
                 f"[主分支返工单 #{req_id}] 针对分支 {target_br} ({head_sha[:7]}，第 {round_num} 轮) 的返工要求：\n{final_fb}",
             )
-            peer = conn.execute(
-                "SELECT omp_pid FROM peers WHERE branch = ? ORDER BY updated_at DESC LIMIT 1",
-                (target_br,),
-            ).fetchone()
-            if peer and peer["omp_pid"] and is_pid_alive(int(peer["omp_pid"])):
-                dev_pid = int(peer["omp_pid"])
+            dev_pid = _target_pid(conn, worktrees, target_br, wt["path"])
 
         updated = conn.execute("SELECT * FROM merge_requests WHERE id = ?", (req_id,)).fetchone()
         conn.execute("COMMIT")
@@ -2124,6 +2321,12 @@ def cmd_config(args: argparse.Namespace) -> dict[str, Any]:
             updates["verify_cmd"] = args.verify_cmd.strip()
         if args.max_rounds is not None:
             updates["max_rounds"] = str(max(1, int(args.max_rounds)))
+        if args.member_agent is not None:
+            assert_main_branch(paths["toplevel"], get_meta(conn), "设置补员程序")
+            updates["member_agent"] = args.member_agent
+        if args.member_fast is not None:
+            assert_main_branch(paths["toplevel"], get_meta(conn), "设置 OMP 分支 Fast")
+            updates["member_fast"] = args.member_fast
         if args.merge_strategy:
             updates["merge_strategy"] = args.merge_strategy.strip()
         if args.blocked_globs is not None:
@@ -2177,25 +2380,52 @@ def cmd_config(args: argparse.Namespace) -> dict[str, Any]:
 
 def cmd_consume_wakes(args: argparse.Namespace) -> dict[str, Any]:
     paths = resolve_repo_paths(args.cwd)
-    if not os.path.isfile(paths["db_path"]):
-        return {"ok": True, "signals": []}
-    conn = open_db(paths["db_path"], create=False)
+    ignored = {"ok": True, "signals": []}
+    if not args.session_id or args.session_id.startswith("agy:") or not args.pid or not os.path.isfile(paths["db_path"]):
+        return ignored
+    wkey = worktree_key(paths["toplevel"])
+    branch, _ = _branch_head(paths["toplevel"])
+    if branch == "(detached)" or (args.branch and args.branch != branch):
+        return ignored
+    conn = open_db(paths["db_path"], migrate=False)
     try:
+        if not has_session_bindings(conn):
+            return ignored
         conn.execute("BEGIN IMMEDIATE")
+        peer = _bound_peer(conn, wkey)
+        if not peer or online_peer_pid(peer, args.session_id, wkey, branch) != args.pid:
+            return ignored
         meta = get_meta(conn)
-        if meta["paused"] and args.role == "main":
-            conn.execute("COMMIT")
+        role = "main" if branch == meta["target_branch"] else "dev"
+        if role != args.role:
+            return ignored
+        if meta["paused"] and role == "main":
             return {"ok": True, "paused": True, "signals": []}
 
-        if args.role == "main":
+        if role == "main":
             rows = conn.execute(
-                "SELECT * FROM wake_signals WHERE consumed_at IS NULL AND target_role = 'main' ORDER BY id ASC LIMIT 10"
+                "SELECT * FROM wake_signals WHERE consumed_at IS NULL AND target_role = 'main' "
+                "AND target_branch IN ('', ?) ORDER BY id ASC LIMIT 10", (branch,),
             ).fetchall()
         else:
-            rows = conn.execute(
-                "SELECT * FROM wake_signals WHERE consumed_at IS NULL AND target_role = 'dev' AND target_branch = ? ORDER BY id ASC LIMIT 10",
-                (args.branch or "",),
-            ).fetchall()
+            rows = []
+            for wake in conn.execute(
+                "SELECT w.*, m.source_worktree FROM wake_signals w LEFT JOIN merge_requests m ON m.id = w.request_id "
+                "WHERE w.consumed_at IS NULL AND w.target_role = 'dev' AND w.target_branch = ? ORDER BY w.id", (branch,),
+            ):
+                if wake["request_id"] is not None:
+                    if worktree_key(wake["source_worktree"] or "") != wkey:
+                        continue
+                elif wake["kind"] == "task_assigned":
+                    task = conn.execute(
+                        "SELECT assigned_worktree FROM todo_tasks WHERE assigned_branch = ? "
+                        "AND status IN ('ASSIGNED','IN_PROGRESS','IN_REVIEW','BLOCKED') ORDER BY id DESC LIMIT 1", (branch,),
+                    ).fetchone()
+                    if not task or worktree_key(task["assigned_worktree"]) != wkey:
+                        continue
+                rows.append(wake)
+                if len(rows) == 10:
+                    break
         ts = now_ms()
         ids = [r["id"] for r in rows]
         if ids:
@@ -2453,8 +2683,23 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common_flags(sp_hb)
     sp_hb.add_argument("--pid", type=int, default=None)
     sp_hb.add_argument("--session-id", default=None)
+    sp_hb.add_argument("--join", action="store_true", help="显式绑定当前工作树与 OMP 会话，需 --session-id 和 --pid")
     sp_hb.add_argument("--pane", type=int, default=None)
     sp_hb.add_argument("--state", choices=["idle", "working", "offline"], default="idle")
+
+    sp_member = sub.add_parser("panel-membership", help="请求指定 Tern 窗格内的 OMP 确认加入或退出团队")
+    _add_common_flags(sp_member)
+    sp_member.add_argument("--action", choices=("join", "leave"), required=True)
+    sp_member.add_argument("--session-id", required=True)
+    sp_member.add_argument("--pane", type=int, required=True)
+    sp_member.add_argument("--branch", required=True)
+    sp_member.add_argument("--worktree-path", required=True)
+
+    sp_resume_member = sub.add_parser("reserve-resume", help="为已绑定的离线 OMP 会话预约一次人工恢复")
+    _add_common_flags(sp_resume_member)
+    sp_resume_member.add_argument("--session-id", required=True)
+    sp_resume_member.add_argument("--branch", required=True)
+    sp_resume_member.add_argument("--worktree-path")
 
     sp_sub = sub.add_parser("submit", help="提交当前分支 HEAD 进入串行审校队列")
     _add_common_flags(sp_sub)
@@ -2522,6 +2767,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp_cfg.add_argument("--verify-cmd", default=None)
     sp_cfg.add_argument("--max-rounds", type=int, default=None)
     sp_cfg.add_argument("--blocked-globs", default=None)
+    sp_cfg.add_argument("--member-agent", choices=["omp", "agy"], help="新成员默认程序（agy 跳过工具审批）")
+    sp_cfg.add_argument("--member-fast", choices=["on", "off"], help="已绑定的 OMP 开发分支会话 Fast 设置")
     sp_cfg.add_argument("--merge-strategy", choices=["ff-first", "no-ff", "ff-only"], default=None)
     sp_cfg.add_argument("--todo-auto", default=None)
     sp_cfg.add_argument("--todo-cooldown", type=int, default=None)
@@ -2532,6 +2779,8 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common_flags(sp_cw)
     sp_cw.add_argument("--role", choices=["main", "dev"], required=True)
     sp_cw.add_argument("--branch", default="")
+    sp_cw.add_argument("--pid", type=int)
+    sp_cw.add_argument("--session-id")
 
     sp_diff = sub.add_parser("diff", help="提取精确 Git 提交范围的文件清单与单文件统一 diff（不受工作树脏文件影响）")
     _add_common_flags(sp_diff)
@@ -2547,6 +2796,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp_t_status = todo_sub.add_parser("status", help="只读查看看板任务与合格工作树池")
     _add_common_flags(sp_t_status)
+    for status in (sp_status, sp_t_status):
+        status.add_argument("--readonly", action="store_true", help="只读打开数据库，跳过迁移和过期认领回收")
 
     sp_t_sync = todo_sub.add_parser("sync", help="主分支双向校准 TODO.md 与 SQLite")
     _add_common_flags(sp_t_sync)
@@ -2614,6 +2865,10 @@ def main(argv: list[str] | None = None) -> int:
             res = cmd_init(args)
         elif args.cmd == "heartbeat":
             res = cmd_heartbeat(args)
+        elif args.cmd == "panel-membership":
+            res = cmd_panel_membership(args)
+        elif args.cmd == "reserve-resume":
+            res = cmd_reserve_resume(args)
         elif args.cmd == "submit":
             res = cmd_submit(args)
         elif args.cmd == "claim":
@@ -2645,7 +2900,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.cmd == "todo":
             tb = _load_todo_board()
             if args.todo_cmd == "status":
-                res = tb.cmd_todo_status(args.cwd)
+                res = tb.cmd_todo_status(args.cwd, readonly=args.readonly)
             elif args.todo_cmd == "sync":
                 res = tb.cmd_todo_sync(args.cwd, init_board=bool(args.init_board))
             elif args.todo_cmd == "add":

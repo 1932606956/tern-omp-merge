@@ -54,6 +54,9 @@ export interface QueueMeta {
 	verify_cmd: string;
 	max_rounds: number;
 	blocked_globs: string[];
+	judge_model: string;
+	member_agent: "omp" | "agy";
+	member_fast: "on" | "off" | "";
 	merge_strategy: "ff-first" | "no-ff" | "ff-only";
 	todo_auto_dispatch: boolean;
 	todo_cooldown_sec: number;
@@ -68,6 +71,9 @@ export interface QueueConfigPatch {
 	verify_cmd?: string;
 	max_rounds?: number;
 	blocked_globs?: string[];
+	judge_model?: string;
+	member_agent?: "omp" | "agy";
+	member_fast?: "on" | "off";
 	merge_strategy?: "ff-first" | "no-ff" | "ff-only";
 	todo_auto_dispatch?: boolean;
 	todo_cooldown_sec?: number;
@@ -154,8 +160,10 @@ export interface TodoStatusResult {
 		done: number;
 		untracked: number;
 	};
+	progress: Omit<TodoStatusResult["counts"], "untracked">;
 	tasks: TodoTaskRecord[];
 	untracked_cards: TodoUntrackedCard[];
+	manual_cards: Array<TodoUntrackedCard & { column: "in_progress" | "in_review" | "done" }>;
 	eligible_worktrees: TodoEligibleWorktree[];
 	peers: Array<Record<string, any>>;
 	board_columns: Array<{ heading: string; role: string | null; line_no: number; card_count: number }>;
@@ -201,9 +209,11 @@ export interface PollWakeResult {
 	role?: "main" | "dev";
 	branch?: string;
 	prompt?: string;
-	kind?: "merge" | "rework" | "task_assigned" | "human_rejected" | "todo_dispatch";
+	kind?: "merge" | "rework" | "task_assigned" | "human_rejected" | "todo_dispatch" | "member_needed";
 	signalId?: number;
 	signalIds?: number[];
+	memberBranch?: string;
+	memberSessionId?: string;
 	todoSyncWarning?: string;
 }
 
@@ -232,6 +242,7 @@ export function isPidAlive(pid: number | null | undefined): boolean {
 
 export function runGit(cwd: string, args: string[], timeoutMs = 15_000): { status: number; stdout: string; stderr: string } {
 	const res = spawnSync("git", ["-c", "core.quotepath=false", "-C", cwd, ...args], {
+		windowsHide: true,
 		encoding: "utf-8",
 		timeout: timeoutMs,
 		env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
@@ -473,6 +484,7 @@ export function buildReviewPlan(cwd: string, baseSha: string, headSha: string, _
 	const top = resolveRepoPaths(cwd)?.toplevel ?? cwd;
 	const [exe, ...prefixArgs] = cfg.reviewProvider;
 	const res = spawnSync(exe!, [...prefixArgs, "plan", "--cwd", top, "--base", baseSha, "--head", headSha], {
+		windowsHide: true,
 		cwd: top,
 		encoding: "utf-8",
 		timeout: 60_000,
@@ -644,6 +656,9 @@ function syncPolicyFile(policyPath: string, meta: QueueMeta): void {
 				max_rounds: meta.max_rounds,
 				merge_strategy: meta.merge_strategy,
 				blocked_globs: meta.blocked_globs,
+				judge_model: meta.judge_model,
+				member_agent: meta.member_agent,
+				member_fast: meta.member_fast,
 				todo_auto_dispatch: meta.todo_auto_dispatch,
 				todo_cooldown_sec: meta.todo_cooldown_sec,
 				todo_file: meta.todo_file,
@@ -796,9 +811,23 @@ export function ensureSchemaMigrations(db: Database): void {
 		: null;
 	const curVer = verRow?.value ?? "";
 
-	if (hasTodoTable && hasTodoCol && curVer === SCHEMA_VERSION) return;
+	if (hasTodoTable && hasTodoCol && tables.has("session_bindings") && tables.has("panel_membership") && tables.has("team_runtime") && tables.has("team_launch") && curVer === SCHEMA_VERSION) return;
 
 	withImmediateTx(db, () => {
+		db.exec(`CREATE TABLE IF NOT EXISTS team_launch (
+    worktree_key TEXT PRIMARY KEY, branch TEXT NOT NULL, directory TEXT NOT NULL, agent TEXT NOT NULL,
+    session_id TEXT, resume INTEGER NOT NULL, owner TEXT NOT NULL, owner_pid INTEGER NOT NULL,
+    ticket TEXT NOT NULL UNIQUE, expires INTEGER NOT NULL, pane INTEGER, task TEXT
+)`);
+		db.exec(`CREATE TABLE IF NOT EXISTS team_runtime (
+    worktree_key TEXT PRIMARY KEY, session_id TEXT NOT NULL, pid INTEGER NOT NULL, pane INTEGER NOT NULL,
+    budget INTEGER NOT NULL DEFAULT 0, token TEXT, expires INTEGER NOT NULL DEFAULT 0
+)`);
+		db.exec("CREATE TABLE IF NOT EXISTS session_bindings(worktree_key TEXT PRIMARY KEY, session_id TEXT NOT NULL UNIQUE)");
+		db.exec("CREATE TABLE IF NOT EXISTS panel_membership (" +
+			"worktree_key TEXT PRIMARY KEY, request_id TEXT NOT NULL UNIQUE, branch TEXT NOT NULL, " +
+			"session_id TEXT NOT NULL, pane INTEGER NOT NULL, action TEXT NOT NULL CHECK(action IN ('join','leave')), " +
+			"expires_at INTEGER NOT NULL, result TEXT)");
 		if (!hasTodoTable) {
 			db.exec(TODO_SCHEMA_MIGRATION_SQL);
 		} else {
@@ -883,6 +912,9 @@ export function getMeta(db: Database): QueueMeta {
 		verify_cmd: raw.verify_cmd ?? "",
 		max_rounds: parseIntMeta(raw.max_rounds, 3, 1),
 		blocked_globs: blocked,
+		judge_model: raw.judge_model ?? "",
+		member_agent: raw.member_agent === "agy" ? "agy" : "omp",
+		member_fast: raw.member_fast === "on" || raw.member_fast === "off" ? raw.member_fast : "",
 		merge_strategy: strat === "no-ff" || strat === "ff-only" ? strat : "ff-first",
 		todo_auto_dispatch: raw.todo_auto_dispatch === "1",
 		todo_cooldown_sec: parseIntMeta(raw.todo_cooldown_sec, DEFAULT_TODO_COOLDOWN_SEC, 0),
@@ -1017,6 +1049,7 @@ export function resolvePythonBin(): string {
 	if (cachedDefaultPythonBin) return cachedDefaultPythonBin;
 	for (const candidate of ["python", "python3"]) {
 		const probe = spawnSync(candidate, ["--version"], {
+			windowsHide: true,
 			encoding: "utf-8",
 			timeout: 5_000,
 			env: { ...process.env, PYTHONUTF8: "1" },
@@ -1033,6 +1066,7 @@ export function runMergeCli<T = any>(cwd: string, args: string[], timeoutMs = 30
 	const pythonBin = resolvePythonBin();
 	const scriptPath = path.resolve(import.meta.dir, "..", "scripts", "merge_queue_cli.py");
 	const res = spawnSync(pythonBin, ["-B", scriptPath, `--cwd=${cwd}`, "--json", ...args], {
+		windowsHide: true,
 		cwd,
 		encoding: "utf-8",
 		timeout: timeoutMs,
@@ -1072,7 +1106,7 @@ export function runMergeCli<T = any>(cwd: string, args: string[], timeoutMs = 30
 }
 
 export function todoStatus(cwd: string): TodoStatusResult {
-	return runMergeCli<TodoStatusResult>(cwd, ["todo", "status"]);
+	return runMergeCli<TodoStatusResult>(cwd, ["todo", "status", "--readonly"]);
 }
 
 export function todoSync(cwd: string, initBoard = false): TodoSyncResult {
@@ -1255,13 +1289,31 @@ export function initQueue(cwd: string, verifyCmd?: string, targetBranch?: string
 	}
 }
 
-export function updateQueueConfig(cwd: string, patch: QueueConfigPatch): QueueMeta {
+export function updateQueueConfig(cwd: string, patch: QueueConfigPatch, expected?: { commonDir: string; judgeModel: string }): QueueMeta {
 	const paths = resolveRepoPaths(cwd);
 	if (!paths) throw new Error(`目录不是有效的 Git 工作树: ${cwd}`);
 	const db = openDb(paths.dbPath, false);
 	try {
 		const meta = withImmediateTx(db, () => {
 			const updates: Record<string, string> = {};
+			if (patch.member_fast !== undefined) {
+				assertMainBranch(paths.toplevel, getMeta(db), "设置 OMP 分支 Fast");
+				if (patch.member_fast !== "on" && patch.member_fast !== "off") throw new Error("member_fast 仅支持 on / off。");
+				updates.member_fast = patch.member_fast;
+			}
+			if (patch.member_agent !== undefined) {
+				assertMainBranch(paths.toplevel, getMeta(db), "设置补员程序");
+				if (patch.member_agent !== "omp" && patch.member_agent !== "agy") throw new Error("member_agent 仅支持 omp / agy。");
+				updates.member_agent = patch.member_agent;
+			}
+			if (patch.judge_model !== undefined) {
+				const current = getMeta(db);
+				if (expected && (worktreeKey(paths.commonDir) !== worktreeKey(expected.commonDir) || current.judge_model !== expected.judgeModel)) {
+					throw new Error("仓库或 judge 配置已变化，请刷新后重试。");
+				}
+				assertMainBranch(paths.toplevel, current, "设置 judge 审批");
+				updates.judge_model = patch.judge_model;
+			}
 			if (patch.target_branch !== undefined) {
 				const br = patch.target_branch.trim();
 				if (!br) throw new Error("target_branch 不能为空。");
@@ -1333,78 +1385,222 @@ export function updateQueueConfig(cwd: string, patch: QueueConfigPatch): QueueMe
 	}
 }
 
-export function updateHeartbeat(
-	cwd: string,
-	state: "idle" | "working" | "offline",
-	sessionId?: string,
-): { initialized: boolean; role?: "main" | "dev"; branch?: string; paused?: boolean } {
+export type TeamEndpoint = { pid: number; pane: number };
+
+export function publishAgy(cwd: string, sessionId: string, endpoint: TeamEndpoint, state: HeartbeatState, join = false) {
+	return publishHeartbeat(cwd, state, sessionId, join, undefined, endpoint);
+}
+
+export function memberBudget(cwd: string, sessionId: string, pid: number, count?: number) {
 	const paths = resolveRepoPaths(cwd);
-	if (!paths || !fs.existsSync(paths.dbPath)) return { initialized: false };
-	const { branch, headSha, dirty } = currentBranchAndHead(paths.toplevel);
-	const ternPane = process.env.TERN_PANE ? Number.parseInt(process.env.TERN_PANE, 10) || null : null;
-	const db = openDb(paths.dbPath, false);
+	if (!paths || (count !== undefined && (!Number.isInteger(count) || count < 0 || count > 8))) throw new Error("需要有效主工作树和 0-8 次额度。");
+	const db = openDb(paths.dbPath);
 	try {
+		const key = worktreeKey(paths.toplevel);
+		const branch = branchHead(paths.toplevel).branch;
 		return withImmediateTx(db, () => {
-			const meta = getMeta(db);
-			const role: "main" | "dev" = branch === meta.target_branch ? "main" : "dev";
-			const key = worktreeKey(paths.toplevel);
-			if (state === "offline") {
-				const existing = db.query("SELECT omp_pid FROM peers WHERE worktree_key = ?").get(key) as { omp_pid: number | null } | null;
-				if (existing && existing.omp_pid !== null && Number(existing.omp_pid) !== process.pid) {
-					return { initialized: true, role, branch, paused: meta.paused };
+			if (branch !== getMeta(db).target_branch || !ownsSession(db, key, branch, sessionId, pid)) throw new Error("仅在线绑定主会话可设置补员额度。");
+			if (count !== undefined && !db.query("UPDATE team_runtime SET budget=? WHERE worktree_key=? AND session_id=? AND pid=?")
+				.run(count, key, sessionId, pid).changes) throw new Error("请在 Tern 运行绑定主会话。");
+			return (db.query("SELECT budget FROM team_runtime WHERE worktree_key=? AND session_id=? AND pid=?").get(key, sessionId, pid) as { budget: number } | null)?.budget ?? 0;
+		});
+	} finally { db.close(); }
+}
+
+type HeartbeatState = "idle" | "working" | "offline";
+
+export function bindingFor(db: Database, key: string) {
+	return db.query(
+		"SELECT b.session_id, p.omp_pid, p.branch, p.tern_pane, p.updated_at, p.agent_state FROM session_bindings b LEFT JOIN peers p " +
+		"ON p.worktree_key=b.worktree_key AND p.session_id=b.session_id WHERE b.worktree_key=?",
+	).get(key) as { session_id: string; omp_pid: number | null; branch: string | null; tern_pane: number | null; updated_at: number; agent_state: string } | null;
+}
+
+export function ownsSession(db: Database, key: string, branch: string, sessionId: string, pid = process.pid) {
+	const owner = bindingFor(db, key);
+	return !!sessionId && owner?.session_id === sessionId && owner.omp_pid === pid && owner.branch === branch;
+}
+
+export interface PanelMembership {
+	request_id: string;
+	action: "join" | "leave";
+	session_id: string;
+}
+
+// Tern's PTY PID may belong to a shell or a tool. Ask the matching OMP to use
+// its own identity. No Git subprocess or write lock on an idle observer tick.
+export function pendingMembership(paths: RepoPaths, id: string): PanelMembership | null {
+	const pane = Number(process.env.TERN_PANE);
+	if (!pane || !id || !fs.existsSync(paths.dbPath)) return null;
+	const db = new Database(paths.dbPath, { readonly: true });
+	try {
+		return db.query("SELECT request_id,action,session_id FROM panel_membership WHERE worktree_key=? AND session_id=? " +
+			"AND pane=? AND result IS NULL AND expires_at>?").get(worktreeKey(paths.toplevel), id, pane, Date.now()) as PanelMembership | null;
+	} finally {
+		db.close();
+	}
+}
+
+// Called inside the membership transaction. A rollback also rolls back the acknowledgement.
+function acknowledgeMembership(db: Database, key: string, id: string, branch: string, request: PanelMembership) {
+	const ack = db.query("UPDATE panel_membership SET result='' WHERE request_id=? AND worktree_key=? AND session_id=? " +
+		"AND branch=? AND pane=? AND action=? AND result IS NULL AND expires_at>?")
+		.run(request.request_id, key, id, branch, Number(process.env.TERN_PANE), request.action, Date.now());
+	if (!ack.changes) throw new Error("绑定请求已失效，或分支、会话已变化。");
+}
+
+export function rejectMembership(paths: RepoPaths, request: PanelMembership, reason: string) {
+	const db = openDb(paths.dbPath);
+	try {
+		db.query("UPDATE panel_membership SET result=? WHERE request_id=? AND session_id=? AND pane=? AND result IS NULL")
+			.run(reason || "绑定操作失败", request.request_id, request.session_id, Number(process.env.TERN_PANE));
+	} finally {
+		db.close();
+	}
+}
+
+export function hasSessionBinding(paths: RepoPaths | null, sessionId: string): boolean {
+	if (!sessionId || !paths || !fs.existsSync(paths.dbPath)) return false;
+	const db = openDb(paths.dbPath);
+	try {
+		return bindingFor(db, worktreeKey(paths.toplevel))?.session_id === sessionId;
+	} finally {
+		db.close();
+	}
+}
+
+export function assertBoundSession(cwd: string, sessionId: string, allowInit = false) {
+	const paths = resolveRepoPaths(cwd);
+	if (!paths || !sessionId) throw new Error("需要 Git 工作树与持久 OMP 会话。");
+	if (allowInit && !fs.existsSync(paths.dbPath)) return;
+	const db = openDb(paths.dbPath);
+	try {
+		const owner = bindingFor(db, worktreeKey(paths.toplevel));
+		if (owner?.session_id !== sessionId || owner.omp_pid !== process.pid || owner.branch !== branchHead(paths.toplevel).branch) {
+			throw new Error("当前实例仅可查询。未绑定请用 /merge-join；已有绑定请在原工作树恢复原会话。");
+		}
+	} finally {
+		db.close();
+	}
+}
+
+// A live PID only disambiguates concurrent resumes of the same durable identity.
+function publishHeartbeat(cwd: string, state: HeartbeatState, sessionId: string, join: boolean, request?: PanelMembership, endpoint?: { pid: number; pane: number }) {
+	if (!!endpoint !== sessionId.startsWith("agy:")) throw new Error("会话程序与绑定协议不匹配。");
+	const pid = endpoint?.pid ?? process.pid;
+	const paths = resolveRepoPaths(cwd);
+	if (!paths || !fs.existsSync(paths.dbPath)) {
+		if (join) throw new Error("请先在主分支执行 /merge-init。");
+		return { initialized: false, bound: false };
+	}
+	const key = worktreeKey(paths.toplevel);
+	const db = openDb(paths.dbPath);
+	try {
+		if (!join && (!sessionId || bindingFor(db, key)?.session_id !== sessionId)) return { initialized: true, bound: false };
+		const { branch, headSha, dirty } = state === "offline" ? { branch: "", headSha: "", dirty: false } : currentBranchAndHead(paths.toplevel);
+		const pane = endpoint?.pane ?? (Number(process.env.TERN_PANE) || null);
+		return withImmediateTx(db, () => {
+			const owner = bindingFor(db, key);
+			if (join) {
+				if (request) {
+					if (request.action !== "join" || owner) throw new Error("绑定已变化，请刷新面板。");
+					acknowledgeMembership(db, key, sessionId, branch, request);
 				}
-				db.query(
-					"INSERT INTO peers(worktree_key, worktree_path, branch, role, omp_pid, session_id, tern_pane, agent_state, head_sha, dirty, updated_at) " +
-						"VALUES(?, ?, ?, ?, NULL, NULL, ?, 'offline', ?, ?, ?) " +
-						"ON CONFLICT(worktree_key) DO UPDATE SET " +
-						"worktree_path = excluded.worktree_path, branch = excluded.branch, role = excluded.role, " +
-						"omp_pid = CASE WHEN peers.omp_pid = ? OR peers.omp_pid IS NULL THEN NULL ELSE peers.omp_pid END, " +
-						"session_id = CASE WHEN peers.omp_pid = ? OR peers.omp_pid IS NULL THEN NULL ELSE peers.session_id END, " +
-						"tern_pane = COALESCE(excluded.tern_pane, peers.tern_pane), " +
-						"agent_state = CASE WHEN peers.omp_pid = ? OR peers.omp_pid IS NULL THEN 'offline' ELSE peers.agent_state END, " +
-						"head_sha = excluded.head_sha, dirty = excluded.dirty, updated_at = excluded.updated_at",
-				).run(
-					key,
-					paths.toplevel,
-					branch,
-					role,
-					ternPane,
-					headSha,
-					dirty ? 1 : 0,
-					Date.now(),
-					process.pid,
-					process.pid,
-					process.pid,
-				);
-				return { initialized: true, role, branch, paused: meta.paused };
+				if (!sessionId?.trim() || branch === "(detached)") throw new Error("加入需要有效分支和持久会话。");
+				if (owner && owner.session_id !== sessionId) throw new Error("此工作树已有绑定，离线也不能抢占。请恢复原会话。");
+				if (!owner) {
+					if (db.query("SELECT 1 FROM team_launch WHERE worktree_key=? AND expires>? AND (agent!='agy' OR pane IS NOT ?)").get(key, Date.now(), pane)) throw new Error("该工作树正在由 Tern 启动，请勿抢占。");
+					if (db.query("SELECT 1 FROM session_bindings WHERE session_id=?").get(sessionId)) throw new Error("该会话已绑定其他工作树。");
+					db.query("INSERT INTO session_bindings(worktree_key,session_id) VALUES(?,?)").run(key, sessionId);
+					logEvent(db, null, "human", "join", null, null, `${branch} · ${sessionId}`);
+				}
+			} else if (owner?.session_id !== sessionId) return { initialized: true, bound: false };
+			if (state === "offline") {
+				db.query("UPDATE peers SET omp_pid=NULL, agent_state='offline', tern_pane=NULL, updated_at=? WHERE worktree_key=? AND session_id=? AND omp_pid=?")
+					.run(Date.now(), key, sessionId, pid);
+				db.query("DELETE FROM team_runtime WHERE worktree_key=? AND session_id=? AND pid=?").run(key, sessionId, pid);
+				return { initialized: true, bound: false };
 			}
+			if (owner?.omp_pid && (owner.omp_pid !== pid || (endpoint && owner.tern_pane !== pane)) && isPidAlive(owner.omp_pid)) {
+				if (join) throw new Error("此会话已有在线实例。");
+				return { initialized: true, bound: false };
+			}
+			if (branch === "(detached)" || (owner?.branch && owner.branch !== branch && (
+				db.query("SELECT 1 FROM todo_tasks WHERE assigned_branch=? AND status IN ('ASSIGNED','IN_PROGRESS','IN_REVIEW','BLOCKED') LIMIT 1").get(owner.branch) ||
+				db.query("SELECT 1 FROM merge_requests WHERE source_branch=? AND status NOT IN ('REJECTED','MERGED','SUPERSEDED') LIMIT 1").get(owner.branch)))) {
+				throw new Error("有在途工作时请恢复原分支，不可转移任务。");
+			}
+			const meta = getMeta(db);
+			const role = branch === meta.target_branch ? "main" : "dev";
 			db.query(
 				"INSERT INTO peers(worktree_key, worktree_path, branch, role, omp_pid, session_id, tern_pane, agent_state, head_sha, dirty, updated_at) " +
-					"VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) " +
-					"ON CONFLICT(worktree_key) DO UPDATE SET " +
-					"worktree_path = excluded.worktree_path, branch = excluded.branch, role = excluded.role, " +
-					"omp_pid = excluded.omp_pid, " +
-					"session_id = COALESCE(excluded.session_id, peers.session_id), " +
-					"tern_pane = COALESCE(excluded.tern_pane, peers.tern_pane), agent_state = excluded.agent_state, " +
-					"head_sha = excluded.head_sha, dirty = excluded.dirty, updated_at = excluded.updated_at",
-			).run(
-				key,
-				paths.toplevel,
-				branch,
-				role,
-				process.pid,
-				sessionId ?? null,
-				ternPane,
-				state,
-				headSha,
-				dirty ? 1 : 0,
-				Date.now(),
-			);
-			return { initialized: true, role, branch, paused: meta.paused };
+				"VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(worktree_key) DO UPDATE SET worktree_path=excluded.worktree_path, " +
+				"branch=excluded.branch, role=excluded.role, omp_pid=excluded.omp_pid, session_id=excluded.session_id, " +
+				"tern_pane=excluded.tern_pane, agent_state=excluded.agent_state, head_sha=excluded.head_sha, dirty=excluded.dirty, updated_at=excluded.updated_at",
+			).run(key, paths.toplevel, branch, role, pid, sessionId, pane, state, headSha, dirty ? 1 : 0, Date.now());
+			if (pane) db.query("INSERT INTO team_runtime(worktree_key,session_id,pid,pane) VALUES(?,?,?,?) " +
+				"ON CONFLICT(worktree_key) DO UPDATE SET session_id=excluded.session_id,pid=excluded.pid,pane=excluded.pane,budget=0,token=NULL,expires=0 " +
+				"WHERE session_id!=excluded.session_id OR pid!=excluded.pid OR pane!=excluded.pane").run(key, sessionId, pid, pane);
+			return { initialized: true, bound: true, role, branch, paused: meta.paused,
+				memberFast: role === "dev" && !endpoint ? meta.member_fast : "" };
 		});
 	} finally {
 		db.close();
 	}
+}
+
+export function updateHeartbeat(cwd: string, state: HeartbeatState, sessionId: string) {
+	return publishHeartbeat(cwd, state, sessionId, false);
+}
+
+export function joinSession(cwd: string, sessionId: string, state: "idle" | "working" = "idle", request?: PanelMembership) {
+	return publishHeartbeat(cwd, state, sessionId, true, request);
+}
+
+export function leaveSession(cwd: string, sessionId: string, request?: PanelMembership, endpoint?: { pid: number; pane: number }) {
+	const paths = resolveRepoPaths(cwd);
+	if (!paths) throw new Error("需要 Git 工作树。");
+	const key = worktreeKey(paths.toplevel);
+	const branch = request ? branchHead(paths.toplevel).branch : undefined;
+	const db = openDb(paths.dbPath);
+	try {
+		withImmediateTx(db, () => {
+			const owner = bindingFor(db, key);
+			if (request) {
+				if (request.action !== "leave" || !branch || branch !== owner?.branch) throw new Error("绑定或分支已变化，请刷新面板。");
+				acknowledgeMembership(db, key, sessionId, branch, request);
+			}
+			if (!owner || owner.session_id !== sessionId || owner.omp_pid !== (endpoint?.pid ?? process.pid) || (endpoint && (owner.tern_pane !== endpoint.pane || owner.agent_state !== "idle"))) throw new Error("只能退出当前实例自己的绑定。");
+			const active = db.query("SELECT assigned_worktree FROM todo_tasks WHERE status IN ('ASSIGNED','IN_PROGRESS','IN_REVIEW','BLOCKED')").all() as Array<{ assigned_worktree: string }>;
+			const requests = db.query("SELECT source_worktree FROM merge_requests WHERE status NOT IN ('REJECTED','MERGED','SUPERSEDED')").all() as Array<{ source_worktree: string }>;
+			if (active.some(t => worktreeKey(t.assigned_worktree) === key) || requests.some(r => worktreeKey(r.source_worktree) === key) ||
+				(owner.branch === getMeta(db).target_branch && db.query(BUSY_SQL).get())) {
+				throw new Error("存在在途任务或合入单，暂不能解绑。直接退出 OMP 可保留绑定。");
+			}
+			db.query("DELETE FROM team_runtime WHERE worktree_key=?").run(key);
+			db.query("DELETE FROM session_bindings WHERE worktree_key=? AND session_id=?").run(key, sessionId);
+			db.query("UPDATE peers SET session_id=NULL, omp_pid=NULL, agent_state='offline', tern_pane=NULL, updated_at=? WHERE worktree_key=?").run(Date.now(), key);
+			logEvent(db, null, "human", "leave", null, null, `${owner.branch} · ${sessionId}`);
+		});
+	} finally {
+		db.close();
+	}
+}
+
+// Branch labels can be reused after a worktree is moved or recreated. They never transfer active work.
+function assertWorkOrigin(db: Database, branch: string, key: string) {
+	const origins = db.query(
+		"SELECT assigned_worktree AS dir FROM todo_tasks WHERE assigned_branch=? AND status IN ('ASSIGNED','IN_PROGRESS','IN_REVIEW','BLOCKED') " +
+		"UNION ALL SELECT source_worktree FROM merge_requests WHERE source_branch=? AND status NOT IN ('MERGED','REJECTED','SUPERSEDED')",
+	).all(branch, branch) as { dir: string }[];
+	if (origins.some(r => r.dir && worktreeKey(r.dir) !== key)) throw new Error("任务属于其他工作树，禁止自动迁移。");
+}
+
+function boundPid(db: Database, branch: string, path: string): number | null {
+	const owner = bindingFor(db, worktreeKey(path));
+	if (!owner?.omp_pid || owner.session_id.startsWith("agy:") || owner.branch !== branch || !isPidAlive(owner.omp_pid)) return null;
+	const ref = runGit(path, ["symbolic-ref", "--quiet", "--short", "HEAD"]);
+	return ref.status === 0 && ref.stdout.trim() === branch ? owner.omp_pid : null;
 }
 
 interface BackoffEntry {
@@ -1489,13 +1685,42 @@ function quickScanPendingTodoCards(todoPath: string, customColumns: Record<strin
 	return false;
 }
 
-export function pollWakeAndPendingWork(cwd: string): PollWakeResult {
+type TeamRoute = TeamEndpoint & { token: string };
+
+// A window may disappear after accepting a prompt. Only a started turn acknowledges delivery.
+export function finishDelivery(cwd: string, sid: string, route: TeamRoute, ids: number[], accepted: boolean) {
+	const paths = resolveRepoPaths(cwd);
+	if (!paths || !fs.existsSync(paths.dbPath)) return false;
+	const key = worktreeKey(paths.toplevel);
+	const db = openDb(paths.dbPath);
+	try {
+		return withImmediateTx(db, () => {
+			if (!db.query("UPDATE team_runtime SET token=NULL,expires=0 WHERE worktree_key=? AND session_id=? AND pid=? AND pane=? AND token=?")
+				.run(key, sid, route.pid, route.pane, route.token).changes) return false;
+			if (accepted) {
+				const consume = db.query("UPDATE wake_signals SET consumed_at=? WHERE id=? AND consumed_at IS NULL");
+				for (const id of ids) consume.run(Date.now(), id);
+			} else mainWakeBackoff.delete(worktreeKey(paths.commonDir));
+			return true;
+		});
+	} finally { db.close(); }
+}
+
+export function pollWakeAndPendingWork(cwd: string, sessionId: string, replenish = false, route?: TeamRoute): PollWakeResult {
 	const paths = resolveRepoPaths(cwd);
 	if (!paths || !fs.existsSync(paths.dbPath)) return { shouldWake: false };
 	const brRes = runGit(paths.toplevel, ["symbolic-ref", "--quiet", "--short", "HEAD"]);
 	const branch = brRes.status === 0 ? brRes.stdout.trim() : "(detached)";
 	const repoKey = worktreeKey(paths.commonDir);
 
+	const key = worktreeKey(paths.toplevel);
+	const permitted = (db: Database) => {
+		if (!ownsSession(db, key, branch, sessionId, route?.pid)) return false;
+		if (!route) return !sessionId.startsWith("agy:");
+		return !!db.query("SELECT 1 FROM team_runtime r JOIN peers p USING(worktree_key,session_id) WHERE r.worktree_key=? " +
+			"AND r.session_id=? AND r.pid=? AND p.tern_pane=r.pane AND r.pane=? AND p.agent_state='idle' AND r.expires<=?")
+			.get(key, sessionId, route.pid, route.pane, Date.now());
+	};
 	let meta!: QueueMeta;
 	let role: "main" | "dev" = "dev";
 	let hasDirtyBoard = false;
@@ -1506,6 +1731,7 @@ export function pollWakeAndPendingWork(cwd: string): PollWakeResult {
 	{
 		const db = openDb(paths.dbPath, false);
 		try {
+			if (!permitted(db)) return { shouldWake: false };
 			reconcileStaleLocks(db);
 			meta = getMeta(db);
 			role = branch === meta.target_branch ? "main" : "dev";
@@ -1556,7 +1782,7 @@ export function pollWakeAndPendingWork(cwd: string): PollWakeResult {
 
 	const db = openDb(paths.dbPath, false);
 	try {
-		return withImmediateTx(db, () => {
+		const plan = (): PollWakeResult => {
 			meta = getMeta(db);
 			role = branch === meta.target_branch ? "main" : "dev";
 
@@ -1590,7 +1816,7 @@ export function pollWakeAndPendingWork(cwd: string): PollWakeResult {
 					}
 
 					const signalIds = signals.map(s => s.id);
-					for (const s of signals) {
+					if (!route) for (const s of signals) {
 						db.query("UPDATE wake_signals SET consumed_at = ? WHERE id = ?").run(now, s.id);
 					}
 					const attempts = prev && prev.lastKey === wakeKey && !hasFreshSignalForReq ? prev.attempts + 1 : 1;
@@ -1612,7 +1838,7 @@ export function pollWakeAndPendingWork(cwd: string): PollWakeResult {
 							`[OMP 合入队列自动唤醒] 待处理单据 #${nextReq.id}（来源分支 \`${nextReq.source_branch}\`，提交 \`${nextReq.head_sha.slice(0, 7)}\`，当前状态 \`${nextReq.status}\`，第 ${nextReq.round} 轮）。\n` +
 							`请按串行门禁流程执行：\n` +
 							`1. 调用 \`merge_claim_next\` 原子认领该单据并获取代码审查差异命令；\n` +
-							`2. 若状态为 \`REVIEWING\`，运行返回的 \`diff_cmd\` 审查代码变更，随后调用 \`merge_review_verdict\` 提交审校结论（通过为 \`approved\`，普通问题为 \`changes_requested\`，触碰高风险路径或需人工裁决为 \`blocked_human\`）；\n` +
+							`2. 若状态为 \`REVIEWING\`，运行返回的 \`diff_cmd\` 审查代码变更，随后调用 \`merge_review_verdict\` 提交审校结论（通过为 \`approved\`，普通问题为 \`changes_requested\`，未解决的高风险或需人工裁决为 \`blocked_human\`）；\n` +
 							`3. 若状态为 \`APPROVED\`，确认主工作树无未提交修改后调用 \`merge_execute_local\` 合入本地分支，按配置的 \`verify_cmd\` 执行构建验证，最后调用 \`merge_finalize_verify\` 归档结果。严禁自动执行 \`git push\`。`,
 					};
 				}
@@ -1625,6 +1851,34 @@ export function pollWakeAndPendingWork(cwd: string): PollWakeResult {
 				// Priority 2: Idle TODO auto-dispatch (zero Python subprocesses)
 				if (!meta.todo_auto_dispatch) {
 					return { shouldWake: false, role, branch, ...(todoSyncWarning ? { todoSyncWarning } : {}) };
+				}
+
+				if (replenish) {
+					// A crash can follow successful delivery. Restore the original owner of unfinished
+					// development, never the current holder of a recycled branch name.
+					const pending = db.query(
+						"WITH jobs(target_branch, dir, task, mr) AS (" +
+						"SELECT assigned_branch, assigned_worktree, id, NULL FROM todo_tasks " +
+						"WHERE status IN ('ASSIGNED','IN_PROGRESS') AND merge_request_id IS NULL UNION ALL " +
+						"SELECT source_branch, source_worktree, NULL, id FROM merge_requests WHERE status='CHANGES_REQUESTED') " +
+						"SELECT j.*, p.omp_pid, p.session_id, p.worktree_key FROM jobs j JOIN peers p ON p.branch=j.target_branch " +
+						"JOIN session_bindings b ON b.worktree_key=p.worktree_key AND b.session_id=p.session_id WHERE p.role='dev' " +
+						"ORDER BY j.mr IS NULL, j.mr, j.task",
+					).all() as Array<{ target_branch: string; dir: string; task: number | null; mr: number | null;
+						session_id: string; worktree_key: string; omp_pid: number | null }>;
+					const offline = pending.find(s => !isPidAlive(s.omp_pid) && !!s.dir && worktreeKey(s.dir) === s.worktree_key);
+					if (offline) {
+						const lastKey = `restart:${offline.target_branch}`;
+						const prev = mainWakeBackoff.get(repoKey);
+						if (prev?.lastKey === lastKey && now < prev.nextAllowedAt) return { shouldWake: false, role, branch };
+						mainWakeBackoff.set(repoKey, { lastKey, attempts: 1, nextAllowedAt: now + 60_000 });
+						if (!db.query("SELECT 1 FROM wake_signals WHERE target_role='dev' AND target_branch=? AND consumed_at IS NULL LIMIT 1").get(offline.target_branch)) {
+							const ref = offline.mr ? `返工单 #${offline.mr}` : `看板任务 [T${offline.task}]`;
+							enqueueWake(db, "dev", offline.target_branch, offline.mr, offline.mr ? "changes_requested" : "task_assigned",
+								`[原会话恢复] ${ref} 尚未完成。先查询队列和看板核对归属，检查现有改动，继续未完成部分，不要重做或覆盖已有工作。`);
+						}
+						return { shouldWake: true, role, branch, kind: "member_needed", memberBranch: offline.target_branch, memberSessionId: offline.session_id };
+					}
 				}
 
 				let resolvedTodoPath: string;
@@ -1658,9 +1912,9 @@ export function pollWakeAndPendingWork(cwd: string): PollWakeResult {
 				// Light SQLite eligibility check for online idle clean dev peers without active MR or active todo task
 				const devPeers = db
 					.query(
-						"SELECT branch, omp_pid, agent_state, dirty FROM peers WHERE role = 'dev' AND branch != ? AND branch != '(detached)' AND agent_state = 'idle' AND omp_pid IS NOT NULL AND dirty = 0",
+						"SELECT branch, omp_pid, agent_state, dirty, session_id, updated_at FROM peers JOIN session_bindings USING(worktree_key,session_id) WHERE role = 'dev' AND branch != ? AND branch != '(detached)' AND agent_state = 'idle' AND omp_pid IS NOT NULL AND dirty = 0",
 					)
-					.all(meta.target_branch) as Array<{ branch: string; omp_pid: number; agent_state: string; dirty: number }>;
+					.all(meta.target_branch) as Array<{ branch: string; omp_pid: number; agent_state: string; dirty: number; session_id: string; updated_at: number }>;
 
 				const activeMrBranches = new Set(
 					(
@@ -1682,16 +1936,16 @@ export function pollWakeAndPendingWork(cwd: string): PollWakeResult {
 				);
 
 				const eligibleBranches = devPeers
-					.filter(p => isPidAlive(Number(p.omp_pid)) && !activeMrBranches.has(p.branch) && !activeTaskBranches.has(p.branch))
+					.filter(p => (!p.session_id.startsWith("agy:") || now - p.updated_at <= 20_000) && isPidAlive(Number(p.omp_pid)) && !activeMrBranches.has(p.branch) && !activeTaskBranches.has(p.branch))
 					.map(p => p.branch)
 					.sort();
 
-				if (eligibleBranches.length === 0) {
+				if (!replenish && eligibleBranches.length === 0) {
 					return { shouldWake: false, role, branch, ...(todoSyncWarning ? { todoSyncWarning } : {}) };
 				}
 
 				const eligibleSig = eligibleBranches.join(",");
-				const todoWakeKey = `todo:${Math.floor(stat.mtimeMs)}:${eligibleSig}`;
+				const todoWakeKey = `todo:${Math.floor(stat.mtimeMs)}:${meta.member_agent}:${eligibleSig}`;
 				const prev = mainWakeBackoff.get(repoKey);
 				if (prev && prev.lastKey === todoWakeKey && now < prev.nextAllowedAt) {
 					return { shouldWake: false, role, branch, ...(todoSyncWarning ? { todoSyncWarning } : {}) };
@@ -1703,6 +1957,7 @@ export function pollWakeAndPendingWork(cwd: string): PollWakeResult {
 					nextAllowedAt: now + Math.min(60_000, 15_000 * Math.pow(2, attempts - 1)),
 				});
 
+				if (!eligibleBranches.length) return { shouldWake: true, role, branch, kind: "member_needed" };
 				return {
 					shouldWake: true,
 					role,
@@ -1719,19 +1974,20 @@ export function pollWakeAndPendingWork(cwd: string): PollWakeResult {
 			}
 
 			// Dev branch wake signals
+			assertWorkOrigin(db, branch, worktreeKey(paths.toplevel));
 			const devSignals = db
 				.query("SELECT id, kind, message FROM wake_signals WHERE consumed_at IS NULL AND target_role = 'dev' AND target_branch = ? ORDER BY id ASC LIMIT 5")
 				.all(branch) as Array<{ id: number; kind: string; message: string }>;
 			if (devSignals.length === 0) return { shouldWake: false, role, branch };
 			const ts = Date.now();
 			const signalIds = devSignals.map(s => s.id);
-			for (const s of devSignals) {
+			if (!route) for (const s of devSignals) {
 				db.query("UPDATE wake_signals SET consumed_at = ? WHERE id = ?").run(ts, s.id);
 			}
 			const combined = devSignals.map(s => s.message).join("\n\n");
 			const hasHumanRejected = devSignals.some(s => s.kind === "human_rejected");
 			const hasTaskAssigned = devSignals.some(s => s.kind === "task_assigned");
-			const allTaskAssigned = devSignals.every(s => s.kind === "task_assigned");
+			const allTaskAssigned = devSignals.every(s => s.kind === "task_assigned" || s.kind === "initial");
 
 			let kind: PollWakeResult["kind"];
 			let prompt: string;
@@ -1759,6 +2015,15 @@ export function pollWakeAndPendingWork(cwd: string): PollWakeResult {
 				signalId: signalIds[0],
 				prompt,
 			};
+		};
+		return withImmediateTx(db, () => {
+			if (!permitted(db)) return { shouldWake: false };
+			const result = plan();
+			if (route && result.shouldWake) {
+				db.query("UPDATE team_runtime SET token=?,expires=? WHERE worktree_key=?")
+					.run(route.token, Date.now() + 45_000, key);
+			}
+			return result;
 		});
 	} finally {
 		db.close();
@@ -1812,15 +2077,19 @@ export function submitMergeRequest(
 				return { duplicate: true, request: mapRequestRow(sameSha), mainOmpPid: null };
 			}
 
+			assertWorkOrigin(db, branch, worktreeKey(paths.toplevel));
 			const prevRows = db
-				.query("SELECT id, status, round, todo_task_id FROM merge_requests WHERE source_branch = ? AND status IN ('QUEUED','CHANGES_REQUESTED','BLOCKED_HUMAN','APPROVED') ORDER BY id DESC")
-				.all(branch) as Array<{ id: number; status: string; round: number; todo_task_id: number | null }>;
+				.query("SELECT id, status, round, max_rounds, todo_task_id FROM merge_requests WHERE source_branch = ? AND status IN ('QUEUED','CHANGES_REQUESTED','BLOCKED_HUMAN','APPROVED') ORDER BY id DESC")
+				.all(branch) as Array<{ id: number; status: string; round: number; max_rounds: number; todo_task_id: number | null }>;
 			let nextRound = 1;
 			let inheritedTaskId: number | null = null;
 			const ts = Date.now();
 			// Clear any unconsumed dev wake signals so IRC + SQLite dual-channel never double-fires after rework is submitted
 			db.query("UPDATE wake_signals SET consumed_at = ? WHERE consumed_at IS NULL AND target_role = 'dev' AND target_branch = ?").run(ts, branch);
 			for (const pr of prevRows) {
+				if (pr.status === "BLOCKED_HUMAN" && pr.round >= pr.max_rounds) {
+					throw new Error(`单据 #${pr.id} 已到轮次上限且待人工处理，不可用新提交替代。`);
+				}
 				nextRound = Math.max(nextRound, pr.status === "CHANGES_REQUESTED" ? pr.round + 1 : pr.round);
 				if (inheritedTaskId === null && pr.todo_task_id !== null && pr.todo_task_id !== undefined) {
 					inheritedTaskId = Number(pr.todo_task_id);
@@ -1843,7 +2112,7 @@ export function submitMergeRequest(
 
 			let initialStatus: MergeStatus = "QUEUED";
 			let feedback = "";
-			if (sensitiveHits.length > 0) {
+			if (sensitiveHits.length > 0 && !meta.judge_model) {
 				initialStatus = "BLOCKED_HUMAN";
 				feedback = `命中敏感路径保护 (${sensitiveHits.slice(0, 5).join(", ")})，需人工确认放行。`;
 			} else if (nextRound > meta.max_rounds) {
@@ -1902,8 +2171,8 @@ export function submitMergeRequest(
 					`[合入队列] 单据 #${reqId} 来自 ${branch} (${headSha.slice(0, 7)}，第 ${nextRound} 轮) 已入队待审。`,
 				);
 			}
-			const mainPeer = db.query("SELECT omp_pid FROM peers WHERE role = 'main' ORDER BY updated_at DESC LIMIT 1").get() as { omp_pid: number | null } | null;
-			const mainPid = mainPeer?.omp_pid && isPidAlive(mainPeer.omp_pid) ? Number(mainPeer.omp_pid) : null;
+			const mainPeer = db.query("SELECT worktree_path FROM peers JOIN session_bindings USING(worktree_key,session_id) WHERE role='main' AND branch=? ORDER BY updated_at DESC LIMIT 1").get(meta.target_branch) as { worktree_path: string } | null;
+			const mainPid = mainPeer ? boundPid(db, meta.target_branch, mainPeer.worktree_path) : null;
 			const created = db.query("SELECT * FROM merge_requests WHERE id = ?").get(reqId);
 			return { duplicate: false, request: mapRequestRow(created), mainOmpPid: mainPid };
 		});
@@ -1912,7 +2181,7 @@ export function submitMergeRequest(
 	}
 }
 
-export function claimNextRequest(cwd: string, force = false): {
+export function claimNextRequest(cwd: string, force = false, ownerPid = process.pid): {
 	claimed: boolean;
 	reason?: string;
 	request?: MergeRequestRecord;
@@ -1977,7 +2246,7 @@ export function claimNextRequest(cwd: string, force = false): {
 				return { claimed: false, reason: fb, request: mapRequestRow(db.query("SELECT * FROM merge_requests WHERE id = ?").get(reqId)) };
 			}
 
-			if (sensitiveHits.length > 0 && !row.human_override) {
+			if (sensitiveHits.length > 0 && !row.human_override && !meta.judge_model) {
 				const fb = `命中敏感路径保护 (${sensitiveHits.slice(0, 5).join(", ")})，已挂起等待人工放行。`;
 				db.query("UPDATE merge_requests SET status = 'BLOCKED_HUMAN', base_sha = ?, conflict_status = 'clean', sensitive_hits_json = ?, review_feedback = ?, claimed_by_pid = NULL, updated_at = ? WHERE id = ?").run(
 					baseSha,
@@ -1992,16 +2261,17 @@ export function claimNextRequest(cwd: string, force = false): {
 			}
 
 			const newSt: MergeStatus = row.status === "APPROVED" ? "APPROVED" : "REVIEWING";
-			db.query("UPDATE merge_requests SET status = ?, base_sha = ?, conflict_status = 'clean', changed_files_json = ?, claimed_by_pid = ?, updated_at = ? WHERE id = ?").run(
+			db.query("UPDATE merge_requests SET status = ?, base_sha = ?, conflict_status = 'clean', changed_files_json = ?, sensitive_hits_json = ?, claimed_by_pid = ?, updated_at = ? WHERE id = ?").run(
 				newSt,
 				baseSha,
 				JSON.stringify(changedFiles),
-				process.pid,
+				JSON.stringify(sensitiveHits),
+				ownerPid,
 				ts,
 				reqId,
 			);
 			syncTodoTaskOnMrChange(db, reqId, newSt, Number(row.round ?? 1));
-			logEvent(db, reqId, "main", "claim", row.status, newSt, `PID ${process.pid} 认领处理`);
+			logEvent(db, reqId, "main", "claim", row.status, newSt, `PID ${ownerPid} 认领处理`);
 			const claimedRequest = mapRequestRow(db.query("SELECT * FROM merge_requests WHERE id = ?").get(reqId));
 			return { claimed: true, request: claimedRequest, meta };
 		});
@@ -2027,6 +2297,7 @@ function requireReadableReview(cwd: string, row: MergeRequestRecord): void {
 	if (!cfg.reviewProvider) return;
 	const [exe, ...prefixArgs] = cfg.reviewProvider;
 	const output = spawnSync(exe!, [...prefixArgs, "verify", "--cwd", cwd, "--base", row.base_sha, "--head", row.head_sha], {
+		windowsHide: true,
 		cwd,
 		encoding: "utf-8",
 		timeout: 120_000,
@@ -2049,11 +2320,64 @@ function requireReadableReview(cwd: string, row: MergeRequestRecord): void {
 	}
 }
 
-export function recordVerdict(
+type ReviewVerdict = "approved" | "changes_requested" | "blocked_human";
+type ReviewGuard = (db: Database, paths: RepoPaths, meta: QueueMeta) => void;
+type JudgeReceipt = { model: string; request: MergeRequestRecord; mainHead: string; policyTime: number };
+
+// The agent still reviews the complete diff. The judge classifies its report, not the code.
+// Never await a network call with a queue transaction open.
+export async function reviewWithJudge(cwd: string, requestId: number, verdict: ReviewVerdict, feedback: string,
+	decide: (model: string, request: MergeRequestRecord) => Promise<{ approved: boolean; reason: string }>, sessionId?: string | ReviewGuard) {
+	const guard = typeof sessionId === "function" ? sessionId : undefined;
+	if (verdict !== "approved") return commitVerdict(cwd, requestId, verdict, feedback, undefined, guard);
+	const paths = resolveRepoPaths(cwd);
+	if (!paths) throw new Error(`目录不是有效的 Git 工作树: ${cwd}`);
+	const db = openDb(paths.dbPath, false);
+	let receipt: JudgeReceipt | undefined;
+	try {
+		const meta = getMeta(db);
+		guard?.(db, paths, meta);
+		if (meta.judge_model) {
+			const { headSha } = assertMainBranch(paths.toplevel, meta, "请求 judge 审批");
+			const row = db.query("SELECT * FROM merge_requests WHERE id = ?").get(requestId) as any;
+			if (!row || row.status !== "REVIEWING" || row.target_branch !== meta.target_branch) throw new Error("单据尚未认领或已变化。");
+			if (!row.human_override) {
+				if (meta.paused || row.round > row.max_rounds || row.conflict_status !== "clean") {
+					return commitVerdict(cwd, requestId, "blocked_human", "暂停、熔断或冲突单据不可自动批准。", undefined, guard);
+				}
+				const request = mapRequestRow(row);
+				request.sensitive_hits = matchSensitiveFiles(request.changed_files, meta.blocked_globs);
+				receipt = { model: meta.judge_model, request, mainHead: headSha, policyTime: meta.updated_at };
+			}
+		}
+	} finally {
+		db.close();
+	}
+	if (!receipt) return commitVerdict(cwd, requestId, verdict, feedback, undefined, guard);
+	let decision: { approved: boolean; reason: string };
+	try {
+		const plan = buildReviewPlan(paths.toplevel, receipt.request.base_sha, receipt.request.head_sha, receipt.request.changed_files);
+		decision = plan.mode === "blocked" ? { approved: false, reason: "差异审查不可用" } : await decide(receipt.model, receipt.request);
+	} catch {
+		// Provider exceptions can contain credentials and request payloads.
+		decision = { approved: false, reason: "模型不可用、调用失败或超时" };
+	}
+	if (typeof sessionId === "string") assertBoundSession(cwd, sessionId);
+	const note = `[judge ${receipt.model} · ${decision.reason}] ${feedback}`;
+	return commitVerdict(cwd, requestId, decision.approved ? "approved" : "blocked_human", note, receipt, guard);
+}
+
+export function recordVerdict(cwd: string, requestId: number, verdict: ReviewVerdict, feedback: string) {
+	return commitVerdict(cwd, requestId, verdict, feedback);
+}
+
+function commitVerdict(
 	cwd: string,
 	requestId: number,
-	verdict: "approved" | "changes_requested" | "blocked_human",
+	verdict: ReviewVerdict,
 	feedback: string,
+	judge?: JudgeReceipt,
+	guard?: ReviewGuard,
 ): { request: MergeRequestRecord; devOmpPid: number | null; todoSyncWarning?: string } {
 	const paths = resolveRepoPaths(cwd);
 	if (!paths) throw new Error(`目录不是有效的 Git 工作树: ${cwd}`);
@@ -2070,17 +2394,42 @@ export function recordVerdict(
 				throw new Error(`单据 #${requestId} 当前状态为 ${row.status}，必须先 claim 进入 REVIEWING 状态后才能提交审校结论。`);
 			}
 			candidate = mapRequestRow(row);
-			requireReadableReview(paths.toplevel, candidate);
+			try {
+				requireReadableReview(paths.toplevel, candidate);
+			} catch (err) {
+				if (!judge) throw err;
+				verdict = "blocked_human";
+				feedback = `外部审查校验未通过。${feedback}`;
+			}
 		}
+		const now = judge && branchHead(paths.toplevel);
+		const mainStillMatches = !judge || (now?.branch === judge.request.target_branch && now.headSha === judge.mainHead);
 		out = withImmediateTx(db, () => {
+			guard?.(db, paths, getMeta(db));
 			const row = db.query("SELECT * FROM merge_requests WHERE id = ?").get(requestId) as any;
 			if (!row) throw new Error(`未找到单据 #${requestId}`);
 			if (row.status !== "REVIEWING") {
 				throw new Error(`单据 #${requestId} 当前状态为 ${row.status}，必须处于 REVIEWING 状态才能提交审校结论。`);
 			}
+			const policy = getMeta(db);
+			if (judge) {
+				const original = judge.request;
+				if (row.head_sha !== original.head_sha || row.base_sha !== original.base_sha || row.updated_at !== original.updated_at ||
+					row.round !== original.round || row.claimed_by_pid !== original.claimed_by_pid || row.target_branch !== original.target_branch) {
+					throw new Error("judge 等待期间单据已变化，未写入旧结论。");
+				}
+				if (policy.paused || policy.updated_at !== judge.policyTime || policy.judge_model !== judge.model ||
+					policy.target_branch !== original.target_branch || !mainStillMatches) {
+					verdict = "blocked_human";
+					feedback = `审批期间队列配置或主树基线变化，未放行。${feedback}`;
+				}
+			}
 			let fb = feedback.trim();
 			let nextSt: MergeStatus;
 			if (verdict === "approved") {
+				if (!row.human_override && !judge && (policy.judge_model || matchSensitiveFiles(JSON.parse(row.changed_files_json), policy.blocked_globs).length)) {
+					throw new Error("未经 judge 审批或人工授权，禁止批准。");
+				}
 				if (candidate?.base_sha !== row.base_sha || candidate?.head_sha !== row.head_sha) throw new Error("审查范围已变化，请重新认领。");
 				nextSt = "APPROVED";
 			} else if (verdict === "blocked_human") nextSt = "BLOCKED_HUMAN";
@@ -2100,7 +2449,7 @@ export function recordVerdict(
 				requestId,
 			);
 			syncTodoTaskOnMrChange(db, requestId, nextSt, Number(row.round ?? 1), fb);
-			logEvent(db, requestId, "main", `verdict:${verdict}`, row.status, nextSt, fb.slice(0, 240));
+			logEvent(db, requestId, judge ? "judge" : "main", `verdict:${verdict}`, row.status, nextSt, fb.slice(0, 240));
 
 			let devPid: number | null = null;
 			if (nextSt === "CHANGES_REQUESTED") {
@@ -2112,8 +2461,7 @@ export function recordVerdict(
 					"changes_requested",
 					`[合入队列] 单据 #${requestId} (${String(row.head_sha).slice(0, 7)}，第 ${row.round} 轮) 审校未通过，请按反馈修复并提交新 Commit：\n${fb}`,
 				);
-				const peer = db.query("SELECT omp_pid FROM peers WHERE branch = ? ORDER BY updated_at DESC LIMIT 1").get(row.source_branch) as { omp_pid: number | null } | null;
-				if (peer?.omp_pid && isPidAlive(peer.omp_pid)) devPid = Number(peer.omp_pid);
+				devPid = boundPid(db, row.source_branch, row.source_worktree);
 			}
 			return {
 				request: mapRequestRow(db.query("SELECT * FROM merge_requests WHERE id = ?").get(requestId)),
@@ -2128,7 +2476,7 @@ export function recordVerdict(
 	return out;
 }
 
-export function executeLocalMerge(cwd: string, requestId: number): {
+export function executeLocalMerge(cwd: string, requestId: number, ownerPid = process.pid): {
 	ok: boolean;
 	verifyCmd: string;
 	request: MergeRequestRecord;
@@ -2167,7 +2515,7 @@ export function executeLocalMerge(cwd: string, requestId: number): {
 				const changed = db.query(
 					"UPDATE merge_requests SET status = 'MERGING', pre_merge_main_sha = ?, claimed_by_pid = ?, updated_at = ? " +
 					"WHERE id = ? AND status = 'APPROVED' AND head_sha = ? AND target_branch = ? AND updated_at = ?",
-				).run(mainHeadSha, process.pid, Date.now(), requestId, row.head_sha, branch, row.updated_at);
+				).run(mainHeadSha, ownerPid, Date.now(), requestId, row.head_sha, branch, row.updated_at);
 				if (!changed.changes) throw new Error("预检期间放行单据已变化，请重新核对。");
 				logEvent(db, requestId, "main", "begin_merge", row.status, "MERGING", `基线 ${mainHeadSha.slice(0, 7)} <- ${String(row.head_sha).slice(0, 7)}`);
 			});
@@ -2336,8 +2684,7 @@ export function finalizeVerification(
 						"verify_failed",
 						`[合入队列] 单据 #${requestId} (${String(row.head_sha).slice(0, 7)}) 在主分支门禁构建失败，主树已回滚，请修复后重提：\n${fullFb}`,
 					);
-					const peer = db.query("SELECT omp_pid FROM peers WHERE branch = ? ORDER BY updated_at DESC LIMIT 1").get(row.source_branch) as { omp_pid: number | null } | null;
-					if (peer?.omp_pid && isPidAlive(peer.omp_pid)) devPid = Number(peer.omp_pid);
+					devPid = boundPid(db, row.source_branch, row.source_worktree);
 				}
 			}
 			return {
@@ -2354,7 +2701,7 @@ export function finalizeVerification(
 	return out;
 }
 
-export function getQueueSummary(cwd: string): {
+export function getQueueSummary(cwd: string, readOnly = false): {
 	initialized: boolean;
 	meta?: QueueMeta;
 	requests: MergeRequestRecord[];
@@ -2366,22 +2713,22 @@ export function getQueueSummary(cwd: string): {
 	}
 	const db = openDb(paths.dbPath, false);
 	try {
-		reconcileStaleLocks(db);
+		if (!readOnly) reconcileStaleLocks(db);
 		const meta = getMeta(db);
 		const reqRows = db
 			.query(
 				"SELECT * FROM merge_requests ORDER BY CASE WHEN status IN ('BLOCKED_HUMAN','VERIFYING','MERGING','REVIEWING','APPROVED','QUEUED','CHANGES_REQUESTED') THEN 0 ELSE 1 END, id DESC LIMIT 30",
 			)
 			.all() as any[];
-		const peers = db.query("SELECT * FROM peers ORDER BY role DESC, branch ASC").all() as any[];
+		const peers = db.query("SELECT p.*, b.session_id AS binding FROM peers p LEFT JOIN session_bindings b USING(worktree_key) ORDER BY role DESC, branch ASC").all() as any[];
 		return {
 			initialized: true,
 			meta,
 			requests: reqRows.map(mapRequestRow),
-			peers: peers.map(p => ({
-				...p,
-				online: p.omp_pid ? isPidAlive(Number(p.omp_pid)) : false,
-			})),
+			peers: peers.map(({ binding, ...p }) => {
+				const online = !!binding && p.session_id === binding && (!binding.startsWith("agy:") || Date.now() - p.updated_at <= 20_000) && isPidAlive(p.omp_pid);
+				return { ...p, online, session_id: binding, pid: online ? p.omp_pid : null, omp_pid: online && !binding.startsWith("agy:") ? p.omp_pid : null, agent_state: online ? p.agent_state : "offline" };
+			}),
 		};
 	} finally {
 		db.close();
@@ -2556,9 +2903,12 @@ export function issueReworkOrder(
 				reqId = Number(existing.id);
 				const prevRound = Number(existing.round ?? 1);
 				const maxRounds = Number(existing.max_rounds ?? meta.max_rounds);
+				if (existing.status === "BLOCKED_HUMAN" && prevRound >= maxRounds) {
+					throw new Error(`单据 #${reqId} 已到轮次上限，请先人工裁决。`);
+				}
 				roundNum = existing.status === "CHANGES_REQUESTED" && existing.head_sha !== headSha ? prevRound + 1 : prevRound;
 				const override = existing.head_sha === headSha ? existing.human_override : 0;
-				if (sensitiveHits.length > 0 && !override) {
+				if (sensitiveHits.length > 0 && !override && !meta.judge_model) {
 					nextSt = "BLOCKED_HUMAN";
 					finalFb = `[命中敏感路径保护 (${sensitiveHits.slice(0, 5).join(", ")})，转人工介入] ${fb}`;
 				} else if (roundNum > maxRounds) {
@@ -2571,7 +2921,7 @@ export function issueReworkOrder(
 				syncTodoTaskOnMrChange(db, reqId, nextSt, roundNum, finalFb);
 				logEvent(db, reqId, "main", "issue_rework", existing.status, nextSt, finalFb.slice(0, 240));
 			} else {
-				if (sensitiveHits.length > 0) {
+				if (sensitiveHits.length > 0 && !meta.judge_model) {
 					nextSt = "BLOCKED_HUMAN";
 					finalFb = `[命中敏感路径保护 (${sensitiveHits.slice(0, 5).join(", ")})，转人工介入] ${fb}`;
 				}
@@ -2618,8 +2968,7 @@ export function issueReworkOrder(
 					"changes_requested",
 					`[主分支返工单 #${reqId}] 针对分支 ${targetBr} (${headSha.slice(0, 7)}，第 ${roundNum} 轮) 的返工要求：\n${finalFb}`,
 				);
-				const peer = db.query("SELECT omp_pid FROM peers WHERE branch = ? ORDER BY updated_at DESC LIMIT 1").get(targetBr) as { omp_pid: number | null } | null;
-				if (peer?.omp_pid && isPidAlive(peer.omp_pid)) devPid = Number(peer.omp_pid);
+				devPid = boundPid(db, targetBr, wt.path);
 			}
 			return {
 				request: mapRequestRow(db.query("SELECT * FROM merge_requests WHERE id = ?").get(reqId)),

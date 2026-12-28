@@ -14,6 +14,7 @@ import {
 	getQueueSummary,
 	humanGateOverride,
 	initQueue,
+	joinSession,
 	issueReworkOrder,
 	openDb,
 	pollWakeAndPendingWork,
@@ -175,8 +176,8 @@ describe("store.ts Schema v2 and full merge lifecycle", () => {
 			writer.exec("BEGIN IMMEDIATE");
 			writer.query("UPDATE merge_requests SET status = 'APPROVED' WHERE id = ?").run(req.id);
 			expect(getQueueSummary(mainDir).requests[0]?.status).toBe("REVIEWING");
-			expect(pollWakeAndPendingWork(mainDir).shouldWake).toBe(false);
-			expect(pollWakeAndPendingWork(devADir).shouldWake).toBe(false);
+			expect(pollWakeAndPendingWork(mainDir, "unbound").shouldWake).toBe(false);
+			expect(pollWakeAndPendingWork(devADir, "unbound").shouldWake).toBe(false);
 		} finally {
 			writer.exec("ROLLBACK");
 			writer.close();
@@ -478,15 +479,16 @@ describe("store.ts P0 state machine hardening", () => {
 		}
 
 		// Offline heartbeat clears omp_pid
-		updateHeartbeat(devADir, "idle", "sess-1");
+		joinSession(devADir, "sess-1");
 		let summary = getQueueSummary(mainDir);
 		const peerBefore = summary.peers.find(p => p.branch === "feat/a");
 		expect(peerBefore?.omp_pid).toBe(process.pid);
 
-		updateHeartbeat(devADir, "offline");
+		updateHeartbeat(devADir, "offline", "sess-1");
 		summary = getQueueSummary(mainDir);
 		const peerAfter = summary.peers.find(p => p.branch === "feat/a");
 		expect(peerAfter?.omp_pid).toBeNull();
+		expect(peerAfter?.session_id).toBe("sess-1");
 	});
 
 	test("unsafeRollback preserves dirty worktree and extra commit during VERIFYING, blocks MR/task, and pauses queue", () => {
@@ -769,7 +771,7 @@ describe("store.ts P0 state machine hardening", () => {
 		}
 
 		// 5. Secondary instance offline heartbeat must NOT clear another live primary omp_pid
-		updateHeartbeat(devADir, "idle", "primary-sess");
+		joinSession(devADir, "primary-sess");
 		const fakePrimaryPid = process.pid + 12345;
 		const dbPeer = openDb(paths.dbPath, false);
 		try {
@@ -777,7 +779,7 @@ describe("store.ts P0 state machine hardening", () => {
 		} finally {
 			dbPeer.close();
 		}
-		updateHeartbeat(devADir, "offline");
+		updateHeartbeat(devADir, "offline", "secondary");
 		const dbPeerCheck = openDb(paths.dbPath, false);
 		try {
 			const peerRow = dbPeerCheck.query("SELECT omp_pid, session_id, agent_state FROM peers WHERE branch = 'feat/a'").get() as any;
@@ -802,8 +804,8 @@ describe("store.ts P0 state machine hardening", () => {
 
 	test("todoAssign filters <=0 id/cardLine and validates both-positive same-card vs conflicting targets", () => {
 		initQueue(mainDir, "", "main");
-		updateHeartbeat(devADir, "idle", "s-a");
-		updateHeartbeat(devBDir, "idle", "s-b");
+		joinSession(devADir, "s-a");
+		joinSession(devBDir, "s-b");
 		todoSync(mainDir, true);
 
 		const t1 = todoAdd(mainDir, "Store任务一").task.id;

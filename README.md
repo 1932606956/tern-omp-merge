@@ -2,7 +2,7 @@
 
 面向多 `git worktree` 并行 Agent 开发工作流的 **OMP 串行代码审校与门禁合入队列 + 主分支 `TODO.md` 看板联动 + Tern 终端原生可视化插件**。
 
-在单主树（挂载 IDE / 全量构建环境）+ 多并行开发工作树（多个 AI Coding Agent 并行编码）的本地研发架构下，`tern-omp-merge` 通过共享 `.git/omp-merge-queue/queue.sqlite`（SQLite WAL 模式，Schema v2）将上游任务看板与下游多分支合入打通为确定性闭环：**主分支单写权 `TODO.md` 看板派活 → 开发分支编码自测提单 → 主分支串行审校/返工 → 本地试合入与 `git reset --keep` 无损回滚 → 看板全生命周期自动回写**，同时严格保留人工推送远端（`git push`）与敏感路径的最终把关权。
+在单主树（挂载 IDE / 全量构建环境）+ 多并行开发工作树（多个 AI Coding Agent 并行编码）的本地研发架构下，`tern-omp-merge` 通过共享 `.git/omp-merge-queue/queue.sqlite`（SQLite WAL 模式，Schema v2）将上游任务看板与下游多分支合入打通为确定性闭环：**主分支单写权 `TODO.md` 看板派活 → 开发分支编码自测提单 → 主分支串行审校/返工 → 本地试合入与 `git reset --keep` 无损回滚 → 看板全生命周期自动回写**，远端推送（`git push`）始终人工执行；敏感路径默认人工放行，可由主分支显式授权 `judge` 代审。
 
 ## 核心特性
 
@@ -12,7 +12,7 @@
 
   * **Python 单一写内核 (`scripts/merge_queue_cli.py` + `scripts/todo_board.py`)**：零第三方依赖（仅 Python 3.10+ 标准库），唯一负责 `TODO.md` 无损增量解析、原子写盘与 `todo_tasks` 写事务，内置 Windows `cp936` 管道 UTF-8 输出与 `core.quotepath=false` 兼容。
 
-  * **OMP 扩展 (`omp-extension/`)**：运行在 `omp` 内置 Bun 运行时（`bun:sqlite`），提供进程心跳、2.5 秒零子进程热轮询与优先级值守（合入审校永远抢占 TODO 自动领任务）、16 个斜杠命令（11 个 `/merge-*` + 5 个 `/todo-*`）及 12 个 Agent 协作工具。
+  * **Tern 宿主调度**：统一处理 OMP 内置聊天与 agy ACP 会话的派单、补员和唤醒。主分支决定任务分工，Tern 按绑定路由；OMP 扩展提供心跳、斜杠命令、审校工具，未运行在 Tern 中时保留独立值守。
 
   * **Tern 原生插件 (`host.luau` + `window.luau`)**：基于 Tern Luau SDK 构建全双语（中/英）状态栏组件、4 标签页队列面板（`omp-merge.queue`：待处理 / 全部单据 / 看板任务 / 工作树）与原生精确范围差异审查块（`omp-merge.diff`），支持 `prompt_op` 弹窗建卡/派发/解绑/直通放行/驳回备注/主动返工/门禁配置，并自动将人类 UI 写操作路由至主工作树。
 
@@ -32,13 +32,13 @@
 
 * **敏感路径硬拦截与失败安全回滚**：
 
-  * 默认拦截 `*security*`、`*secrets*`、`*auth*`、`*safety*`、`*interlock*` 等高风险路径变更，强制挂起由人工确认放行（支持普通放行重审或 `--direct` 直通 `APPROVED`）；
+  * 默认拦截 `*security*`、`*secrets*`、`*auth*`、`*safety*`、`*interlock*` 等高风险路径变更，未启用 judge 时挂起由人工确认放行（支持普通放行重审或 `--direct` 直通 `APPROVED`）；
 
   * 本地试合入前记录 `pre_merge_main_sha`，归档通过时要求当前 HEAD 仍为该笔合入提交；门禁构建失败时仅在能安全回退时执行 `git reset --keep`；通过后止步于本地 `MERGED` 状态，绝不自动执行 `git push`。
 
 * **原生精确范围差异审查块 (`omp-merge.diff`) + 可选外部差异审查扩展 (`~/.omp/omp-merge.json`)**：
 
-  * **常规环境（未配置外部扩展）**：`claim` 直接生成标准 `git diff <base>...<head>`，`verdict=approved` 无需额外校验。在单据页或关联 MR 的任务页按 `d` 打开 **`omp-merge.diff`**，按单据锁定的 `base...head` 显示变更文件与补丁，提交列表取 `base..head`。即使单据已不在当前列表内，任务仍可查看原范围；源工作树已删除时从主工作树读取提交。范围视图不可用时会报错，不会把工作区改动当成提交差异。
+  * **常规环境（未配置外部扩展）**：`claim` 直接生成标准 `git diff <base>...<head>`，未启用 judge 时 `verdict=approved` 无需额外校验。在单据页或关联 MR 的任务页按 `d` 打开 **`omp-merge.diff`**，按单据锁定的 `base...head` 显示变更文件与补丁，提交列表取 `base..head`。即使单据已不在当前列表内，任务仍可查看原范围；源工作树已删除时从主工作树读取提交。范围视图不可用时会报错，不会把工作区改动当成提交差异。
 
   * **按需挂载**：可在 `~/.omp/omp-merge.json`（或环境变量 `OMP_MERGE_CONFIG`；设为 `off`/`none`/`0` 可临时禁用）中声明：
 
@@ -66,7 +66,7 @@
 
 * **零 Git 污染**：`TODO.md` 位于主工作树根目录，初始化或写看板时自动幂等写入 `<git-common-dir>/info/exclude`（不修改仓库 `.gitignore`）。若检测到 `TODO.md` 已被 Git 追踪，立即 Fail-Closed 报错并提示 `git rm --cached TODO.md`，绝不弄脏主树。
 * **严格单写权**：所有 `/todo-add`、`/todo-dispatch`、`/todo-auto`、`/todo-sync` 命令与 `todo_create_and_assign`、`todo_assign_existing`、`todo_sync_board`、`todo_unbind` 工具**仅允许在主集成分支执行**，开发工作树分支调用直接拒绝；开发分支提交若修改了 `TODO.md`（不区分大小写）会在 `submit` 阶段被硬拦截。
-* **两阶段同步与非致命刷盘**：MR 状态变更在同一个 SQLite 写事务内实时更新 `todo_tasks.status` 并置 `board_dirty = 1`；主分支写操作提交后立即非致命刷盘 `TODO.md`（若遇并发人工编辑冲突等失败仅返回告警，绝不回滚已合入 MR），并由主分支 2.5 秒热轮询无条件补刷（即使队列暂停或未开自动值守）。
+* **两阶段同步与非致命刷盘**：MR 状态变更在同一个 SQLite 写事务内实时更新 `todo_tasks.status` 并置 `board_dirty = 1`；主分支写操作提交后立即非致命刷盘 `TODO.md`（若遇并发人工编辑冲突等失败仅返回告警，绝不回滚已合入 MR），并由主分支值守无条件补刷（即使队列暂停或未开自动值守）。
 
 ### 2. 看板列映射与无损卡片格式
 
@@ -90,12 +90,40 @@
 
 仅当开发工作树**同时满足以下 5 条**时才标记为 `dispatchable = true`：
 1. 非主集成分支且非 detached HEAD；
-2. OMP 进程在线且处于 `idle` 状态；
+2. OMP 或 agy 的原绑定会话在线且处于 `idle` 状态；
 3. 工作树完全干净（实时 `git status --porcelain` 为空，**包含未跟踪新建文件**）；
 4. 该分支无未完结合入单据（`QUEUED` / `REVIEWING` / `CHANGES_REQUESTED` / `BLOCKED_HUMAN` / `APPROVED` / `MERGING` / `VERIFYING`）；
 5. 该分支无在途看板任务（`ASSIGNED` / `IN_PROGRESS` / `IN_REVIEW` / `BLOCKED`）。
 
-* **优先级值守与冷却期**：主分支开启 `/todo-auto on [冷却秒数]`（默认关闭，默认冷却 `20` 秒防刚敲半行草稿被抢跑）后，2.5 秒热轮询仅在**队列未暂停、无待审/待合入单据、且 `TODO.md` 静止超过冷却期**时，纯内存预筛待做卡片与空闲分支并唤醒主分支统筹分配（附带退避去重避免刷屏）。
+* **优先级值守与冷却期**：主分支开启 `/todo-auto on [冷却秒数]`（默认关闭，默认冷却 `20` 秒防刚敲半行草稿被抢跑）后，Tern 值守仅在**队列未暂停、无待审/待合入单据、且 `TODO.md` 静止超过冷却期**时，纯内存预筛待做卡片与空闲分支并唤醒主分支统筹分配（附带退避去重避免刷屏）。
+
+### 4. 进度看板
+
+在 Tern 队列按 `3`。宽窗按阶段分列，窄窗点击阶段切换，`j/k` 依次选卡；选中待做卡按 `g` 派发，关联单据按 `d` 查看差异。`/todo-status` 提供相同口径的文字视图。
+
+进度 = 已完成 /（待做 + 进行中 + 审校中 + 阻塞）。包括映射列的手填卡，手填卡只有未勾选的待做项能派发。已驳回和已取消只作历史，不计完成或总数。活跃卡完整展示，历史列表只显示最近 100 条托管记录，统计不截断。手动勾选或移动托管卡后用 `/todo-sync` 校准。
+
+## 无人值守：审批与补员
+
+**成员身份**。Tern 需要可用的 Bun、Python 和托管 OMP。Windows 上使用 agy 请先在「设置 → 智能体」启用 ACP 聊天，并让会话完成初始化。工作树页（`4`）点「一键绑定在线实例」，只绑定恰好有一个在线会话的未绑定工作树；有多个就按 `b` 手选。主树和开发树可各自选择 OMP 或 agy。旧 OMP 实例需 `/reload`；新开标签页不自动加入，只有通过主树明确补员才预留绑定。未能核实会话 ID 的标签页不参与调度。
+
+关闭标签页不会解绑或转移任务。选中离线成员按 `s`，在新 Tern 标签页恢复原对话；在线时可从「更多 → 解除绑定」退出团队，在途任务或审校须先处理。补充 IRC 仅使用工具返回的在线 OMP PID；agy 只通过 Tern 原生聊天路由。
+
+**审批（仓库级，默认关闭）**。在插件的 `omp-extension` 目录运行一次 `bun install --ignore-scripts`，重新加载 OMP。先在 OMP 配置已认证的原生 `judge` 角色（单个 `provider/id`，例如 `google/gemini-decision-2`），再打开合入队列顶部「自动化设置」→「Judge 审批」→「查看模型」，核对模型与发送内容后点「确认启用」。也可在主分支输入 `/merge-judge on`。`/merge-judge` 查看，`/merge-judge off` 关闭。开启时锁定所选角色，换模型后须重新开启，不回退到聊天模型。
+
+- 新提的普通和敏感单都先经过冲突预检和主分支 Agent 的完整 Diff 审校。原有挂起单不会自动重开。明确缺陷照常返工；冲突自动退修，到达上限熔断后须人工处理，不能换 SHA 绕过。
+- 主分支通过 `merge_review_verdict` 提交 `approved` 时，插件将基线和提交 SHA、变更文件名、敏感路径、摘要、自测说明及主审报告交给角色模型，不自动发送源码或补丁。**上述字段会发给模型提供商，不要写入密钥或其他机密。** 审校意见应写清行为、证据和风险，尤其要逐项解释敏感路径的安全保障。
+- 审校、验证、敏感路径（如有）的每项肯定概率均须达到 0.95。意见不足、超时或无法核验则挂起，审校记录保留模型和结果。不会伪造人工放行、跳过外部核验、自动回答其他工具权限弹窗或自动推送。手工授权后仍可按原流程重审。启用期间 Python CLI 不能代替 OMP 提交自动批准。
+
+**补员与混合派单**。主分支可以使用 OMP 或 agy，不要求常驻另一个 OMP 调度会话。
+
+- 合入队列顶部「自动化设置」（`t`）→「新成员默认程序」，可选 OMP（初始默认）或 agy。也可在绑定主会话执行 `/merge-config member_agent=agy` 或 `/merge-config member_agent=omp`。按仓库保存，作用于新增补员及未显式指定程序的 `/merge-member` 和 `merge_start_member`。切换程序不会启动成员或改变已有会话。
+- 「自动化设置」→「OMP 分支 Fast」一键全部开启或关闭；绑定主会话也可以执行 `/merge-config member_fast=on` 或 `member_fast=off`。按仓库保存。只同步给已绑定的 OMP 开发分支，主会话、未绑定实例和 agy 不变。现有成员在下一次心跳时应用，新建、重新加入或恢复时自动沿用。未设置时保留各会话原选择；不支持 Fast 的模型会提示。Fast 可能额外计费。
+- 在本机已授权亿赛通直接提交的仓库，Tern 新建工作树时写入仅本地生效的 `.omp/config.yml`，禁用 OMP 原生提交器。不会覆盖已有配置，不改变 agy 的系统 Git，也不在普通项目写入该配置。
+- **权限提示**：通过插件新开或恢复的 agy ACP 标签页带 `--dangerously-skip-permissions`，自动同意所有工具权限请求，仅在可信工作树使用。合入审批、敏感路径、冲突、熔断和验证门禁不受影响。
+- `/merge-member feat/a omp` 在当前 Tern 窗口新建交互式智能体标签页（Windows 使用 Tern 托管的 OMP，不使用系统同名程序）。优先在原树恢复离线的绑定会话（保留未提交改动）；未绑定时仅在干净、无在途工作的开发树预绑定新 UUID 并启动 OMP；`/merge-member --new feat/b agy` 从当前主树 HEAD 新建分支及同级工作树并启动 agy。启动失败保留已创建的工作树，检查后重试不要再传 `--new`。30 秒内同分支不重复启动。
+- agy 绑定后可从看板手动派单，或开启自动值守，由主会话根据候选工作树分工。唤醒消息会附带当前工作树的命令入口；`board` 查询看板，`assign <分支> <ID>` 派发，`member <分支> [omp|agy] [new]` 补员。开发成员通过 `work` 核对任务、`submit <摘要> <验证证据>` 提单。`claim`、`verdict`、`merge` 和 `finish` 仅限主分支。已启用的原生 judge 在 agy 主树下沿用同一审批策略。
+- 在「自动化设置」开启看板自动值守、调整冷却秒数，再选择当前主会话的自动补员额度（默认 0，需主会话在线绑定），也可由 OMP 输入 `/merge-member auto 2`。优先在原工作树恢复未完成任务，再恢复空闲的原绑定成员，仍缺员时才按默认程序新建。切换默认程序不更换原有成员。
 
 ## 目录结构
 
@@ -114,7 +142,10 @@ tern-omp-merge/
 ├── omp-extension/
 │   ├── package.json                      # OMP 扩展包描述
 │   ├── store.ts                          # bun:sqlite 状态机、P0 加固、Python 看板桥接与优先级值守引擎
-│   └── index.ts                          # OMP 生命周期钩子、16 个斜杠命令与 12 个 LLM 工具注册
+│   ├── index.ts                          # OMP 生命周期钩子、斜杠命令与 LLM 工具注册
+│   ├── loader.ts                         # 全局转发入口，支持跨目录热加载
+│   ├── judge.ts                          # 原生 judge 角色审批
+│   └── members.ts                        # 开发工作树与 Tern 成员启动
 └── tests/
     ├── test_merge_queue_cli.py           # Python 队列端到端与 P0 回归测试
     ├── test_todo_board.py                # Python TODO.md 看板引擎、并发冲突与准入测试
@@ -123,7 +154,7 @@ tern-omp-merge/
     ├── review-provider.test.ts           # 外部差异审查扩展契约测试（Bun）
     ├── store-core.test.ts                # TS 核心引擎 Schema v2 与 P0 回归测试（Bun）
     ├── cross-engine-todo.test.ts         # TS + Python 跨引擎 TODO.md 全生命周期与值守测试（Bun）
-    └── omp-extension-commands.test.ts    # OMP 16 命令 / 12 工具与唤醒回滚契约测试（Bun）
+    └── omp-extension-commands.test.ts    # OMP 命令、审批、补员和唤醒回滚测试（Bun）
 ```
 
 ## 安装与接入
@@ -154,17 +185,17 @@ tern plugin list
 
 ```powershell
 mkdir -Force "$env:USERPROFILE\.omp\agent\extensions" | Out-Null
-Set-Content -Encoding UTF8 "$env:USERPROFILE\.omp\agent\extensions\omp-merge.ts" 'export { default } from "<path-to-tern-omp-merge>/omp-extension/index.ts";'
+Set-Content -Encoding UTF8 "$env:USERPROFILE\.omp\agent\extensions\omp-merge.ts" 'export { default } from "<path-to-tern-omp-merge>/omp-extension/loader.ts";'
 ```
 
 **macOS / Linux：**
 
 ```bash
 mkdir -p ~/.omp/agent/extensions
-echo 'export { default } from "<path-to-tern-omp-merge>/omp-extension/index.ts";' > ~/.omp/agent/extensions/omp-merge.ts
+echo 'export { default } from "<path-to-tern-omp-merge>/omp-extension/loader.ts";' > ~/.omp/agent/extensions/omp-merge.ts
 ```
 
-已打开的 `omp` 实例可通过 `omp --continue` 重进一次以加载扩展。
+从旧版升级时，将全局 `omp-merge.ts` 的转发目标从 `index.ts` 改为 `loader.ts`，再在已打开的 OMP 实例中执行 `/reload`。直接跨目录转发到 `index.ts` 时，即使提示已重载，仍可能在运行旧代码。
 
 ## 标准多分支协作流程
 
@@ -178,6 +209,7 @@ echo 'export { default } from "<path-to-tern-omp-merge>/omp-extension/index.ts";
      ```
 
 2. **上游任务入口（看板驱动或主分支直接布置）**
+   * **绑定成员**：工作树页点「一键绑定在线实例」。多实例时点选目标 OMP，也可在目标实例执行 `/merge-join`。
    * **看板驱动**：首次在主分支执行 `/todo-sync`（或点击面板「同步看板」）若尚无 `TODO.md` 会自动创建标准四列模板；在 `## 待做` 列写下 `- [ ] 任务描述`（或在 Tern 面板按 `n` 建卡），执行 `/todo-dispatch` 或开启 `/todo-auto on 20` 让主分支在空闲时自动统筹分配给干净空闲的开发分支。
    * **主分支自然语言布置**：直接在主分支 OMP 中交代多个任务，Agent 自动调用 `todo_create_and_assign` 批量写入 `TODO.md` 并派发唤醒对应开发分支（唤醒指令固定要求先同步最新 `main`、严禁修改 `TODO.md`、完成后调用 `merge_submit`）。
 
@@ -191,10 +223,14 @@ echo 'export { default } from "<path-to-tern-omp-merge>/omp-extension/index.ts";
 
 ## 命令、工具与快捷键速查
 
-### OMP 斜杠命令（共 16 个）
+### OMP 斜杠命令
 
 | 命令 | 适用分支 | 说明 |
 | :--- | :--- | :--- |
+| `/merge-join` / `/merge-leave` | 主树或开发树 | 加入或退出团队，退出进程不等于退出团队 |
+| `/merge-restore` | 主树或开发树 | 重启时若 OMP 报原文件被另一进程占用，先让旧实例退出，再从空闲的报警副本切回原绑定。保留副本，不合并两边的对话，不抢占在线成员。 |
+| `/merge-judge [on\|off]` | 主分支 | 开关普通和敏感单的 judge 审批 |
+| `/merge-member [--new] <分支> [omp\|agy]` | 主分支 | 开成员标签页；`auto <0-8>` 设置会话补员额度 |
 | `/merge-init [验证命令]` | `main` | 初始化合入队列、写入 `.git/info/exclude` 并可选配置门禁构建命令 |
 | `/merge-status` | 任意工作树 | 查看队列单据（含 `[T<id>]` 关联与暂停原因）、看板值守状态与在线工作树 |
 | `/merge-ready [摘要]` | 开发工作树 | 校验工作区干净且未改动 `TODO.md`，锁定 `HEAD SHA` 并提单入队 |
@@ -212,10 +248,11 @@ echo 'export { default } from "<path-to-tern-omp-merge>/omp-extension/index.ts";
 | `/todo-auto [on\|off] [冷却秒数]` | `main` | 开关主分支空闲值守自动领任务及配置防草稿冷却期（默认 20 秒） |
 | `/todo-sync [--init-board\|--no-init]` | `main` | 双向校准 `TODO.md` 与 SQLite；默认在文件缺失时创建四列模板，`--no-init` 禁止创建 |
 
-### OMP Agent 工具（共 12 个，供 LLM 自动调用）
+### OMP Agent 工具
 
 | 工具名 | 权限 | 职责 |
 | :--- | :--- | :--- |
+| `merge_start_member` | 仅主分支 | 在指定工作树启动 OMP 或 agy，`create` 新建分支及同级工作树 |
 | `merge_queue_status` | 全分支只读 | 读取队列状态快照、门禁配置与在线工作树节点 |
 | `merge_submit` | 开发分支 | 提交代码后锁定 `HEAD SHA` 入队（自动绑定活跃 `todo_task_id`、识别重复提单） |
 | `merge_claim_next` | 主分支 | 原子认领下一条单据，返回 Diff 命令、`human_override`、`source_worktree` 与 `[T<id>]` |
@@ -235,6 +272,8 @@ echo 'export { default } from "<path-to-tern-omp-merge>/omp-extension/index.ts";
 
 队列面板随窗格宽度自动切换：宽窗格左右分栏，窄窗格上方显示列表、下方显示详情。拖动分隔线可调整比例，窄窗格的调整不影响宽窗格。列表优先保留单号、分支名或任务标题，选中行即可在详情查看其余信息。
 
+工具栏随当前页切换：待处理和全部单据页配置门禁、暂停或恢复队列；看板页新建任务、开关自动值守、同步看板；工作树页批量绑定。`Fast` 列显示绑定会话在 Tern 中的实际标记（含主会话，Ultrafast 也算开启），不代表仓库开关。未收到有效状态显示「未知」，离线、未绑定或 agy 显示「—」。工作树详情优先显示绑定、跳转或恢复，其他操作在「更多」中。刷新只读取状态，不会绑定或同步任务。
+
 | 快捷键 | 功能 |
 | :--- | :--- |
 | `Ctrl+Alt+Shift+Q` | 打开或聚焦 OMP 合入队列面板，已聚焦时再次按下关闭 |
@@ -244,11 +283,13 @@ echo 'export { default } from "<path-to-tern-omp-merge>/omp-extension/index.ts";
 | `d` | 打开差异审查视图（优先外接 `tern_diff_block`；单据与关联 MR 任务打开原生 `omp-merge.diff` 精确 `base...head` 范围块；工作树页打开内置 `cx.git:open`） |
 | `n` | 弹窗新建看板任务（写入主工作树 `TODO.md` 待做列） |
 | `g` | 在看板任务页弹窗选择满足准入条件的干净空闲分支并派发选中任务 |
-| `t` | 一键开启 / 关闭主分支空闲自动值守派活 |
+| `t` | 打开或收起自动化设置；`Esc` 返回原队列页 |
 | `a` | 单据页弹窗选择「普通放行重审 (`QUEUED`)」或「人工已审直通合入 (`APPROVED`)」 |
 | `x` | 单据页弹窗填原因驳回（拦截 `MERGING`/`VERIFYING`）；看板任务页弹窗选择解绑方式 |
 | `u` | 将已驳回或中断的单据重新入队 |
 | `p` | 暂停 / 恢复队列与看板自动流转 |
+| `b` | 工作树页：选择绑定当前树的 OMP 或 agy 会话，或确认解除在线绑定 |
+| `s` | 工作树页：在原工作树恢复选中的离线绑定会话 |
 | `r` / `F5` | 立即刷新队列、看板与工作树心跳快照 |
 | `q` / `Esc` | 关闭合入队列浮层 |
 
@@ -268,7 +309,10 @@ echo 'export { default } from "<path-to-tern-omp-merge>/omp-extension/index.ts";
 # Python 单元测试（队列引擎 P0 回归 + TODO.md 看板引擎 + 外部审查扩展 + Luau i18n 静态契约）
 python -B -E -m unittest discover -s tests -v
 
-# Bun / TypeScript 测试（外部审查扩展 + TS 核心引擎 + 跨引擎 TODO 闭环 + OMP 16命令/12工具契约）
+# 首次安装原生 judge SDK
+bun install --cwd omp-extension --ignore-scripts
+
+# Bun / TypeScript 测试（外部审查扩展 + TS 核心引擎 + 跨引擎 TODO 闭环 + OMP 命令、审批与补员契约）
 bun test --timeout 60000 tests/review-provider.test.ts tests/store-core.test.ts tests/cross-engine-todo.test.ts tests/omp-extension-commands.test.ts
 
 # 验证 OMP 扩展模块可直接导入

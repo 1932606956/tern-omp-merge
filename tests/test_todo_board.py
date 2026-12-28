@@ -76,7 +76,7 @@ class TodoBoardTests(unittest.TestCase):
         self._tmp.cleanup()
 
     def _register_online_idle(self, wt: Path) -> None:
-        run_cli(wt, "heartbeat", "--pid", str(os.getpid()), "--state", "idle")
+        run_cli(wt, "heartbeat", "--join", "--session-id", wt.name, "--pid", str(os.getpid()))
 
     def test_exclude_and_tracked_file_fail_closed(self) -> None:
         exclude_file = self.common_dir / "info" / "exclude"
@@ -163,7 +163,8 @@ class TodoBoardTests(unittest.TestCase):
         self.assertTrue(idx_prog < idx_card < idx_rev)
         self.assertNotIn("修复登录空指针", md_after_assign[idx_todo:idx_prog])
 
-        wakes = run_cli(self.agent_a_wt, "consume-wakes", "--role", "dev", "--branch", "feat/a")
+        wakes = run_cli(self.agent_a_wt, "consume-wakes", "--role", "dev", "--branch", "feat/a",
+                        "--pid", str(os.getpid()), "--session-id", self.agent_a_wt.name)
         self.assertEqual(len(wakes["signals"]), 1)
         sig = wakes["signals"][0]
         self.assertEqual(sig["kind"], "task_assigned")
@@ -230,6 +231,94 @@ class TodoBoardTests(unittest.TestCase):
         idx_done4 = md_after_merge.index("## 已完成")
         idx_card4 = md_after_merge.index(f"- [x] 修复登录空指针 [T{t1_id} @feat/a #MR{mr2['id']}]")
         self.assertGreater(idx_card4, idx_done4)
+
+    def test_progress_mixed_board_is_read_only_until_sync(self) -> None:
+        tid = run_cli(self.main_wt, "todo", "add", "--title", "托管")["task"]["id"]
+        conn = sqlite3.connect(self.db_path)
+        try:
+            conn.execute(
+                "UPDATE queue_meta SET value = ? WHERE key = 'todo_columns_json'",
+                (json.dumps({"in_progress": ["实施"]}),),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        board = (
+            "## 待做\n"
+            f"- [x] 托管 [T{tid}]\n"
+            "- [ ] 可派\n"
+            "- [X] 就地完成\n"
+            "## 实施（2）\n"
+            "- [ ] 手填进行中\n"
+            "  - [x] 子项\n"
+            "- [x] 已实施\n"
+            "## Review (1)\n"
+            "- [ ] 待审查\n"
+            "## 已完成\n"
+            "- [ ] 已移入\n"
+            "- [x] 未知标签 [T9999]\n"
+            "## 备忘\n"
+            "- [ ] 忽略\n"
+            "- [x] 仍忽略\n"
+        ).encode("utf-8")
+        self.todo_path.write_bytes(board)
+
+        status = run_cli(self.agent_a_wt, "todo", "status")
+        self.assertEqual([(c["line_no"], c["title"]) for c in status["untracked_cards"]], [(3, "可派")])
+        self.assertEqual(
+            [(c["title"], c["column"]) for c in status["manual_cards"]],
+            [("就地完成", "done"), ("手填进行中", "in_progress"), ("已实施", "done"),
+             ("待审查", "in_review"), ("已移入", "done")],
+        )
+        ongoing = status["manual_cards"][1]
+        self.assertEqual((ongoing["line_no"], ongoing["body"]), (6, "  - [x] 子项"))
+        self.assertTrue(ongoing["fingerprint"])
+        self.assertEqual(status["counts"], {
+            "pending": 1, "in_progress": 0, "in_review": 0, "blocked": 0, "done": 0, "untracked": 1,
+        })
+        expected = {"pending": 2, "in_progress": 1, "in_review": 1, "blocked": 0, "done": 3}
+        self.assertEqual(status["progress"], expected)
+        queue = run_cli(self.main_wt, "status")["todo"]
+        self.assertEqual(queue["progress"], expected)
+        self.assertEqual(queue["manual_cards"], status["manual_cards"])
+        self.assertEqual(self.todo_path.read_bytes(), board)
+        self.assertFalse((self.agent_a_wt / "TODO.md").exists())
+
+        synced = run_cli(self.main_wt, "todo", "sync")
+        self.assertEqual(synced["sync"]["human_done"], [tid])
+        self.assertEqual(synced["progress"], {**expected, "pending": 1, "done": 4})
+
+    def test_progress_includes_all_active_tasks_and_older_completions(self) -> None:
+        active = ["ASSIGNED", "IN_PROGRESS", "IN_REVIEW", "BLOCKED"] + ["PENDING"] * 101
+        history = ["DONE"] * 110 + ["CANCELLED", "REJECTED"]
+        conn = sqlite3.connect(self.db_path)
+        try:
+            conn.executemany(
+                "INSERT INTO todo_tasks (title, status, created_at, updated_at) VALUES (?, ?, 1, 1)",
+                ((f"任务{i}", status) for i, status in enumerate(active + history)),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        board = run_cli(self.main_wt, "status")["todo"]
+        self.assertFalse(self.todo_path.exists())
+        self.assertEqual([t["status"] for t in board["tasks"]], active[::-1] + history[-100:][::-1])
+        expected = {"pending": 101, "in_progress": 2, "in_review": 1, "blocked": 1, "done": 110}
+        self.assertEqual(board["progress"], expected)
+        self.assertEqual(board["counts"], {**expected, "untracked": 0})
+
+    def test_progress_without_queue_does_not_initialize_it(self) -> None:
+        repo = self.main_wt.parent / "uninitialized"
+        repo.mkdir()
+        run_git(repo, "init", "-b", "main")
+        (repo / "TODO.md").write_text("## 待做\n- [ ] A\n## 进行中\n- [x] B\n", encoding="utf-8")
+        status = run_cli(repo, "todo", "status")
+        self.assertFalse(status["initialized"])
+        self.assertEqual(status["progress"], {
+            "pending": 1, "in_progress": 0, "in_review": 0, "blocked": 0, "done": 1,
+        })
+        self.assertFalse((repo / ".git" / "omp-merge-queue").exists())
 
     def test_three_column_and_counted_heading_mapping(self) -> None:
         self._register_online_idle(self.agent_a_wt)
@@ -360,6 +449,56 @@ class TodoBoardTests(unittest.TestCase):
         self.assertTrue(peers["feat/a"]["dispatchable"])
         self.assertTrue(peers["feat/b"]["dispatchable"])
 
+    def test_dispatch_requires_bound_heartbeat_and_tracks_original_worktree(self) -> None:
+        beat = ("heartbeat", "--pid", str(os.getpid()), "--session-id", self.agent_a_wt.name)
+        dispatch = ("todo", "add", "--title=保留原任务", "--assign", "--branch=feat/a")
+        self.assertFalse(run_cli(self.agent_a_wt, *beat)["updated"])
+        self.assertFalse(run_cli(self.main_wt, *dispatch, expect_ok=False)["ok"])
+        self._register_online_idle(self.agent_a_wt)
+        conn = sqlite3.connect(self.db_path)
+        try:
+            with conn:
+                conn.execute("UPDATE peers SET session_id = 'stale' WHERE branch = 'feat/a'")
+        finally:
+            conn.close()
+        self.assertFalse(run_cli(self.main_wt, *dispatch, expect_ok=False)["ok"])
+        self.assertFalse(self.todo_path.exists())
+        for command in (("status",), ("todo", "status")):
+            st = run_cli(self.agent_b_wt, *command, "--readonly")
+            peer = next(p for p in st["peers"] if p["branch"] == "feat/a")
+            self.assertEqual(peer["session_id"], self.agent_a_wt.name)
+            self.assertFalse(peer["dispatchable"])
+            self.assertFalse(peer["online"])
+            self.assertIsNone(peer["omp_pid"])
+            self.assertEqual(peer["agent_state"], "offline")
+        run_cli(self.agent_a_wt, *beat)
+        task = run_cli(self.main_wt, *dispatch)["task"]
+        run_cli(self.agent_a_wt, *beat, "--state=offline")
+        rework = run_cli(self.main_wt, "rework", "--branch=feat/a", "--feedback=返工")
+        self.assertIsNone(rework["dev_omp_pid"])
+        mr_id = rework["request"]["id"]
+        for command in (("status",), ("todo", "status")):
+            st = run_cli(self.agent_b_wt, *command, "--readonly")
+            peer = next(p for p in st["peers"] if p["branch"] == "feat/a")
+            self.assertEqual(peer["session_id"], self.agent_a_wt.name)
+            self.assertIn("离线", peer["ineligible_reason"])
+            self.assertEqual(peer["active_task_id"], task["id"])
+            self.assertEqual(peer["active_task_title"], task["title"])
+            self.assertEqual(peer["active_mr_id"], mr_id)
+        run_git(self.agent_a_wt, "switch", "-c", "feat/another")
+        run_git(self.agent_b_wt, "switch", "feat/a")
+        run_cli(self.agent_a_wt, *beat)
+        self._register_online_idle(self.agent_b_wt)
+        peers = {p["branch"]: p for p in run_cli(self.main_wt, "todo", "status")["peers"]}
+        self.assertEqual(peers["feat/another"]["active_task_id"], task["id"])
+        self.assertEqual(peers["feat/another"]["active_mr_id"], mr_id)
+        self.assertFalse(peers["feat/another"]["dispatchable"])
+        self.assertNotIn("active_task_id", peers["feat/a"])
+        self.assertNotIn("active_mr_id", peers["feat/a"])
+        self.assertFalse(peers["feat/a"]["dispatchable"])
+        self.assertEqual(run_cli(self.agent_b_wt, "consume-wakes", "--role=dev", "--branch=feat/a",
+                                 "--pid", str(os.getpid()), "--session-id", self.agent_b_wt.name)["signals"], [])
+
     def test_eligibility_blocks_untracked_files_and_pending_mr(self) -> None:
         run_cli(self.main_wt, "todo", "sync", "--init-board")
         t1 = run_cli(self.main_wt, "todo", "add", "--title", "测试准入")["task"]["id"]
@@ -369,10 +508,11 @@ class TodoBoardTests(unittest.TestCase):
         peers0 = {p["branch"]: p for p in st0["peers"]}
         self.assertFalse(peers0["main"]["dispatchable"])
         self.assertFalse(peers0["feat/a"]["dispatchable"])
-        self.assertIn("离线", peers0["feat/a"]["ineligible_reason"])
+        self.assertIn("未绑定", peers0["feat/a"]["ineligible_reason"])
 
         # Working state -> ineligible
-        run_cli(self.agent_a_wt, "heartbeat", "--pid", str(os.getpid()), "--state", "working")
+        run_cli(self.agent_a_wt, "heartbeat", "--join", "--session-id", self.agent_a_wt.name,
+                "--pid", str(os.getpid()), "--state", "working")
         st1 = run_cli(self.main_wt, "todo", "status")
         peers1 = {p["branch"]: p for p in st1["peers"]}
         self.assertFalse(peers1["feat/a"]["dispatchable"])
@@ -754,7 +894,7 @@ class TodoBoardTests(unittest.TestCase):
         run_git(uni_main, "worktree", "add", "-b", "feat/中文分支", str(uni_dev), "main")
 
         run_cli(uni_main, "init")
-        run_cli(uni_dev, "heartbeat", "--pid", str(os.getpid()), "--state", "idle")
+        self._register_online_idle(uni_dev)
         run_cli(uni_main, "todo", "sync", "--init-board")
         u_add = run_cli(
             uni_main,
@@ -798,7 +938,8 @@ class TodoBoardTests(unittest.TestCase):
             self.assertFalse(result["ok"])
             self.assertIn("指纹", result["error"])
             self.assertEqual(self.todo_path.read_bytes(), before)
-        self.assertEqual(run_cli(self.agent_b_wt, "consume-wakes", "--role=dev", "--branch=feat/b")["signals"], [])
+        self.assertEqual(run_cli(self.agent_b_wt, "consume-wakes", "--role=dev", "--branch=feat/b",
+                                 "--pid", str(os.getpid()), "--session-id", self.agent_b_wt.name)["signals"], [])
         current = run_cli(self.main_wt, "todo", "status")["untracked_cards"][0]
         assigned = run_cli(self.main_wt, "todo", "assign", "--branch=feat/b", "--card-line", str(current["line_no"]),
                            "--card-fingerprint", current["fingerprint"])
@@ -809,7 +950,8 @@ class TodoBoardTests(unittest.TestCase):
         self._register_online_idle(self.agent_b_wt)
         tid = str(run_cli(self.main_wt, "todo", "add", "--title=change", "--branch=feat/a", "--assign")["task"]["id"])
         run_cli(self.main_wt, "todo", "unbind", "--id", tid, "--requeue-board")
-        self.assertEqual(run_cli(self.agent_a_wt, "consume-wakes", "--role=dev", "--branch=feat/a")["signals"], [])
+        self.assertEqual(run_cli(self.agent_a_wt, "consume-wakes", "--role=dev", "--branch=feat/a",
+                                 "--pid", str(os.getpid()), "--session-id", self.agent_a_wt.name)["signals"], [])
         run_cli(self.main_wt, "todo", "assign", "--id", tid, "--branch=feat/a")
         mr = run_cli(self.main_wt, "rework", "--branch=feat/a", "--feedback=review")["request"]
         self.assertEqual(mr["todo_task_id"], int(tid))

@@ -45,6 +45,7 @@ def run_cli(cwd: Path, *args: str, expect_ok: bool = True) -> dict:
 class MergeQueueCliTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(self._tmp.cleanup)
         tmp_path = Path(self._tmp.name)
         self.main_wt = tmp_path / "app_core"
         self.agent_a_wt = tmp_path / "app_core-agent-a"
@@ -62,15 +63,79 @@ class MergeQueueCliTests(unittest.TestCase):
         run_git(self.main_wt, "worktree", "add", "-b", "feat/agent-a", str(self.agent_a_wt), "main")
         run_git(self.main_wt, "worktree", "add", "-b", "feat/agent-b", str(self.agent_b_wt), "main")
 
-    def tearDown(self) -> None:
-        self._tmp.cleanup()
-
     def test_uninitialized_status_does_not_create_db(self) -> None:
         st = run_cli(self.main_wt, "status")
         self.assertFalse(st["initialized"])
         self.assertTrue(st["has_multiple_worktrees"])
         self.assertEqual(len(st["worktrees"]), 3)
         self.assertFalse(Path(st["db_path"]).exists())
+
+    def test_v2_legacy_peer_requires_explicit_join_and_keeps_one_owner(self) -> None:
+        state = run_cli(self.main_wt, "init")
+        pid = str(os.getpid())
+        beat = ("heartbeat", "--pid", pid, "--session-id", "legacy")
+        conn = sqlite3.connect(state["db_path"])
+        self.addCleanup(conn.close)
+        with conn:
+            conn.execute("DROP TABLE session_bindings")
+            conn.execute("UPDATE peers SET session_id = 'legacy', omp_pid = ? WHERE branch = 'main'", (os.getpid(),))
+        self.assertFalse(run_cli(self.main_wt, *beat)["updated"])
+        snapshot = run_cli(self.agent_a_wt, "status", "--readonly")
+        peer = next(p for p in snapshot["peers"] if p["branch"] == "main")
+        self.assertIsNone(peer["session_id"])
+        self.assertFalse(peer["online"])
+        self.assertIsNone(conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'session_bindings'").fetchone())
+        migrated = run_cli(self.main_wt, "status")
+        self.assertEqual(migrated["meta"]["schema_version"], "2")
+        self.assertIsNone(conn.execute("SELECT 1 FROM session_bindings").fetchone())
+        self.assertFalse(run_cli(self.main_wt, *beat)["updated"])
+        run_cli(self.main_wt, *beat, "--join")
+        self.assertFalse(run_cli(self.agent_a_wt, *beat, "--join", expect_ok=False)["ok"])
+
+        # Both a different session on the current PID and a second live PID must remain observers.
+        original = conn.execute("SELECT * FROM peers WHERE branch = 'main'").fetchone()
+        for sid, other_pid in (("other", pid), ("legacy", str(os.getppid()))):
+            other = ("heartbeat", "--pid", other_pid, "--session-id", sid)
+            self.assertFalse(run_cli(self.main_wt, *other, "--state=working")["updated"])
+            self.assertFalse(run_cli(self.main_wt, *other, "--state=offline")["updated"])
+            self.assertFalse(run_cli(self.main_wt, *other, "--join", expect_ok=False)["ok"])
+        self.assertFalse(run_cli(self.main_wt, "heartbeat", "--session-id=legacy", "--state=offline")["updated"])
+        self.assertEqual(conn.execute("SELECT * FROM peers WHERE branch = 'main'").fetchone(), original)
+        run_cli(self.main_wt, *beat, "--state=offline")
+        self.assertFalse(run_cli(self.main_wt, "heartbeat", "--join", "--pid", pid, "--session-id=other", expect_ok=False)["ok"])
+        self.assertTrue(run_cli(self.main_wt, *beat)["updated"])
+        with conn:
+            conn.execute("UPDATE peers SET omp_pid = 99999999 WHERE branch = 'main'")
+        self.assertTrue(run_cli(self.main_wt, *beat)["updated"])
+        self.assertFalse(run_cli(self.main_wt, "heartbeat", "--pid=99999999", "--session-id=legacy", "--state=offline")["updated"])
+        restored = next(p for p in run_cli(self.main_wt, "status")["peers"] if p["branch"] == "main")
+        self.assertEqual(restored["omp_pid"], os.getpid())
+        self.assertEqual(restored["session_id"], "legacy")
+
+    def test_reserve_resume_requires_exact_offline_binding_and_throttles(self) -> None:
+        init = run_cli(self.main_wt, "init")
+        sid = "5029233c-50be-49ba-8774-24524923a124"
+        reserve = ("reserve-resume", "--branch=main", "--session-id", sid)
+        beat = ("heartbeat", "--pid", str(os.getpid()), "--session-id", sid)
+        self.assertFalse(run_cli(self.main_wt, *reserve, expect_ok=False)["ok"])
+        run_cli(self.main_wt, *beat, "--join")
+        self.assertFalse(run_cli(self.agent_b_wt, *reserve, expect_ok=False)["ok"])
+        run_cli(self.main_wt, *beat, "--state=offline")
+        self.assertFalse(run_cli(self.main_wt, *reserve, "--worktree-path", str(self.agent_b_wt), expect_ok=False)["ok"])
+        self.assertFalse(run_cli(self.main_wt, *reserve[:-1], sid[:-1] + "5", expect_ok=False)["ok"])
+        run_cli(self.agent_a_wt, "heartbeat", "--pid", str(os.getpid()), "--session-id=invalid", "--join")
+        run_cli(self.agent_a_wt, "heartbeat", "--pid", str(os.getpid()), "--session-id=invalid", "--state=offline")
+        invalid = run_cli(self.main_wt, "reserve-resume", "--branch=feat/agent-a", "--session-id=invalid", expect_ok=False)
+        self.assertFalse(invalid["ok"])
+        result = run_cli(self.agent_a_wt, *reserve, "--worktree-path", str(self.main_wt))
+        self.assertEqual(Path(result["worktree_path"]), self.main_wt)
+        self.assertEqual(result["session_id"], sid)
+        self.assertFalse(run_cli(self.main_wt, *reserve, expect_ok=False)["ok"])
+        conn = sqlite3.connect(init["db_path"])
+        self.addCleanup(conn.close)
+        with conn:
+            conn.execute("UPDATE queue_events SET created_at = 0 WHERE action = 'start_member:main'")
+        self.assertEqual(run_cli(self.main_wt, *reserve)["session_id"], sid)
 
     def test_status_reads_last_committed_review_during_another_writer(self) -> None:
         state = run_cli(self.main_wt, "init")
@@ -122,6 +187,10 @@ class MergeQueueCliTests(unittest.TestCase):
         self.assertTrue(st["initialized"])
         self.assertEqual(st["meta"]["verify_cmd"], "cmake --build build --config Release")
 
+        ident = ("--pid", str(os.getpid()), "--session-id", "a")
+        run_cli(self.agent_a_wt, "heartbeat", "--join", *ident)
+        run_cli(self.main_wt, "heartbeat", "--join", "--pid", str(os.getpid()), "--session-id", "main")
+
         # Dirty worktree submit must be rejected
         (self.agent_a_wt / "feature.cpp").write_text("int feat() { return 1; }\n", encoding="utf-8")
         run_git(self.agent_a_wt, "add", "feature.cpp")
@@ -134,6 +203,7 @@ class MergeQueueCliTests(unittest.TestCase):
         sha1 = run_git(self.agent_a_wt, "rev-parse", "HEAD")
         sub1 = run_cli(self.agent_a_wt, "submit", "--summary", "新增会话辅助函数", "--test-notes", "单元测试通过")
         req1 = sub1["request"]
+        self.assertEqual(sub1["main_omp_pid"], os.getpid())
         self.assertEqual(req1["status"], "QUEUED")
         self.assertEqual(req1["head_sha"], sha1)
         self.assertEqual(req1["round"], 1)
@@ -155,7 +225,11 @@ class MergeQueueCliTests(unittest.TestCase):
         )
         self.assertEqual(verd1["request"]["status"], "CHANGES_REQUESTED")
 
-        wakes = run_cli(self.agent_a_wt, "consume-wakes", "--role", "dev", "--branch", "feat/agent-a")
+        self.assertEqual(verd1["dev_omp_pid"], os.getpid())
+        consume = ("consume-wakes", "--role=dev", "--branch=feat/agent-a")
+        for invalid in ((), (*ident[:-1], "not-a"), ("--pid", str(os.getppid()), "--session-id=a")):
+            self.assertEqual(run_cli(self.agent_a_wt, *consume, *invalid)["signals"], [])
+        wakes = run_cli(self.agent_a_wt, *consume, *ident)
         self.assertEqual(len(wakes["signals"]), 1)
         self.assertIn("缺少空指针保护", wakes["signals"][0]["message"])
 
@@ -165,7 +239,15 @@ class MergeQueueCliTests(unittest.TestCase):
         run_git(self.agent_a_wt, "commit", "-m", "fix: null guard")
         sha2 = run_git(self.agent_a_wt, "rev-parse", "HEAD")
 
+        # A live PID in a stale heartbeat is not the bound main session.
+        conn = sqlite3.connect(st["db_path"])
+        try:
+            with conn:
+                conn.execute("UPDATE peers SET session_id = 'other' WHERE branch = 'main'")
+        finally:
+            conn.close()
         sub2 = run_cli(self.agent_a_wt, "submit", "--summary", "补充空指针保护")
+        self.assertIsNone(sub2["main_omp_pid"])
         req2 = sub2["request"]
         self.assertEqual(req2["round"], 2)
         self.assertEqual(req2["head_sha"], sha2)
@@ -291,17 +373,19 @@ class MergeQueueCliTests(unittest.TestCase):
         self.assertEqual(fv["request"]["status"], "MERGED")
 
         # Heartbeat offline must clear omp_pid
-        run_cli(self.agent_a_wt, "heartbeat", "--pid", str(os.getpid()), "--state", "idle")
+        beat = ("heartbeat", "--pid", str(os.getpid()), "--session-id=a")
+        run_cli(self.agent_a_wt, *beat, "--join")
         st_online = run_cli(self.main_wt, "status")
         peer_a = next(p for p in st_online["peers"] if p["branch"] == "feat/agent-a")
         self.assertEqual(peer_a["omp_pid"], os.getpid())
         self.assertTrue(peer_a["online"])
 
-        run_cli(self.agent_a_wt, "heartbeat", "--state", "offline")
+        run_cli(self.agent_a_wt, *beat, "--state", "offline")
         st_offline = run_cli(self.main_wt, "status")
         peer_a_off = next(p for p in st_offline["peers"] if p["branch"] == "feat/agent-a")
         self.assertIsNone(peer_a_off["omp_pid"])
         self.assertFalse(peer_a_off["online"])
+        self.assertEqual(peer_a_off["session_id"], "a")
         self.assertEqual(peer_a_off["agent_state"], "offline")
 
     def test_null_pid_ttl_lease_does_not_prematurely_reap(self) -> None:
@@ -334,6 +418,9 @@ class MergeQueueCliTests(unittest.TestCase):
         finally:
             conn.close()
 
+        run_cli(self.agent_a_wt, "todo", "status", "--readonly")
+        readonly = run_cli(self.agent_a_wt, "status", "--readonly")
+        self.assertEqual(readonly["requests"][0]["status"], "REVIEWING")
         st2 = run_cli(self.main_wt, "status")
         req2 = next(r for r in st2["requests"] if r["id"] == rid)
         self.assertEqual(req2["status"], "QUEUED")
@@ -815,8 +902,8 @@ class MergeQueueCliTests(unittest.TestCase):
         # 4) cmd_heartbeat --state offline with mismatched --pid does NOT clear active omp_pid
         my_pid = os.getpid()
         other_pid = my_pid + 12345
-        run_cli(self.agent_a_wt, "heartbeat", "--pid", str(my_pid), "--state", "idle")
-        run_cli(self.agent_a_wt, "heartbeat", "--pid", str(other_pid), "--state", "offline")
+        run_cli(self.agent_a_wt, "heartbeat", "--join", "--session-id=a", "--pid", str(my_pid))
+        run_cli(self.agent_a_wt, "heartbeat", "--session-id=a", "--pid", str(other_pid), "--state", "offline")
         st_still_on = run_cli(self.main_wt, "status")
         peer_a = next(p for p in st_still_on["peers"] if p["branch"] == "feat/agent-a")
         self.assertEqual(peer_a["omp_pid"], my_pid)
@@ -824,15 +911,15 @@ class MergeQueueCliTests(unittest.TestCase):
         self.assertEqual(peer_a["agent_state"], "idle")
 
         # Matching --pid clears omp_pid
-        run_cli(self.agent_a_wt, "heartbeat", "--pid", str(my_pid), "--state", "offline")
+        run_cli(self.agent_a_wt, "heartbeat", "--session-id=a", "--pid", str(my_pid), "--state", "offline")
         st_off = run_cli(self.main_wt, "status")
         peer_a2 = next(p for p in st_off["peers"] if p["branch"] == "feat/agent-a")
         self.assertIsNone(peer_a2["omp_pid"])
         self.assertEqual(peer_a2["agent_state"], "offline")
 
         # 5) cmd_config supports --todo-auto, --todo-cooldown, --todo-file, --stale-lock-ttl, and refreshes peers.role
-        run_cli(self.main_wt, "heartbeat", "--pid", str(my_pid), "--state", "idle")
-        run_cli(self.agent_b_wt, "heartbeat", "--pid", str(my_pid), "--state", "idle")
+        run_cli(self.main_wt, "heartbeat", "--join", "--session-id=main", "--pid", str(my_pid))
+        run_cli(self.agent_b_wt, "heartbeat", "--join", "--session-id=b", "--pid", str(my_pid))
 
         # Reject empty or path-traversal --todo-file
         for bad_tf in ("", "   ", "../evil.md", "sub/../../evil.md", "/abs.md"):

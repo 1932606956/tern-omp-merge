@@ -1,7 +1,23 @@
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import { existsSync, readdirSync } from "node:fs";
+import { dirname, join as joinPath } from "node:path";
+import { configuredJudge, judgeApproval } from "./judge";
+import { launchMember } from "./members";
 import {
 	type QueueConfigPatch,
 	type TodoStatusResult,
+	assertBoundSession,
+	hasSessionBinding,
+	bindingFor,
+	isPidAlive,
+	openDb,
+	worktreeKey,
+	pendingMembership,
+	rejectMembership,
+	type PanelMembership,
+	joinSession,
+	leaveSession,
+	memberBudget,
 	claimNextRequest,
 	clearMainWakeBackoff,
 	currentBranchAndHead,
@@ -12,7 +28,7 @@ import {
 	initQueue,
 	issueReworkOrder,
 	pollWakeAndPendingWork,
-	recordVerdict,
+	reviewWithJudge,
 	resolveRepoPaths,
 	setPausedState,
 	submitMergeRequest,
@@ -105,7 +121,7 @@ function parseConfigArgs(raw: string): QueueConfigPatch {
 	const tokens = tokenizeArgs(raw.trim());
 	if (tokens.length === 0) {
 		throw new Error(
-			"用法: /merge-config <key=value ...>（支持 verify_cmd、max_rounds、merge_strategy、target_branch、blocked_globs、todo_auto_dispatch、todo_cooldown_sec、todo_file、stale_lock_ttl_sec；含空格的值请用引号包裹）",
+			"用法: /merge-config <key=value ...>（支持 verify_cmd、max_rounds、merge_strategy、member_agent、member_fast、target_branch、blocked_globs、todo_auto_dispatch、todo_cooldown_sec、todo_file、stale_lock_ttl_sec；含空格的值请用引号包裹）",
 		);
 	}
 	const patch: QueueConfigPatch = {};
@@ -129,6 +145,14 @@ function parseConfigArgs(raw: string): QueueConfigPatch {
 				patch.max_rounds = n;
 				break;
 			}
+			case "member_agent":
+				if (val !== "omp" && val !== "agy") throw new Error("member_agent 仅支持 omp / agy。");
+				patch.member_agent = val;
+				break;
+			case "member_fast":
+				if (val !== "on" && val !== "off") throw new Error("member_fast 仅支持 on / off。");
+				patch.member_fast = val;
+				break;
 			case "merge_strategy":
 				if (val !== "ff-first" && val !== "no-ff" && val !== "ff-only") {
 					throw new Error(`merge_strategy 仅支持 ff-first / no-ff / ff-only，收到: ${val}`);
@@ -180,6 +204,9 @@ function formatSummaryMarkdown(snap: ReturnType<typeof getQueueSummary>): string
 	const lines: string[] = [
 		`### OMP 串行合入队列 (-> \`${m.target_branch}\`) · ${pausedLabel}`,
 		`- **门禁验证命令**: ${m.verify_cmd ? `\`${m.verify_cmd}\`` : "未配置（仅审校与本地合入）"}`,
+		`- **新成员程序**: ${m.member_agent === "agy" ? "agy（Tern ACP，跳过工具审批）" : "OMP"}`,
+		`- **OMP 分支 Fast**: ${m.member_fast || "跟随会话"}`,
+		`- **judge 审批**: ${m.judge_model ? `已开启（含敏感路径）：${m.judge_model}` : "关闭"}`,
 		`- **最大自动打回轮次**: ${m.max_rounds} · **策略**: \`${m.merge_strategy}\` · **保护路径**: \`${m.blocked_globs.join(", ")}\``,
 		`- **看板联动 (\`${m.todo_file}\`)**: ${m.todo_auto_dispatch ? `▶ 自动值守已开启 (冷却 ${m.todo_cooldown_sec}s)` : `⏸ 自动值守已关闭 (冷却 ${m.todo_cooldown_sec}s)`}`,
 	];
@@ -187,7 +214,7 @@ function formatSummaryMarkdown(snap: ReturnType<typeof getQueueSummary>): string
 		lines.push(
 			`- **工作树节点**: ` +
 				snap.peers
-					.map(p => `\`${p.branch}\` (${p.online ? `PID ${p.omp_pid}` : "离线"}${p.dirty ? ", 脏" : ""})`)
+					.map(p => `\`${p.branch}\` (${p.session_id ?? "未绑定"} · ${p.online ? `PID ${p.pid}` : "离线"}${p.dirty ? ", 脏" : ""})`)
 					.join(" · "),
 		);
 	}
@@ -208,10 +235,12 @@ function formatSummaryMarkdown(snap: ReturnType<typeof getQueueSummary>): string
 }
 
 function formatTodoBoardMarkdown(st: TodoStatusResult): string {
+	const p = st.progress;
+	const total = p.pending + p.in_progress + p.in_review + p.blocked + p.done;
 	const lines: string[] = [
 		`### TODO.md 看板任务状态 (\`${st.todo_file}\`) · ${st.auto_dispatch ? `▶ 自动值守开启 (冷却 ${st.cooldown_sec}s)` : `⏸ 自动值守关闭 (冷却 ${st.cooldown_sec}s)`}`,
 		`- **看板文件**: ${st.exists ? "已存在" : "尚未创建（可在主分支执行 `/todo-add` 或 `/todo-sync` 自动初始化）"}`,
-		`- **任务统计**: 手填待做 ${st.counts.untracked} · 待派发 ${st.counts.pending} · 进行中 ${st.counts.in_progress} · 审校中 ${st.counts.in_review} · 待人工 ${st.counts.blocked} · 已完成 ${st.counts.done}`,
+		`- **看板进度**: ${p.done}/${total}${total ? ` (${Math.floor(100 * p.done / total)}%)` : ""} · 待做 ${p.pending}（含手填 ${st.counts.untracked}） · 进行中 ${p.in_progress} · 审校中 ${p.in_review} · 待人工 ${p.blocked}`,
 	];
 	if (st.tracked_warning) {
 		lines.push(`- **⚠ Git 追踪告警**: ${st.tracked_warning}`);
@@ -224,6 +253,13 @@ function formatTodoBoardMarkdown(st: TodoStatusResult): string {
 		}
 	}
 
+	if (st.manual_cards.length) {
+		const labels = { in_progress: "进行中", in_review: "审校中", done: "已完成" };
+		lines.push("\n#### 其他手填卡片（只读）");
+		for (const c of st.manual_cards.slice(0, 20)) {
+			lines.push(`- 行 ${c.line_no} · ${labels[c.column]}：${c.title}`);
+		}
+	}
 	if (st.tasks.length > 0) {
 		lines.push("\n#### 托管任务");
 		lines.push("| 编号 | 状态 | 分支 | 合入单 | 标题 |");
@@ -233,7 +269,7 @@ function formatTodoBoardMarkdown(st: TodoStatusResult): string {
 				`| [T${t.id}] | **${t.status}** | ${t.assigned_branch ? `\`${t.assigned_branch}\`` : "-"} | ${t.merge_request_id !== null ? `#MR${t.merge_request_id}` : "-"} | ${t.title} |`,
 			);
 		}
-	} else if (st.untracked_cards.length === 0) {
+	} else if (!total) {
 		lines.push("\n当前暂无待做或托管任务。");
 	}
 
@@ -284,6 +320,7 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 	pi.setLabel("OMP Merge Queue");
 
 	let lastHeartbeatAt = 0;
+	let connected: { cwd: string; id: string } | undefined;
 	let wakeTimer: ReturnType<typeof setInterval> | null = null;
 
 	function clearWakeTimer(ctx?: ExtensionContext) {
@@ -291,7 +328,9 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 		const timer = wakeTimer;
 		wakeTimer = null;
 		try {
-			if (typeof (ctx as any)?.clearInterval === "function") {
+			if (ctx?.clearTimer) {
+				ctx.clearTimer(timer);
+			} else if (typeof (ctx as any)?.clearInterval === "function") {
 				(ctx as any).clearInterval(timer);
 			} else {
 				clearInterval(timer);
@@ -299,19 +338,70 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 		} catch {}
 	}
 
+	// Apply once per binding/model/policy transition. A provider rejection must
+	// not cause every heartbeat to re-arm a paid tier.
+	let lastFast: { mode: string; provider: string; model: string } | undefined;
+	async function applyMemberFast(ctx: ExtensionContext, status: ReturnType<typeof updateHeartbeat>) {
+		const mode = status.memberFast;
+		const model = ctx.model;
+		if (!mode || !model) { lastFast = undefined; return; }
+		if (lastFast?.mode === mode && lastFast.provider === model.provider && lastFast.model === model.id) return;
+		const activation = { mode, provider: model.provider, model: model.id };
+		lastFast = activation;
+		try {
+			// Tern's bundled OMP exposes the SDK root asynchronously, not its subpaths.
+			const { realizesPriorityServiceTier, serviceTierFamily } = await import("@oh-my-pi/pi-ai");
+			if (lastFast !== activation || !connected || connected.id !== ctx.sessionManager.getSessionId() || connected.cwd !== ctx.cwd) return;
+			const family = serviceTierFamily(model);
+			if (!family || (mode === "on" && !realizesPriorityServiceTier("priority", model))) {
+				if (mode === "on") ctx.ui.notify("当前模型不支持 Fast，未更改服务等级：" + model.id, "warning");
+				return;
+			}
+			const tier = pi.getServiceTiers()[family];
+			if (mode === "on") {
+				if (tier !== "priority") pi.setServiceTier(family, "priority");
+			} else if (tier === "priority" || tier === "ultrafast") {
+				pi.setServiceTier(family, undefined);
+			}
+			// setServiceTier persists the tier without invalidating OMP's cached model badge.
+			// Refresh its status facts once per transition (also on reload), without a second badge.
+			if (ctx.hasUI) ctx.ui.setStatus("omp-merge:member-fast", undefined);
+		} catch (err) {
+			ctx.ui.notify("同步分支 Fast 失败：" + errText(err), "warning");
+		}
+	}
+
+	function markSession(ctx: ExtensionContext, state: "idle" | "working") {
+		const id = ctx.sessionManager.getSessionId();
+		if (connected && (connected.id !== id || connected.cwd !== ctx.cwd)) disconnect();
+		const status = updateHeartbeat(ctx.cwd, state, id);
+		connected = status.bound ? { cwd: ctx.cwd, id } : undefined;
+		lastHeartbeatAt = Date.now();
+		if (status.memberFast || lastFast) return applyMemberFast(ctx, status);
+	}
+
+	function disconnect() {
+		if (connected) {
+			const { cwd, id } = connected;
+			connected = undefined;
+			updateHeartbeat(cwd, "offline", id);
+		}
+	}
+
 	function tryAutoWake(ctx: ExtensionContext) {
-		if (ctx.agent.kind !== "main") return;
+		if (ctx.agent.kind !== "main" || (wakeTimer !== null && !connected)) return;
 		const now = Date.now();
 		if (now - lastHeartbeatAt >= 10_000) {
-			lastHeartbeatAt = now;
 			try {
-				updateHeartbeat(ctx.cwd, ctx.isIdle() ? "idle" : "working", ctx.sessionManager?.getSessionId?.());
-			} catch {}
+				void markSession(ctx, ctx.isIdle() ? "idle" : "working");
+			} catch { return; }
 		}
-		if (!ctx.isIdle() || ctx.hasPendingMessages()) return;
+		// Tern owns scheduling and delivery for its registered panes. Keep the
+		// standalone OMP transport only outside Tern.
+		if (process.env.TERN_PANE || !ctx.isIdle() || ctx.hasPendingMessages()) return;
 		let res: ReturnType<typeof pollWakeAndPendingWork>;
 		try {
-			res = pollWakeAndPendingWork(ctx.cwd);
+			res = pollWakeAndPendingWork(ctx.cwd, ctx.sessionManager.getSessionId());
 		} catch {
 			return;
 		}
@@ -341,35 +431,89 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 		}
 	}
 
-	pi.on("session_start", async (_event, ctx) => {
-		if (ctx.agent.kind !== "main") return;
-		try {
-			updateHeartbeat(ctx.cwd, "idle", ctx.sessionManager?.getSessionId?.());
-			lastHeartbeatAt = Date.now();
-		} catch {}
+	async function materialize(ctx: ExtensionContext, id: string) {
+		// OMP otherwise defers the session file until the first assistant reply.
+		if (!ctx.sessionManager.getSessionFile()) throw new Error("临时会话不可加入团队。");
+		await ctx.sessionManager.ensureOnDisk();
+		if (ctx.sessionManager.getSessionId() !== id) throw new Error("会话已经切换，请重新加入。");
+	}
 
+	async function join(ctx: ExtensionContext, request?: PanelMembership) {
+		if (ctx.agent.kind !== "main" || process.argv.includes("--no-session")) throw new Error("必须使用可持久化的 OMP 主会话加入团队。");
+		const id = ctx.sessionManager.getSessionId();
+		const timer = wakeTimer;
+		await materialize(ctx, id);
+		if (timer !== wakeTimer) throw new Error("会话已经切换，请重新加入。");
+		const member = joinSession(ctx.cwd, id, ctx.isIdle() ? "idle" : "working", request);
+		connected = { cwd: ctx.cwd, id };
+		lastHeartbeatAt = Date.now();
+		lastFast = undefined;
+		await applyMemberFast(ctx, member);
+		ctx.ui.notify(`已加入 ${member.branch}，绑定会话 ${id}。`, "info");
+	}
+
+	function leave(ctx: ExtensionContext, request?: PanelMembership) {
+		if (request && (!ctx.isIdle() || ctx.hasPendingMessages())) throw new Error("目标 OMP 正在工作，请空闲后再解绑。");
+		leaveSession(ctx.cwd, ctx.sessionManager.getSessionId(), request);
+		connected = undefined;
+		ctx.ui.notify("已退出团队，本会话仅保留查询权限。", "info");
+	}
+
+	async function start(ctx: ExtensionContext) {
+		if (ctx.agent.kind !== "main") return;
 		clearWakeTimer(ctx);
-		const timer = ctx.setInterval?.(() => {
+		lastFast = undefined;
+		const paths = resolveRepoPaths(ctx.cwd);
+		try {
+			const id = ctx.sessionManager.getSessionId();
+			if (connected && (connected.cwd !== ctx.cwd || connected.id !== id)) disconnect();
+			if (hasSessionBinding(paths, id)) {
+				await materialize(ctx, id);
+				await markSession(ctx, "idle");
+			}
+		} catch (err) {
+			ctx.ui.notify(errText(err), "error");
+		}
+		let handling = false;
+		const timer = ctx.setInterval?.(async () => {
+			if (handling || timer !== wakeTimer) return;
+			if (paths && process.env.TERN_PANE) {
+				let request: PanelMembership | null = null;
+				try {
+					request = pendingMembership(paths, ctx.sessionManager.getSessionId());
+					if (request) {
+						handling = true;
+						if (request.action === "join") await join(ctx, request);
+						else leave(ctx, request);
+						return;
+					}
+				} catch (err) {
+					if (request) rejectMembership(paths, request, errText(err));
+				} finally {
+					handling = false;
+				}
+			}
 			tryAutoWake(ctx);
 		}, 2500);
 		if (timer !== undefined && timer !== null) {
 			wakeTimer = timer;
 		}
-	});
+	}
+
+	pi.on("session_start", (_event, ctx) => start(ctx));
+	pi.on("session_switch", (_event, ctx) => start(ctx));
 
 	pi.on("turn_start", async (_event, ctx) => {
-		if (ctx.agent.kind !== "main") return;
+		if (ctx.agent.kind !== "main" || !connected) return;
 		try {
-			updateHeartbeat(ctx.cwd, "working", ctx.sessionManager?.getSessionId?.());
-			lastHeartbeatAt = Date.now();
+			await markSession(ctx, "working");
 		} catch {}
 	});
 
 	pi.on("agent_end", async (_event, ctx) => {
-		if (ctx.agent.kind !== "main") return;
+		if (ctx.agent.kind !== "main" || !connected) return;
 		try {
-			updateHeartbeat(ctx.cwd, "idle", ctx.sessionManager?.getSessionId?.());
-			lastHeartbeatAt = Date.now();
+			await markSession(ctx, "idle");
 		} catch {}
 	});
 
@@ -377,24 +521,97 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 		if (ctx.agent.kind !== "main") return;
 		clearWakeTimer(ctx);
 		try {
-			updateHeartbeat(ctx.cwd, "offline", ctx.sessionManager?.getSessionId?.());
+			disconnect();
 		} catch {}
 	});
 
 	// =========================================================================
-	// Slash Commands (16 total: 11 /merge-* + 5 /todo-*)
+	// Slash Commands
 	// =========================================================================
 
-	pi.registerCommand("merge-init", {
+	function requireMember(ctx: ExtensionContext, allowInit = false) {
+		if (ctx.agent.kind !== "main") throw new Error("子代理仅可查询合入队列。");
+		assertBoundSession(ctx.cwd, ctx.sessionManager.getSessionId(), allowInit);
+	}
+
+	// All mutating entry points are members-only; only the explicit join and queries bypass this gate.
+	const memberCommand: ExtensionAPI["registerCommand"] = (name, def) => {
+		pi.registerCommand(name, {
+			...def,
+			handler: async (args, ctx) => {
+				try {
+					requireMember(ctx, name === "merge-init");
+					await def.handler(args, ctx);
+				} catch (err) { ctx.ui.notify(errText(err), "error"); }
+			},
+		});
+	};
+	const memberTool: ExtensionAPI["registerTool"] = def => {
+		pi.registerTool({
+			...def,
+			async execute(id, params, signal, onUpdate, ctx) {
+				try { requireMember(ctx); }
+				catch (err) { return toolError(def.name, err); }
+				return def.execute(id, params, signal, onUpdate, ctx);
+			},
+		});
+	};
+
+	pi.registerCommand("merge-join", {
+		description: "绑定当前 OMP 会话到本工作树，不抢占已有成员",
+		handler: async (_args, ctx) => {
+			try {
+				await join(ctx);
+			} catch (err) { ctx.ui.notify(errText(err), "error"); }
+		},
+	});
+
+	// --resume follows continuationOf, including the copy made when another writer held the file.
+	// Only an explicit user command may switch back; it never changes the binding or takes a live session.
+	pi.registerCommand("merge-restore", {
+		description: "在报警副本中切回本工作树离线的原绑定，保留副本记录",
+		handler: async (_args, ctx) => {
+			try {
+				if (ctx.agent.kind !== "main" || !ctx.isIdle() || ctx.hasPendingMessages()) throw new Error("请在空闲的主会话中恢复。");
+				const file = ctx.sessionManager.getSessionFile();
+				const id = ctx.sessionManager.getHeader()?.continuationOf;
+				const paths = resolveRepoPaths(ctx.cwd);
+				if (!file || !id || !paths || !existsSync(paths.dbPath)) throw new Error("当前会话不是本工作树原绑定的恢复副本。");
+				const db = openDb(paths.dbPath);
+				try {
+					const owner = bindingFor(db, worktreeKey(paths.toplevel));
+					if (owner?.session_id !== id) throw new Error("当前会话不是本工作树原绑定的恢复副本。");
+					if (isPidAlive(owner.omp_pid)) throw new Error("原绑定仍在线或已变化，禁止抢占。");
+				} finally { db.close(); }
+				const dir = dirname(file);
+				const sources = readdirSync(dir, { withFileTypes: true }).filter(f => f.isFile() && f.name.endsWith("_" + id + ".jsonl"));
+				if (sources.length !== 1) throw new Error("找不到唯一的原会话文件，未切换。");
+				const result = await ctx.switchSession(joinPath(dir, sources[0].name));
+				if (result.cancelled || ctx.sessionManager.getSessionId() !== id) throw new Error("未切回原会话，绑定未变更。");
+				await markSession(ctx, "idle");
+				if (!connected) throw new Error("原绑定已变化，未接管工作树。");
+				ctx.ui.notify("已恢复原绑定会话 " + id + "。", "info");
+			} catch (err) { ctx.ui.notify(errText(err), "error"); }
+		},
+	});
+
+	memberCommand("merge-leave", {
+		description: "解除当前会话与工作树绑定（有在途工作时拒绝）",
+		handler: async (_args, ctx) => {
+			leave(ctx);
+		},
+	});
+
+	memberCommand("merge-init", {
 		description: "初始化当前仓库的 OMP 串行审校合入队列（可选传入门禁构建命令，如 cmake --build build --config Release）",
 		handler: async (args, ctx) => {
 			try {
 				const verifyCmd = (args ?? "").trim() || undefined;
 				const { meta } = initQueue(ctx.cwd, verifyCmd);
-				updateHeartbeat(ctx.cwd, ctx.isIdle() ? "idle" : "working", ctx.sessionManager?.getSessionId?.());
+
 				showEphemeralNotice(
 					pi,
-					`已初始化 OMP 合入队列（目标分支 \`${meta.target_branch}\`，门禁命令：${meta.verify_cmd ? `\`${meta.verify_cmd}\`` : "未配置"}，看板文件：\`${meta.todo_file}\`）。`,
+					`已初始化 OMP 合入队列（新团队请执行 /merge-join；目标分支 \`${meta.target_branch}\`，门禁命令：${meta.verify_cmd ? `\`${meta.verify_cmd}\`` : "未配置"}，看板文件：\`${meta.todo_file}\`）。`,
 				);
 			} catch (err) {
 				ctx.ui.notify(errText(err), "error");
@@ -406,14 +623,33 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 		description: "查看当前仓库 OMP 串行合入队列、看板任务关联与在线工作树状态",
 		handler: async (_args, ctx) => {
 			try {
-				showEphemeralNotice(pi, formatSummaryMarkdown(getQueueSummary(ctx.cwd)));
+				showEphemeralNotice(pi, formatSummaryMarkdown(getQueueSummary(ctx.cwd, true)));
 			} catch (err) {
 				ctx.ui.notify(errText(err), "error");
 			}
 		},
 	});
 
-	pi.registerCommand("merge-ready", {
+	memberCommand("merge-judge", {
+		description: "主分支：/merge-judge [on|off] 切换 judge 审批（含敏感路径，发送审查报告、文件名和测试说明）",
+		handler: async (args, ctx) => {
+			try {
+				assertMainBranchAction(ctx.cwd, "配置 judge 审批");
+				const mode = args.trim().toLowerCase();
+				if (mode && mode !== "on" && mode !== "off") throw new Error("用法: /merge-judge [on|off]");
+				const model = mode === "on" ? configuredJudge(pi, ctx).role : "";
+				if (model) await import("@oh-my-pi/pi-ai/judgment");
+				const meta = mode ? updateQueueConfig(ctx.cwd, { judge_model: model }) : getQueueSummary(ctx.cwd).meta!;
+				showEphemeralNotice(pi, meta.judge_model
+					? `judge 审批已开启：${meta.judge_model}。普通和敏感变更审校后会发送文件名、摘要、自测和审查意见；熔断仍须人工裁决。`
+					: "judge 审批已关闭，敏感路径需人工授权。使用 /merge-judge on 开启。");
+			} catch (err) {
+				ctx.ui.notify(errText(err), "error");
+			}
+		},
+	});
+
+	memberCommand("merge-ready", {
 		description: "锁定当前开发分支 HEAD Commit SHA 并提单进入主分支串行审校队列",
 		handler: async (args, ctx) => {
 			try {
@@ -432,7 +668,7 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 		},
 	});
 
-	pi.registerCommand("merge-run", {
+	memberCommand("merge-run", {
 		description: "在主分支立即认领并审校/合入队列中的下一条待办单据：/merge-run [--force]",
 		handler: async (args, ctx) => {
 			try {
@@ -458,7 +694,7 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 		},
 	});
 
-	pi.registerCommand("merge-pause", {
+	memberCommand("merge-pause", {
 		description: "暂停自动审校、合入与看板自动领任务流转",
 		handler: async (args, ctx) => {
 			try {
@@ -470,7 +706,7 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 		},
 	});
 
-	pi.registerCommand("merge-resume", {
+	memberCommand("merge-resume", {
 		description: "恢复自动审校与合入流转",
 		handler: async (_args, ctx) => {
 			try {
@@ -483,7 +719,7 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 		},
 	});
 
-	pi.registerCommand("merge-approve", {
+	memberCommand("merge-approve", {
 		description: "人工放行阻断单据（--direct 跳过审校直达 APPROVED）：/merge-approve [--direct] <单号> [备注]",
 		handler: async (args, ctx) => {
 			const tokens = (args ?? "").trim().split(/\s+/).filter(Boolean);
@@ -514,7 +750,7 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 		},
 	});
 
-	pi.registerCommand("merge-reject", {
+	memberCommand("merge-reject", {
 		description: "人工驳回单据：/merge-reject <单号> [原因]",
 		handler: async (args, ctx) => {
 			const parts = (args ?? "").trim().split(/\s+/).filter(Boolean);
@@ -535,7 +771,7 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 		},
 	});
 
-	pi.registerCommand("merge-requeue", {
+	memberCommand("merge-requeue", {
 		description: "将已驳回或中断的单据重新入队：/merge-requeue <单号> [备注]",
 		handler: async (args, ctx) => {
 			const parts = (args ?? "").trim().split(/\s+/).filter(Boolean);
@@ -556,7 +792,7 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 		},
 	});
 
-	pi.registerCommand("merge-config", {
+	memberCommand("merge-config", {
 		description: "热更新队列与看板配置并同步 policy.json：/merge-config <key=value ...>",
 		handler: async (args, ctx) => {
 			try {
@@ -564,7 +800,7 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 				const meta = updateQueueConfig(ctx.cwd, patch);
 				showEphemeralNotice(
 					pi,
-					`已更新合入队列配置：\n- target_branch: \`${meta.target_branch}\`\n- verify_cmd: ${meta.verify_cmd ? `\`${meta.verify_cmd}\`` : "(未配置)"}\n- max_rounds: ${meta.max_rounds}\n- merge_strategy: \`${meta.merge_strategy}\`\n- blocked_globs: \`${meta.blocked_globs.join(", ")}\`\n- todo_auto_dispatch: ${meta.todo_auto_dispatch} (cooldown ${meta.todo_cooldown_sec}s)\n- todo_file: \`${meta.todo_file}\`\n- stale_lock_ttl_sec: ${meta.stale_lock_ttl_sec}`,
+					`已更新合入队列配置：\n- target_branch: \`${meta.target_branch}\`\n- verify_cmd: ${meta.verify_cmd ? `\`${meta.verify_cmd}\`` : "(未配置)"}\n- max_rounds: ${meta.max_rounds}\n- merge_strategy: \`${meta.merge_strategy}\`\n- blocked_globs: \`${meta.blocked_globs.join(", ")}\`\n- member_agent: ${meta.member_agent === "agy" ? "agy（Tern ACP，跳过工具审批）" : "omp"}\n- member_fast: ${meta.member_fast || "跟随会话"}\n- todo_auto_dispatch: ${meta.todo_auto_dispatch} (cooldown ${meta.todo_cooldown_sec}s)\n- todo_file: \`${meta.todo_file}\`\n- stale_lock_ttl_sec: ${meta.stale_lock_ttl_sec}`,
 				);
 			} catch (err) {
 				ctx.ui.notify(errText(err), "error");
@@ -572,7 +808,34 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 		},
 	});
 
-	pi.registerCommand("merge-rework", {
+	memberCommand("merge-member", {
+		description: "主分支：/merge-member [--new] <分支> [omp|agy] 或 auto <0-8>（本会话看板自动补员次数）",
+		handler: async (args, ctx) => {
+			try {
+				if (ctx.agent.kind !== "main") throw new Error("仅主会话可以启动成员。");
+				assertMainBranchAction(ctx.cwd, "启动成员");
+				const parts = args.trim().split(/\s+/);
+				if (parts[0] === "auto" && parts.length === 2 && /^[0-8]$/.test(parts[1]!)) {
+					const count = memberBudget(ctx.cwd, ctx.sessionManager.getSessionId(), process.pid, Number(parts[1]));
+					clearMainWakeBackoff(ctx.cwd);
+					const agent = getQueueSummary(ctx.cwd).meta!.member_agent;
+					ctx.ui.notify(`本会话自动补员额度：${count}。仅 /todo-auto 开启且缺员时生效。恢复原会话；新增使用 ${agent === "agy" ? "agy（Tern ACP，跳过工具审批）" : "OMP"}。`, "info");
+					return;
+				}
+				const create = parts[0] === "--new";
+				if (create) parts.shift();
+				const [branch, agent] = parts;
+				if (!branch || parts.length > 2 || (agent !== undefined && agent !== "omp" && agent !== "agy")) {
+					throw new Error("用法: /merge-member [--new] <分支> [omp|agy] 或 /merge-member auto <0-8>");
+				}
+				showEphemeralNotice(pi, launchMember(ctx.cwd, ctx.sessionManager.getSessionId(), { branch, agent, create }).message);
+			} catch (err) {
+				ctx.ui.notify(errText(err), "error");
+			}
+		},
+	});
+
+	memberCommand("merge-rework", {
 		description: "从主分支主动向指定开发分支下发结构化返工单：/merge-rework <分支名> <返工要求>",
 		handler: async (args, ctx) => {
 			const trimmed = (args ?? "").trim();
@@ -608,7 +871,7 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 		},
 	});
 
-	pi.registerCommand("todo-add", {
+	memberCommand("todo-add", {
 		description: "仅主分支：向 TODO.md 待做列新增任务卡片：/todo-add <任务标题> [| 补充说明]",
 		handler: async (args, ctx) => {
 			try {
@@ -633,7 +896,7 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 		},
 	});
 
-	pi.registerCommand("todo-dispatch", {
+	memberCommand("todo-dispatch", {
 		description: "仅主分支：定向派发任务或唤醒主分支统筹分配所有待做卡：/todo-dispatch [T单号 分支名]",
 		handler: async (args, ctx) => {
 			try {
@@ -641,7 +904,7 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 				const parts = (args ?? "").trim().split(/\s+/).filter(Boolean);
 				if (parts.length === 0) {
 					pi.sendUserMessage(
-						"请立即调用 `todo_list_board` 查看主分支 `TODO.md` 所有待做卡片与当前满足 5 条准入条件的干净空闲开发工作树，结合各分支职责合理调用 `todo_assign_existing` 分配任务（单次分配数量不得超过可用空闲分支数）。",
+						"请立即调用 `todo_list_board` 查看主分支 `TODO.md` 所有待做卡片与当前满足 5 条准入条件的干净空闲开发工作树，结合各分支职责合理调用 `todo_assign_existing` 分配任务（单次分配数量不得超过可用空闲分支数）。缺员时可用 `merge_start_member` 启动离线的 OMP，心跳上线后再派发。",
 						{ attribution: "user" },
 					);
 					ctx.ui.notify("已触发主分支看板任务统筹分配", "info");
@@ -669,7 +932,7 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 		},
 	});
 
-	pi.registerCommand("todo-auto", {
+	memberCommand("todo-auto", {
 		description: "仅主分支：开关空闲值守自动领任务与设置防草稿冷却秒数：/todo-auto [on|off] [冷却秒数]",
 		handler: async (args, ctx) => {
 			try {
@@ -709,7 +972,7 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 		},
 	});
 
-	pi.registerCommand("todo-sync", {
+	memberCommand("todo-sync", {
 		description: "仅主分支：立即双向校准 TODO.md 与 SQLite 状态（首次无看板自动初始化）：/todo-sync [--init-board|--no-init]",
 		handler: async (args, ctx) => {
 			try {
@@ -733,7 +996,7 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 	});
 
 	// =========================================================================
-	// LLM Agent Tools (12 total: 7 merge_* + 5 todo_*)
+	// LLM Agent Tools
 	// =========================================================================
 
 	pi.registerTool({
@@ -743,7 +1006,7 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 		parameters: z.object({}),
 		async execute(_id, _params, _signal, _onUpdate, ctx) {
 			try {
-				const snap = getQueueSummary(ctx.cwd);
+				const snap = getQueueSummary(ctx.cwd, true);
 				return {
 					content: [{ type: "text", text: formatSummaryMarkdown(snap) }],
 					details: snap,
@@ -754,11 +1017,32 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 		},
 	});
 
+	memberTool({
+		name: "merge_start_member",
+		label: "Open Development Member in Tern",
+		description: "仅主分支：通过 Tern 标签页恢复原绑定或启动新 OMP / agy 成员；create 可新建工作树。agy 通过 ACP 跳过工具审批，禁止传入未审核的初始任务。等待绑定心跳后再派发。",
+		parameters: z.object({
+			branch: z.string().describe("开发分支名，不接受路径"),
+			agent: z.enum(["omp", "agy"]).optional().describe("默认按仓库 member_agent 设置。两种程序均可派发，agy 跳过工具审批"),
+			create: z.boolean().optional().describe("仅新建分支及同级工作树时设为 true"),
+			task: z.string().optional().describe("仅 agy：首条任务，不得含凭据，最多 4096 字"),
+		}).strict(),
+		async execute(_id, params, _signal, _onUpdate, ctx) {
+			try {
+				if (ctx.agent.kind !== "main") throw new Error("仅主会话可以启动成员。");
+				const details = launchMember(ctx.cwd, ctx.sessionManager.getSessionId(), params);
+				return { content: [{ type: "text", text: details.message }], details };
+			} catch (err) {
+				return toolError("启动开发成员", err);
+			}
+		},
+	});
+
 	const submitFields = {
 		summary: z.string().describe("本次提交的核心变更摘要"),
 		test_notes: z.string().optional().describe("开发分支已执行的局部自测与验证说明（JSON 用 test_notes，命令行用 --test-notes）"),
 	};
-	pi.registerTool({
+	memberTool({
 		name: "merge_submit",
 		label: "Submit Branch to Merge Queue",
 		description:
@@ -788,7 +1072,7 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 				const taskNote = r.todo_task_id !== null ? `，已绑定看板任务 [T${r.todo_task_id}]` : "";
 				const ircHint =
 					res.mainOmpPid && r.status === "QUEUED"
-						? `\n主分支 OMP 在线 (PID ${res.mainOmpPid})：已通过 SQLite wake_signals 自动排队唤醒（无需重复调用 IRC，除非对方未挂载本扩展）。`
+						? `\n主分支 OMP 在线 (PID ${res.mainOmpPid})：已通过 SQLite wake_signals 自动排队唤醒（补充说明仅发绑定实例 agent://${res.mainOmpPid}）。`
 						: "";
 				return {
 					content: [
@@ -808,7 +1092,7 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 		},
 	});
 
-	pi.registerTool({
+	memberTool({
 		name: "merge_claim_next",
 		label: "Claim Next Merge Request",
 		description:
@@ -831,6 +1115,9 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 					};
 				}
 				const r = res.request;
+				const judgeLine = res.meta?.judge_model && !r.human_override && r.status === "REVIEWING"
+					? `- judge 审批已开启（${res.meta.judge_model}）。仍须完整审查 Diff。feedback 写明具体行为、风险和验证结果，不要附源码或凭据。${r.sensitive_hits.length ? `逐项说明敏感路径 ${r.sensitive_hits.join(", ")} 的安全保障；命中路径本身不必转人工。` : ""}\n`
+					: "";
 				const humanOverrideLine = r.human_override
 					? `- human_override: true${r.review_feedback ? `（人工放行备注: ${r.review_feedback}）` : ""}\n`
 					: "- human_override: false\n";
@@ -843,6 +1130,7 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 								`已认领单据 #${r.id}（${r.source_branch} -> ${r.target_branch}，锁定 SHA: ${r.head_sha}，第 ${r.round}/${r.max_rounds} 轮，当前状态: ${r.status}）。\n` +
 								`- 来源工作树 (source_worktree): ${r.source_worktree}\n` +
 								humanOverrideLine +
+								judgeLine +
 								todoTaskLine +
 								`- 变更文件 (${r.changed_files.length}): ${r.changed_files.join(", ")}\n` +
 								(r.diff_review?.mode === "blocked"
@@ -866,11 +1154,11 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 		},
 	});
 
-	pi.registerTool({
+	memberTool({
 		name: "merge_review_verdict",
 		label: "Record Merge Review Verdict",
 		description:
-			"在主分支完成代码审校后记录结论：approved（通过并准备本地合入）、changes_requested（打回开发分支自动修复，达轮次上限自动熔断转人工）、blocked_human（涉及高风险变更或需人工拍板）。",
+			"在主分支完成代码审校后记录结论：approved（通过并准备本地合入）、changes_requested（打回开发分支自动修复，达轮次上限自动熔断转人工）、blocked_human（未解决的高风险或需人工拍板）。开启 judge 时 approved 自动送审，含敏感路径。",
 		parameters: z.object({
 			request_id: z.number().describe("合入单据编号"),
 			verdict: z.enum(["approved", "changes_requested", "blocked_human"]).describe("审校结论"),
@@ -878,11 +1166,12 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 		}),
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			try {
-				const res = recordVerdict(ctx.cwd, params.request_id, params.verdict, params.feedback);
+				const res = await reviewWithJudge(ctx.cwd, params.request_id, params.verdict, params.feedback,
+					(model, request) => judgeApproval(pi, ctx, model, request, params.feedback, _signal), ctx.sessionManager.getSessionId());
 				const r = res.request;
 				const ircHint =
 					res.devOmpPid && r.status === "CHANGES_REQUESTED"
-						? `\n开发分支 OMP 在线 (PID ${res.devOmpPid})：结构化返工单已写入 SQLite wake_signals，对方空闲时将在 2.5s 内自动接收唤醒（无需额外手发 IRC；若对方未挂载本扩展可回退 write agent://${res.devOmpPid}）。`
+						? `\n开发分支 OMP 在线 (PID ${res.devOmpPid})：结构化返工单已写入 SQLite wake_signals，对方空闲时将在 2.5s 内自动接收唤醒（如需补充说明，IRC 仅限绑定实例 agent://${res.devOmpPid}）。`
 						: "";
 				return {
 					content: [
@@ -890,6 +1179,7 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 							type: "text",
 							text:
 								`单据 #${r.id} 审校结论已落盘：新状态 = ${r.status}。` +
+								(r.review_feedback ? `\n审校记录：${r.review_feedback}` : "") +
 								(r.status === "APPROVED" ? "\n下一步请调用 `merge_execute_local` 执行主树干净合入与门禁构建。" : "") +
 								ircHint +
 								formatSyncWarning(res.todoSyncWarning),
@@ -903,7 +1193,7 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 		},
 	});
 
-	pi.registerTool({
+	memberTool({
 		name: "merge_execute_local",
 		label: "Execute Local Merge on Main",
 		description:
@@ -935,7 +1225,7 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 		},
 	});
 
-	pi.registerTool({
+	memberTool({
 		name: "merge_finalize_verify",
 		label: "Finalize Merge Verification or Rollback",
 		description:
@@ -952,7 +1242,7 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 				const devPidHint =
 					!params.passed && r.status === "CHANGES_REQUESTED"
 						? res.devOmpPid
-							? ` 开发分支 OMP 在线 (devOmpPid=${res.devOmpPid})，编译报错返工单已写入 SQLite wake_signals 自动唤醒（如对方未挂载本扩展可回退 write agent://${res.devOmpPid}）。`
+							? ` 开发分支 OMP 在线 (devOmpPid=${res.devOmpPid})，编译报错返工单已写入 SQLite wake_signals 自动唤醒（补充说明仅发绑定实例 agent://${res.devOmpPid}）。`
 							: " 编译报错返工单已写入 SQLite wake_signals，待开发分支上线后自动接收。"
 						: "";
 				return {
@@ -974,7 +1264,7 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 		},
 	});
 
-	pi.registerTool({
+	memberTool({
 		name: "merge_issue_rework",
 		label: "Issue Rework Order to Feature Branch",
 		description:
@@ -994,7 +1284,7 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 							text:
 								`返工单 #${r.id} 已下发至分支 ${r.source_branch}（当前状态=${r.status}，第 ${r.round}/${r.max_rounds} 轮）。` +
 								(res.devOmpPid
-									? `\n目标分支 OMP 在线 (PID ${res.devOmpPid})：已通过 SQLite wake_signals 自动投递返工指令（若对方未挂载本扩展，可回退调用 write agent://${res.devOmpPid}）。`
+									? `\n目标分支 OMP 在线 (PID ${res.devOmpPid})：已通过 SQLite wake_signals 自动投递返工指令（补充说明仅发绑定实例 agent://${res.devOmpPid}）。`
 									: "\n目标分支 OMP 当前未上报心跳：返工单已持久化在队列中，对方启动或空闲后将自动接收。") +
 								formatSyncWarning(res.todoSyncWarning),
 						},
@@ -1026,7 +1316,7 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 		},
 	});
 
-	pi.registerTool({
+	memberTool({
 		name: "todo_create_and_assign",
 		label: "Create and Optionally Assign TODO Tasks",
 		description:
@@ -1114,7 +1404,7 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 		},
 	});
 
-	pi.registerTool({
+	memberTool({
 		name: "todo_assign_existing",
 		label: "Assign Existing TODO Card to Worktree",
 		description:
@@ -1168,7 +1458,7 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 		},
 	});
 
-	pi.registerTool({
+	memberTool({
 		name: "todo_sync_board",
 		label: "Sync TODO.md Board",
 		description: "仅主分支可调用：双向校准 TODO.md 与 SQLite 状态（首次无看板且未显式传 init_board=false 时自动初始化默认模板；识别人工拖入已完成/删卡，并将待刷盘的 MR 变更写回 TODO.md）。",
@@ -1199,7 +1489,7 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 		},
 	});
 
-	pi.registerTool({
+	memberTool({
 		name: "todo_unbind",
 		label: "Unbind TODO Task from Worktree",
 		description: "仅主分支可调用：解除看板任务与开发分支的绑定（可选退回「待做」列允许重派，或取消托管保留原位），释放工作树锁定。",
