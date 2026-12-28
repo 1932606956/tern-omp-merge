@@ -72,6 +72,44 @@ class MergeQueueCliTests(unittest.TestCase):
         self.assertEqual(len(st["worktrees"]), 3)
         self.assertFalse(Path(st["db_path"]).exists())
 
+    def test_status_reads_last_committed_review_during_another_writer(self) -> None:
+        state = run_cli(self.main_wt, "init")
+        (self.agent_a_wt / "file").write_text("new", encoding="utf-8")
+        run_git(self.agent_a_wt, "add", "file")
+        run_git(self.agent_a_wt, "commit", "-m", "new")
+        run_cli(self.agent_a_wt, "submit", "--summary", "new")
+        run_cli(self.main_wt, "claim", "--pid", str(os.getpid()))
+        writer = sqlite3.connect(state["db_path"])
+        try:
+            writer.execute("UPDATE merge_requests SET status='APPROVED'")
+            self.assertEqual(run_cli(self.main_wt, "status")["requests"][0]["status"], "REVIEWING")
+            peers = run_cli(self.main_wt, "todo", "status")["peers"]
+            self.assertIn("feat/agent-a", {p["branch"] for p in peers})
+        finally:
+            writer.close()
+
+    def test_claim_rechecks_pause_triggered_by_concurrent_writer_during_git_preflight(self) -> None:
+        state = run_cli(self.main_wt, "init")
+        for wt, text in [(self.main_wt, "main"), (self.agent_a_wt, "feature")]:
+            (wt / "app.cpp").write_text(text, encoding="utf-8")
+            run_git(wt, "commit", "-am", text)
+        run_cli(self.agent_a_wt, "submit", "--summary", "candidate")
+        # A real merge driver runs inside merge-tree; no sleeps or timing assumptions.
+        driver = f'"{Path(sys.executable).as_posix()}" -B -E "{CLI_PATH.as_posix()}" pause --reason race'
+        run_git(self.main_wt, "config", "merge.default", "freeze")
+        run_git(self.main_wt, "config", "merge.freeze.driver", driver)
+        claim = run_cli(self.main_wt, "claim")
+        self.assertFalse(claim["claimed"])
+        self.assertEqual(claim["reason"], "paused")
+        after = run_cli(self.main_wt, "status")
+        self.assertEqual(after["requests"][0]["status"], "QUEUED")
+        self.assertEqual(after["meta"]["pause_reason"], "race")
+        db = sqlite3.connect(state["db_path"])
+        try:
+            self.assertIsNone(db.execute("SELECT consumed_at FROM wake_signals WHERE target_role='main'").fetchone()[0])
+        finally:
+            db.close()
+
     def test_end_to_end_review_rework_merge_and_rollback(self) -> None:
         st = run_cli(
             self.main_wt,
@@ -597,6 +635,9 @@ class MergeQueueCliTests(unittest.TestCase):
         run_git(self.main_wt, "commit", "-m", "manual hotfix during verify")
         extra_head_2 = run_git(self.main_wt, "rev-parse", "HEAD")
 
+        wrong_head = run_cli(self.main_wt, "finish-verify", "--id", str(mr2), "--passed", "1", expect_ok=False)
+        self.assertFalse(wrong_head["ok"])
+        self.assertIn("HEAD", wrong_head["error"])
         fv2 = run_cli(self.main_wt, "finish-verify", "--id", str(mr2), "--passed", "0", "--log", "build fail extra commit")
         self.assertEqual(fv2["request"]["status"], "BLOCKED_HUMAN")
         self.assertIn("未执行自动 reset", fv2["rollback_note"])

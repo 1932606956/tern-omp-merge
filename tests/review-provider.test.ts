@@ -114,6 +114,13 @@ describe("resolveExtensionConfig", () => {
 			`
 const cmd = process.argv[2];
 if (cmd === "plan") {
+  // The provider must see the committed claim and be able to take a writer of its own.
+  const db = new (require("bun:sqlite").Database)(".git/omp-merge-queue/queue.sqlite", { create: false });
+  db.exec("BEGIN IMMEDIATE");
+  const claimed = db.query("SELECT head_sha FROM merge_requests WHERE status='REVIEWING'").get();
+  db.exec("ROLLBACK");
+  db.close();
+  if (claimed?.head_sha !== process.argv.at(-1)) throw new Error("claim not visible");
   console.log(JSON.stringify({
     ok: true,
     mode: "custom",

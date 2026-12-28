@@ -45,6 +45,7 @@ function createMockZod() {
 	const makeSchema = (): any => {
 		const s: any = {
 			optional: () => makeSchema(),
+			strict: () => s,
 			describe: () => s,
 		};
 		return s;
@@ -318,9 +319,15 @@ describe("OMP extension commands and tools contracts", () => {
 
 		// 3. Submit from feat/a -> duplicate submit reports duplicate
 		commitFile(devADir, "cache.ts", "export const cache = new Map();\n", "add cache");
+		const typo = await h.tools.get("merge_submit")!.execute(
+			"typo", { summary: "缓存优化", testNotes: "缓存命中用例通过" }, undefined, undefined, devA.ctx,
+		);
+		expect(typo.isError).toBe(true);
+		expect(typo.content[0].text).toContain("test_notes");
+		expect(getQueueSummary(mainDir).requests).toEqual([]);
 		const sub1 = await h.tools
 			.get("merge_submit")!
-			.execute("m1", { summary: "缓存优化", test_notes: "ok" }, undefined, undefined, devA.ctx);
+			.execute("m1", { summary: "缓存优化", test_notes: "缓存命中用例通过" }, undefined, undefined, devA.ctx);
 		expect(sub1.details.duplicate).toBe(false);
 
 		const subDup = await h.tools
@@ -354,6 +361,7 @@ describe("OMP extension commands and tools contracts", () => {
 		expect(claimText).toContain("人工已复核");
 		expect(claimText).toContain("[T1]");
 		expect(claimText).toContain(claimed.details.request.source_worktree);
+		expect(claimText).toContain("缓存命中用例通过");
 
 		// 6. Execute local merge -> fail verify -> verify merge_finalize_verify outputs devOmpPid and todoSyncWarning
 		const execRes = await h.tools

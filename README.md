@@ -34,7 +34,7 @@
 
   * 默认拦截 `*security*`、`*secrets*`、`*auth*`、`*safety*`、`*interlock*` 等高风险路径变更，强制挂起由人工确认放行（支持普通放行重审或 `--direct` 直通 `APPROVED`）；
 
-  * 本地试合入前记录 `pre_merge_main_sha`，门禁构建失败时自动执行 `git reset --keep` 干净回滚主树；通过后止步于本地 `MERGED` 状态，绝不自动执行 `git push`。
+  * 本地试合入前记录 `pre_merge_main_sha`，归档通过时要求当前 HEAD 仍为该笔合入提交；门禁构建失败时仅在能安全回退时执行 `git reset --keep`；通过后止步于本地 `MERGED` 状态，绝不自动执行 `git push`。
 
 * **原生精确范围差异审查块 (`omp-merge.diff`) + 可选外部差异审查扩展 (`~/.omp/omp-merge.json`)**：
 
@@ -182,7 +182,7 @@ echo 'export { default } from "<path-to-tern-omp-merge>/omp-extension/index.ts";
    * **主分支自然语言布置**：直接在主分支 OMP 中交代多个任务，Agent 自动调用 `todo_create_and_assign` 批量写入 `TODO.md` 并派发唤醒对应开发分支（唤醒指令固定要求先同步最新 `main`、严禁修改 `TODO.md`、完成后调用 `merge_submit`）。
 
 3. **并行工作树开发与提单**
-   * 子分支完成编码自测并执行 `git commit` 后，输入 `/merge-ready 完成模块改造与自测` 或由 Agent 调用 `merge_submit`。
+   * 子分支完成编码自测并执行 `git commit` 后，输入 `/merge-ready 完成模块改造与自测` 或由 Agent 调用 `merge_submit`。传递自测说明请用 `--test-notes`；JSON 仅接受 `summary` 和可选的 `test_notes`，未知字段会在入队前报错。
    * 队列锁定当前精确 `HEAD SHA`，自动在 SQLite 中绑定该分支活跃的 `todo_task_id`（不触碰 `TODO.md`），并执行三方冲突与敏感路径预检。
 
 4. **主分支串行认领、审校与门禁合入**

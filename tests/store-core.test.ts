@@ -16,6 +16,7 @@ import {
 	initQueue,
 	issueReworkOrder,
 	openDb,
+	pollWakeAndPendingWork,
 	reconcileStaleLocks,
 	recordVerdict,
 	resolveRepoPaths,
@@ -162,6 +163,43 @@ describe("store.ts Schema v2 and full merge lifecycle", () => {
 		} finally {
 			again.close();
 		}
+	});
+
+	test("status and idle polls see a live review while another connection is writing", () => {
+		const { paths } = initQueue(mainDir);
+		commitFile(devADir, "review.txt", "one\n", "one");
+		const req = submitMergeRequest(devADir, "one", "").request;
+		claimNextRequest(mainDir);
+		const writer = openDb(paths.dbPath);
+		try {
+			writer.exec("BEGIN IMMEDIATE");
+			writer.query("UPDATE merge_requests SET status = 'APPROVED' WHERE id = ?").run(req.id);
+			expect(getQueueSummary(mainDir).requests[0]?.status).toBe("REVIEWING");
+			expect(pollWakeAndPendingWork(mainDir).shouldWake).toBe(false);
+			expect(pollWakeAndPendingWork(devADir).shouldWake).toBe(false);
+		} finally {
+			writer.exec("ROLLBACK");
+			writer.close();
+		}
+	});
+
+	test("direct approval cannot displace an active review or verify an unrelated HEAD", () => {
+		initQueue(mainDir, "echo verify");
+		commitFile(devADir, "one.txt", "one\n", "one");
+		const first = submitMergeRequest(devADir, "one", "").request;
+		claimNextRequest(mainDir);
+		commitFile(devBDir, "two.txt", "two\n", "two");
+		const second = submitMergeRequest(devBDir, "two", "").request;
+		humanGateOverride(mainDir, second.id, "approve", "reviewed", true);
+		expect(() => executeLocalMerge(mainDir, second.id)).toThrow(/正在审校/);
+		recordVerdict(mainDir, first.id, "approved", "ok");
+		const merged = executeLocalMerge(mainDir, first.id).request;
+		expect(() => executeLocalMerge(mainDir, second.id)).toThrow(/正在审校/);
+		commitFile(mainDir, "other.txt", "other\n", "other");
+		expect(() => finalizeVerification(mainDir, first.id, true, "ok")).toThrow(/HEAD/);
+		const current = getQueueSummary(mainDir).requests.find(r => r.id === first.id)!;
+		expect(current.status).toBe("VERIFYING");
+		expect(current.merged_sha).toBe(merged.merged_sha);
 	});
 
 	test("full merge lifecycle including verify failure rollback and retry merge", () => {

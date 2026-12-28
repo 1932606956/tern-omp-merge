@@ -817,9 +817,7 @@ def cmd_todo_status(cwd: str) -> dict[str, Any]:
 
     conn = mq.open_db(paths["db_path"], create=False)
     try:
-        conn.execute("BEGIN IMMEDIATE")
         mq.reconcile_stale_locks(conn)
-        conn.execute("COMMIT")
         meta = mq.get_meta(conn)
         peers = evaluate_worktree_eligibility(conn, paths["toplevel"], meta, wts)
         block = build_todo_status_block(conn, paths, meta, wts, peers)

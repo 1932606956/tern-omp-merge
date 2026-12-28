@@ -61,6 +61,11 @@ ACTIVE_STATUSES = (
     "VERIFYING",
 )
 TERMINAL_STATUSES = ("MERGED", "SUPERSEDED", "REJECTED")
+BUSY_SQL = "SELECT id, status FROM merge_requests WHERE status IN ('REVIEWING','MERGING','VERIFYING') LIMIT 1"
+NEXT_SQL = (
+    "SELECT * FROM merge_requests WHERE status IN ('APPROVED', 'QUEUED') "
+    "ORDER BY CASE WHEN status = 'APPROVED' THEN 0 ELSE 1 END, created_at ASC, id ASC LIMIT 1"
+)
 
 
 def _norm_rel_path(p: str) -> str:
@@ -197,11 +202,20 @@ def list_git_worktrees(cwd: str) -> list[dict[str, Any]]:
     return [w for w in items if not w.get("bare")]
 
 
-def current_branch_and_head(cwd: str) -> tuple[str, str, bool]:
+def _branch_head(cwd: str) -> tuple[str, str]:
     br_res = run_git(cwd, ["symbolic-ref", "--quiet", "--short", "HEAD"])
     branch = br_res.stdout.strip() if br_res.returncode == 0 else "(detached)"
     hd_res = run_git(cwd, ["rev-parse", "--verify", "HEAD"])
-    head_sha = hd_res.stdout.strip() if hd_res.returncode == 0 else ""
+    return branch, hd_res.stdout.strip() if hd_res.returncode == 0 else ""
+
+
+def _assert_unchanged_main(cwd: str, branch: str, head_sha: str) -> None:
+    if not head_sha or _branch_head(cwd) != (branch, head_sha):
+        raise RuntimeError("预检期间主分支或 HEAD 已变化，请重新核对。")
+
+
+def current_branch_and_head(cwd: str) -> tuple[str, str, bool]:
+    branch, head_sha = _branch_head(cwd)
     st_res = run_git(cwd, ["status", "--porcelain", "--untracked-files=no"])
     dirty = bool(st_res.stdout.strip()) if st_res.returncode == 0 else False
     return branch, head_sha, dirty
@@ -701,16 +715,19 @@ def open_db(db_path: str, create: bool = False) -> sqlite3.Connection:
     if not create and not os.path.isfile(db_path):
         raise FileNotFoundError(db_path)
     os.makedirs(os.path.dirname(db_path), exist_ok=True)
-    conn = sqlite3.connect(db_path, timeout=5.0, isolation_level=None)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode = WAL;")
-    conn.execute("PRAGMA synchronous = NORMAL;")
-    conn.execute("PRAGMA busy_timeout = 3000;")
-    conn.execute("PRAGMA foreign_keys = ON;")
-    if create:
-        conn.executescript(SCHEMA_SQL)
-    ensure_schema_migrations(conn)
-    return conn
+    conn = sqlite3.connect(db_path, timeout=3.0, isolation_level=None)
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode = WAL;")
+        conn.execute("PRAGMA synchronous = NORMAL;")
+        conn.execute("PRAGMA foreign_keys = ON;")
+        if create:
+            conn.executescript(SCHEMA_SQL)
+        ensure_schema_migrations(conn)
+        return conn
+    except sqlite3.Error:
+        conn.close()
+        raise
 
 
 def get_meta(conn: sqlite3.Connection) -> dict[str, Any]:
@@ -901,6 +918,11 @@ def reconcile_stale_locks(conn: sqlite3.Connection) -> int:
 
         if not stale_reason:
             continue
+        # Recheck the lease after acquiring the writer; normal status polls stay read-only.
+        if not conn.in_transaction:
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                return reconcile_stale_locks(conn)
 
         old_status = r["status"]
         if old_status == "REVIEWING":
@@ -1079,10 +1101,7 @@ def cmd_status(args: argparse.Namespace) -> dict[str, Any]:
 
     conn = open_db(paths["db_path"], create=False)
     try:
-        conn.execute("BEGIN IMMEDIATE")
         reconcile_stale_locks(conn)
-        conn.execute("COMMIT")
-
         meta = get_meta(conn)
         merged_peers = tb.evaluate_worktree_eligibility(conn, paths["toplevel"], meta, worktrees)
 
@@ -1415,17 +1434,28 @@ def cmd_claim(args: argparse.Namespace) -> dict[str, Any]:
     paths = resolve_repo_paths(args.cwd)
     conn = open_db(paths["db_path"], create=False)
     try:
-        conn.execute("BEGIN IMMEDIATE")
-        reconcile_stale_locks(conn)
         meta = get_meta(conn)
-        assert_main_branch(paths["toplevel"], meta, "认领单据")
+        top = paths["toplevel"]
+        branch, main_head, _ = assert_main_branch(top, meta, "认领单据")
+        reconcile_stale_locks(conn)
+        # Run Git on pinned SHAs, without blocking submissions, heartbeats or status reads.
+        candidate = None
+        if (args.force or not meta["paused"]) and not conn.execute(BUSY_SQL).fetchone():
+            candidate = conn.execute(NEXT_SQL).fetchone()
+        if candidate:
+            conflict_status, conflicted_files = check_merge_conflict(top, main_head, candidate["head_sha"])
+            base_sha, changed_files = compute_changed_files(top, main_head, candidate["head_sha"])
+            _assert_unchanged_main(top, branch, main_head)
+
+        conn.execute("BEGIN IMMEDIATE")
+        meta = get_meta(conn)
+        if meta["target_branch"] != branch:
+            raise RuntimeError("目标分支已变化，请重新认领。")
         if meta["paused"] and not args.force:
             conn.execute("COMMIT")
             return {"ok": True, "claimed": False, "reason": "paused", "pause_reason": meta["pause_reason"]}
 
-        busy = conn.execute(
-            "SELECT id, status, source_branch FROM merge_requests WHERE status IN ('REVIEWING','MERGING','VERIFYING') LIMIT 1"
-        ).fetchone()
+        busy = conn.execute(BUSY_SQL).fetchone()
         if busy:
             conn.execute("COMMIT")
             return {
@@ -1436,19 +1466,17 @@ def cmd_claim(args: argparse.Namespace) -> dict[str, Any]:
                 "active_status": busy["status"],
             }
 
-        row = conn.execute(
-            "SELECT * FROM merge_requests WHERE status IN ('APPROVED', 'QUEUED') "
-            "ORDER BY CASE WHEN status = 'APPROVED' THEN 0 ELSE 1 END, created_at ASC, id ASC LIMIT 1"
-        ).fetchone()
+        row = conn.execute(NEXT_SQL).fetchone()
         if not row:
             conn.execute("COMMIT")
             return {"ok": True, "claimed": False, "reason": "empty"}
+        if row != candidate or row["target_branch"] != branch:
+            conn.execute("COMMIT")
+            return {"ok": True, "claimed": False, "reason": "candidate_changed"}
 
         req_id = int(row["id"])
         target_branch = row["target_branch"]
         head_sha = row["head_sha"]
-        conflict_status, conflicted_files = check_merge_conflict(paths["toplevel"], target_branch, head_sha)
-        base_sha, changed_files = compute_changed_files(paths["toplevel"], target_branch, head_sha)
         sensitive_hits = match_sensitive_files(changed_files, meta["blocked_globs"])
         ts = now_ms()
 
@@ -1613,7 +1641,6 @@ def cmd_begin_merge(args: argparse.Namespace) -> dict[str, Any]:
                 f"主工作树 {paths['toplevel']} 存在未提交的跟踪文件修改，拒绝自动合入以保护现场。请先提交或清理后再恢复合入。"
             )
 
-        conn.execute("BEGIN IMMEDIATE")
         row = conn.execute("SELECT * FROM merge_requests WHERE id = ?", (args.id,)).fetchone()
         if not row:
             raise RuntimeError(f"未找到单据 #{args.id}")
@@ -1622,13 +1649,22 @@ def cmd_begin_merge(args: argparse.Namespace) -> dict[str, Any]:
         if row["target_branch"] != branch:
             raise RuntimeError("单据目标分支已变化，请重新提单。")
         _, files = compute_changed_files(paths["toplevel"], main_head_sha, row["head_sha"])
-        assert_board_untouched(files, meta["todo_file"])
+        _assert_unchanged_main(paths["toplevel"], branch, main_head_sha)
 
-        ts = now_ms()
-        conn.execute(
-            "UPDATE merge_requests SET status = 'MERGING', pre_merge_main_sha = ?, claimed_by_pid = ?, updated_at = ? WHERE id = ?",
-            (main_head_sha, args.pid, ts, args.id),
+        conn.execute("BEGIN IMMEDIATE")
+        meta = get_meta(conn)
+        if meta["target_branch"] != branch:
+            raise RuntimeError("目标分支已变化，请重新核对。")
+        if conn.execute(BUSY_SQL).fetchone():
+            raise RuntimeError("已有单据正在审校、合入或验证。")
+        assert_board_untouched(files, meta["todo_file"])
+        changed = conn.execute(
+            "UPDATE merge_requests SET status = 'MERGING', pre_merge_main_sha = ?, claimed_by_pid = ?, updated_at = ? "
+            "WHERE id = ? AND status = 'APPROVED' AND head_sha = ? AND target_branch = ? AND updated_at = ?",
+            (main_head_sha, args.pid, now_ms(), args.id, row["head_sha"], branch, row["updated_at"]),
         )
+        if not changed.rowcount:
+            raise RuntimeError("预检期间放行单据已变化，请重新核对。")
         log_event(conn, args.id, "main", "begin_merge", row["status"], "MERGING", f"基线 {main_head_sha[:7]} <- {row['head_sha'][:7]}")
         conn.execute("COMMIT")
     finally:
@@ -1655,6 +1691,7 @@ def cmd_begin_merge(args: argparse.Namespace) -> dict[str, Any]:
             merge_err = noff_res.stderr.strip() or noff_res.stdout.strip()
             run_git(paths["toplevel"], ["merge", "--abort"], timeout=15.0)
 
+    merged_head = _branch_head(paths["toplevel"])[1] if merge_ok else ""
     conn = open_db(paths["db_path"], create=False)
     try:
         conn.execute("BEGIN IMMEDIATE")
@@ -1674,7 +1711,6 @@ def cmd_begin_merge(args: argparse.Namespace) -> dict[str, Any]:
             conn.execute("COMMIT")
             result: dict[str, Any] = {"ok": False, "error": fb, "request": row_to_request(updated)}
         else:
-            _, merged_head, _ = current_branch_and_head(paths["toplevel"])
             verify_cmd = meta["verify_cmd"].strip()
             if not verify_cmd and args.finalize_if_no_verify:
                 next_st = "MERGED"
@@ -1710,7 +1746,7 @@ def cmd_finish_verify(args: argparse.Namespace) -> dict[str, Any]:
     conn = open_db(paths["db_path"], create=False)
     try:
         meta = get_meta(conn)
-        assert_main_branch(paths["toplevel"], meta, "完成门禁验证")
+        _, cur_head, dirty = assert_main_branch(paths["toplevel"], meta, "完成门禁验证")
         row = conn.execute("SELECT * FROM merge_requests WHERE id = ?", (args.id,)).fetchone()
         if not row:
             raise RuntimeError(f"未找到单据 #{args.id}")
@@ -1726,7 +1762,6 @@ def cmd_finish_verify(args: argparse.Namespace) -> dict[str, Any]:
     if not passed:
         pre_sha = (row["pre_merge_main_sha"] or "").strip()
         expected_merged = (row["merged_sha"] or "").strip()
-        _, cur_head, dirty = current_branch_and_head(paths["toplevel"])
         if pre_sha and not dirty and (not expected_merged or cur_head == expected_merged):
             rb_res = run_git(paths["toplevel"], ["reset", "--keep", pre_sha], timeout=20.0)
             if rb_res.returncode == 0:
@@ -1741,8 +1776,15 @@ def cmd_finish_verify(args: argparse.Namespace) -> dict[str, Any]:
         conn.execute("BEGIN IMMEDIATE")
         ts = now_ms()
         dev_pid: int | None = None
+        active = conn.execute(
+            "SELECT 1 FROM merge_requests WHERE id = ? AND status = ? AND updated_at = ?",
+            (args.id, row["status"], row["updated_at"]),
+        ).fetchone()
+        if not active:
+            raise RuntimeError("单据状态已变化，请人工核对门禁结果。")
         if passed:
-            _, cur_head, _ = current_branch_and_head(paths["toplevel"])
+            if not cur_head or (row["merged_sha"] and cur_head != row["merged_sha"]):
+                raise RuntimeError("主树 HEAD 与合入提交不符，请人工核对门禁结果。")
             conn.execute(
                 "UPDATE merge_requests SET status = 'MERGED', merged_sha = ?, verify_log = ?, claimed_by_pid = NULL, updated_at = ? WHERE id = ?",
                 (cur_head, log_text or "门禁验证通过 (0 errors)", ts, args.id),

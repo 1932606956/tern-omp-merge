@@ -754,16 +754,23 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 		},
 	});
 
+	const submitFields = {
+		summary: z.string().describe("本次提交的核心变更摘要"),
+		test_notes: z.string().optional().describe("开发分支已执行的局部自测与验证说明（JSON 用 test_notes，命令行用 --test-notes）"),
+	};
 	pi.registerTool({
 		name: "merge_submit",
 		label: "Submit Branch to Merge Queue",
 		description:
 			"在并行开发分支工作树完成代码提交后，校验工作区干净、锁定当前 HEAD Commit SHA 并提单至主分支串行审校合入队列（自动唤醒空闲主分支 OMP 实例）。",
-		parameters: z.object({
-			summary: z.string().describe("本次提交的核心变更摘要"),
-			test_notes: z.string().optional().describe("开发分支已执行的局部自测与验证说明"),
-		}),
+		parameters: z.object(submitFields).strict(),
 		async execute(_id, params, _signal, _onUpdate, ctx) {
+			// Direct tool calls can reach execute without schema parsing.
+			for (const key in params) {
+				if (!Object.hasOwn(submitFields, key)) {
+					return toolError("提交合入单据", "包含未知参数", "仅接受 summary 和可选的 test_notes（命令行 --test-notes）。");
+				}
+			}
 			try {
 				const res = submitMergeRequest(ctx.cwd, params.summary, params.test_notes ?? "");
 				const r = res.request;

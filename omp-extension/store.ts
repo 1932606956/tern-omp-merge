@@ -22,6 +22,8 @@ export const DEFAULT_TODO_COLUMN_ALIASES: Record<string, string[]> = {
 	in_review: ["审校中", "待审校", "审核中", "in review", "review"],
 	done: ["已完成", "完成", "done", "completed"],
 };
+const BUSY_SQL = "SELECT id, status FROM merge_requests WHERE status IN ('REVIEWING','MERGING','VERIFYING') LIMIT 1";
+const NEXT_SQL = "SELECT * FROM merge_requests WHERE status IN ('APPROVED','QUEUED') ORDER BY CASE WHEN status='APPROVED' THEN 0 ELSE 1 END, created_at ASC, id ASC LIMIT 1";
 const TERMINAL_STATUSES: ReadonlyArray<MergeStatus> = ["MERGED", "SUPERSEDED", "REJECTED"];
 
 export type MergeStatus =
@@ -261,11 +263,20 @@ export function resolveRepoPaths(cwd: string): RepoPaths | null {
 	};
 }
 
-export function currentBranchAndHead(cwd: string): { branch: string; headSha: string; dirty: boolean } {
+function branchHead(cwd: string): { branch: string; headSha: string } {
 	const br = runGit(cwd, ["symbolic-ref", "--quiet", "--short", "HEAD"]);
 	const branch = br.status === 0 ? br.stdout.trim() : "(detached)";
 	const hd = runGit(cwd, ["rev-parse", "--verify", "HEAD"]);
-	const headSha = hd.status === 0 ? hd.stdout.trim() : "";
+	return { branch, headSha: hd.status === 0 ? hd.stdout.trim() : "" };
+}
+
+function assertUnchangedMain(cwd: string, branch: string, headSha: string): void {
+	const now = branchHead(cwd);
+	if (!headSha || now.branch !== branch || now.headSha !== headSha) throw new Error("预检期间主分支或 HEAD 已变化，请重新核对。");
+}
+
+export function currentBranchAndHead(cwd: string): { branch: string; headSha: string; dirty: boolean } {
+	const { branch, headSha } = branchHead(cwd);
 	const st = runGit(cwd, ["status", "--porcelain", "--untracked-files=no"]);
 	const dirty = st.status === 0 && st.stdout.trim().length > 0;
 	return { branch, headSha, dirty };
@@ -812,15 +823,18 @@ export function openDb(dbPath: string, create = false): Database {
 	}
 	fs.mkdirSync(path.dirname(dbPath), { recursive: true });
 	const db = new Database(dbPath, { create });
-	db.exec("PRAGMA journal_mode = WAL;");
-	db.exec("PRAGMA synchronous = NORMAL;");
-	db.exec("PRAGMA busy_timeout = 3000;");
-	db.exec("PRAGMA foreign_keys = ON;");
-	if (create) {
-		db.exec(SCHEMA_SQL);
+	try {
+		db.exec("PRAGMA busy_timeout = 3000;");
+		db.exec("PRAGMA journal_mode = WAL;");
+		db.exec("PRAGMA synchronous = NORMAL;");
+		db.exec("PRAGMA foreign_keys = ON;");
+		if (create) db.exec(SCHEMA_SQL);
+		ensureSchemaMigrations(db);
+		return db;
+	} catch (err) {
+		db.close();
+		throw err;
 	}
-	ensureSchemaMigrations(db);
-	return db;
 }
 
 export function withImmediateTx<T>(db: Database, fn: () => T): T {
@@ -1114,11 +1128,10 @@ export function tryFlushTodoBoardNonFatal(cwd: string): string | undefined {
 		let shouldFlush = false;
 		const db = openDb(paths.dbPath, false);
 		try {
-			const meta = getMeta(db);
-			const { branch } = currentBranchAndHead(paths.toplevel);
-			if (branch !== meta.target_branch) return undefined;
 			const dirty = db.query("SELECT 1 FROM todo_tasks WHERE board_dirty = 1 LIMIT 1").get();
 			if (!dirty) return undefined;
+			const meta = getMeta(db);
+			if (branchHead(paths.toplevel).branch !== meta.target_branch) return undefined;
 			const todoPath = resolveTodoFilePath(paths.toplevel, meta.todo_file);
 			if (!fs.existsSync(todoPath)) return undefined;
 			shouldFlush = true;
@@ -1163,6 +1176,8 @@ export function reconcileStaleLocks(db: Database): number {
 			}
 		}
 		if (!staleReason) continue;
+		// Readers only acquire a writer for actual recovery. Re-read the lease under that lock.
+		if (!db.inTransaction) return withImmediateTx(db, () => reconcileStaleLocks(db));
 
 		if (r.status === "REVIEWING") {
 			const note = `${staleReason}，自动回退为排队待审`;
@@ -1491,15 +1506,23 @@ export function pollWakeAndPendingWork(cwd: string): PollWakeResult {
 	{
 		const db = openDb(paths.dbPath, false);
 		try {
-			withImmediateTx(db, () => {
-				reconcileStaleLocks(db);
-				meta = getMeta(db);
-				role = branch === meta.target_branch ? "main" : "dev";
-				if (role === "main") {
-					const dirtyRow = db.query("SELECT 1 FROM todo_tasks WHERE board_dirty = 1 LIMIT 1").get();
-					hasDirtyBoard = Boolean(dirtyRow);
+			reconcileStaleLocks(db);
+			meta = getMeta(db);
+			role = branch === meta.target_branch ? "main" : "dev";
+			// Skip the write transaction on idle ticks. Actual consumption still reselects under lock.
+			if (role === "main") {
+				hasDirtyBoard = Boolean(db.query("SELECT 1 FROM todo_tasks WHERE board_dirty = 1 LIMIT 1").get());
+				if (!hasDirtyBoard) {
+					if (meta.paused || db.query(BUSY_SQL).get()) return { shouldWake: false, role, branch };
+					if (!meta.todo_auto_dispatch &&
+						!db.query("SELECT 1 FROM wake_signals WHERE consumed_at IS NULL AND target_role = 'main' LIMIT 1").get() &&
+						!db.query("SELECT 1 FROM merge_requests WHERE status IN ('QUEUED','APPROVED') LIMIT 1").get()) {
+						return { shouldWake: false, role, branch };
+					}
 				}
-			});
+			} else if (!db.query("SELECT 1 FROM wake_signals WHERE consumed_at IS NULL AND target_role = 'dev' AND target_branch = ? LIMIT 1").get(branch)) {
+				return { shouldWake: false, role, branch };
+			}
 		} finally {
 			db.close();
 		}
@@ -1541,9 +1564,7 @@ export function pollWakeAndPendingWork(cwd: string): PollWakeResult {
 				if (meta.paused) {
 					return { shouldWake: false, role, branch, ...(todoSyncWarning ? { todoSyncWarning } : {}) };
 				}
-				const busy = db
-					.query("SELECT id FROM merge_requests WHERE status IN ('REVIEWING','MERGING','VERIFYING') LIMIT 1")
-					.get() as { id: number } | null;
+				const busy = db.query(BUSY_SQL).get();
 				if (busy) {
 					return { shouldWake: false, role, branch, ...(todoSyncWarning ? { todoSyncWarning } : {}) };
 				}
@@ -1909,26 +1930,32 @@ export function claimNextRequest(cwd: string, force = false): {
 	};
 	const db = openDb(paths.dbPath, false);
 	try {
+		const before = getMeta(db);
+		const { branch, headSha } = assertMainBranch(paths.toplevel, before, "认领单据");
+		reconcileStaleLocks(db);
+		// Git can take seconds. Check immutable commits, then reselect the winner under the writer lock.
+		const candidate = (force || !before.paused) && !db.query(BUSY_SQL).get() ? db.query(NEXT_SQL).get() as MergeRequestRecord | null : null;
+		const checked = candidate && {
+			conflict: checkMergeConflict(paths.toplevel, headSha, candidate.head_sha),
+			...computeChangedFiles(paths.toplevel, headSha, candidate.head_sha),
+		};
+		if (checked) assertUnchangedMain(paths.toplevel, branch, headSha);
 		out = withImmediateTx(db, () => {
-			reconcileStaleLocks(db);
 			const meta = getMeta(db);
-			assertMainBranch(paths.toplevel, meta, "认领单据");
+			if (meta.target_branch !== branch) throw new Error("目标分支已变化，请重新认领。");
 			if (meta.paused && !force) return { claimed: false, reason: `队列已暂停 ${meta.pause_reason}`.trim() };
-
-			const busy = db.query("SELECT id, status FROM merge_requests WHERE status IN ('REVIEWING','MERGING','VERIFYING') LIMIT 1").get() as any;
+			const busy = db.query(BUSY_SQL).get() as { id: number; status: string } | null;
 			if (busy) return { claimed: false, reason: `单据 #${busy.id} 正处于 ${busy.status} 阶段` };
-
+			const row = db.query(NEXT_SQL).get() as MergeRequestRecord | null;
+			if (!row) return { claimed: false, reason: "队列为空" };
+			if (!candidate || !checked || row.id !== candidate.id || row.status !== candidate.status ||
+				row.head_sha !== candidate.head_sha || row.updated_at !== candidate.updated_at || row.target_branch !== branch) {
+				return { claimed: false, reason: "预检期间候选单据已变化，请重新认领。" };
+			}
 			const ts = Date.now();
 			db.query("UPDATE wake_signals SET consumed_at = ? WHERE consumed_at IS NULL AND target_role = 'main'").run(ts);
-
-			const row = db
-				.query("SELECT * FROM merge_requests WHERE status IN ('APPROVED','QUEUED') ORDER BY CASE WHEN status='APPROVED' THEN 0 ELSE 1 END, created_at ASC, id ASC LIMIT 1")
-				.get() as any;
-			if (!row) return { claimed: false, reason: "队列为空" };
-
 			const reqId = Number(row.id);
-			const conflict = checkMergeConflict(paths.toplevel, row.target_branch, row.head_sha);
-			const { baseSha, files: changedFiles } = computeChangedFiles(paths.toplevel, row.target_branch, row.head_sha);
+			const { conflict, baseSha, files: changedFiles } = checked;
 			const sensitiveHits = matchSensitiveFiles(changedFiles, meta.blocked_globs);
 
 			if (conflict.status === "conflict") {
@@ -1976,15 +2003,16 @@ export function claimNextRequest(cwd: string, force = false): {
 			syncTodoTaskOnMrChange(db, reqId, newSt, Number(row.round ?? 1));
 			logEvent(db, reqId, "main", "claim", row.status, newSt, `PID ${process.pid} 认领处理`);
 			const claimedRequest = mapRequestRow(db.query("SELECT * FROM merge_requests WHERE id = ?").get(reqId));
-			if (newSt === "REVIEWING") {
-				const plan = buildReviewPlan(paths.toplevel, baseSha, claimedRequest.head_sha, changedFiles);
-				claimedRequest.diff_cmd = plan.cmd;
-				claimedRequest.diff_review = plan;
-			}
 			return { claimed: true, request: claimedRequest, meta };
 		});
 	} finally {
 		db.close();
+	}
+	if (out.claimed && out.request?.status === "REVIEWING") {
+		const req = out.request;
+		const plan = buildReviewPlan(paths.toplevel, req.base_sha, req.head_sha, req.changed_files);
+		req.diff_cmd = plan.cmd;
+		req.diff_review = plan;
 	}
 	const todoSyncWarning = tryFlushTodoBoardNonFatal(paths.toplevel);
 	if (todoSyncWarning) out.todoSyncWarning = todoSyncWarning;
@@ -2123,23 +2151,25 @@ export function executeLocalMerge(cwd: string, requestId: number): {
 			if (dirty) {
 				throw new Error(`主工作树 ${paths.toplevel} 存在未提交修改，拒绝自动合入以保护现场。`);
 			}
-			row = withImmediateTx(db, () => {
-				const r = db.query("SELECT * FROM merge_requests WHERE id = ?").get(requestId) as any;
-				if (!r) throw new Error(`未找到单据 #${requestId}`);
-				if (r.status !== "APPROVED") {
-					throw new Error(`单据 #${requestId} 状态为 ${r.status}，须先通过审校 (APPROVED) 才能合入。`);
-				}
-				if (r.target_branch !== branch) throw new Error("单据目标分支已变化，请重新提单。");
-				const { files } = computeChangedFiles(paths.toplevel, mainHeadSha, r.head_sha);
+			row = db.query("SELECT * FROM merge_requests WHERE id = ?").get(requestId);
+			if (!row) throw new Error(`未找到单据 #${requestId}`);
+			if (row.status !== "APPROVED") {
+				throw new Error(`单据 #${requestId} 状态为 ${row.status}，须先通过审校 (APPROVED) 才能合入。`);
+			}
+			if (row.target_branch !== branch) throw new Error("单据目标分支已变化，请重新提单。");
+			const { files } = computeChangedFiles(paths.toplevel, mainHeadSha, row.head_sha);
+			assertUnchangedMain(paths.toplevel, branch, mainHeadSha);
+			withImmediateTx(db, () => {
+				meta = getMeta(db);
+				if (meta.target_branch !== branch) throw new Error("目标分支已变化，请重新核对。");
+				if (db.query(BUSY_SQL).get()) throw new Error("已有单据正在审校、合入或验证。");
 				assertBoardUntouched(files, meta.todo_file);
-				db.query("UPDATE merge_requests SET status = 'MERGING', pre_merge_main_sha = ?, claimed_by_pid = ?, updated_at = ? WHERE id = ?").run(
-					mainHeadSha,
-					process.pid,
-					Date.now(),
-					requestId,
-				);
-				logEvent(db, requestId, "main", "begin_merge", r.status, "MERGING", `基线 ${mainHeadSha.slice(0, 7)} <- ${String(r.head_sha).slice(0, 7)}`);
-				return r;
+				const changed = db.query(
+					"UPDATE merge_requests SET status = 'MERGING', pre_merge_main_sha = ?, claimed_by_pid = ?, updated_at = ? " +
+					"WHERE id = ? AND status = 'APPROVED' AND head_sha = ? AND target_branch = ? AND updated_at = ?",
+				).run(mainHeadSha, process.pid, Date.now(), requestId, row.head_sha, branch, row.updated_at);
+				if (!changed.changes) throw new Error("预检期间放行单据已变化，请重新核对。");
+				logEvent(db, requestId, "main", "begin_merge", row.status, "MERGING", `基线 ${mainHeadSha.slice(0, 7)} <- ${String(row.head_sha).slice(0, 7)}`);
 			});
 		} finally {
 			db.close();
@@ -2171,6 +2201,7 @@ export function executeLocalMerge(cwd: string, requestId: number): {
 		error?: string;
 		todoSyncWarning?: string;
 	};
+	const mergedHead = mergeOk ? branchHead(paths.toplevel).headSha : "";
 	const db = openDb(paths.dbPath, false);
 	try {
 		out = withImmediateTx(db, () => {
@@ -2192,7 +2223,6 @@ export function executeLocalMerge(cwd: string, requestId: number): {
 				};
 			}
 
-			const { headSha: mergedHead } = currentBranchAndHead(paths.toplevel);
 			const verifyCmd = meta.verify_cmd.trim();
 			if (!verifyCmd) {
 				db.query("UPDATE merge_requests SET status = 'MERGED', merged_sha = ?, verify_log = '未配置门禁命令，已完成本地合入', claimed_by_pid = NULL, updated_at = ? WHERE id = ?").run(
@@ -2230,11 +2260,12 @@ export function finalizeVerification(
 	const paths = resolveRepoPaths(cwd);
 	if (!paths) throw new Error(`目录不是有效的 Git 工作树: ${cwd}`);
 	let row: any;
+	let main: ReturnType<typeof currentBranchAndHead>;
 	{
 		const db = openDb(paths.dbPath, false);
 		try {
 			const meta = getMeta(db);
-			assertMainBranch(paths.toplevel, meta, "完成门禁验证");
+			main = assertMainBranch(paths.toplevel, meta, "完成门禁验证");
 			row = db.query("SELECT * FROM merge_requests WHERE id = ?").get(requestId);
 			if (!row) throw new Error(`未找到单据 #${requestId}`);
 			if (!["VERIFYING", "MERGING"].includes(row.status)) {
@@ -2249,7 +2280,7 @@ export function finalizeVerification(
 	if (!passed) {
 		const preSha = String(row.pre_merge_main_sha ?? "").trim();
 		const expectedMerged = String(row.merged_sha ?? "").trim();
-		const { headSha: curHead, dirty } = currentBranchAndHead(paths.toplevel);
+		const { headSha: curHead, dirty } = main;
 		if (preSha && !dirty && (!expectedMerged || curHead === expectedMerged)) {
 			const rb = runGit(paths.toplevel, ["reset", "--keep", preSha], 20_000);
 			rollbackNote =
@@ -2267,8 +2298,11 @@ export function finalizeVerification(
 		out = withImmediateTx(db, () => {
 			const ts = Date.now();
 			let devPid: number | null = null;
+			const active = db.query("SELECT 1 FROM merge_requests WHERE id = ? AND status = ? AND updated_at = ?").get(requestId, row.status, row.updated_at);
+			if (!active) throw new Error("单据状态已变化，请人工核对门禁结果。");
 			if (passed) {
-				const { headSha: curHead } = currentBranchAndHead(paths.toplevel);
+				const { headSha: curHead } = main;
+				if (!curHead || (row.merged_sha && curHead !== row.merged_sha)) throw new Error("主树 HEAD 与合入提交不符，请人工核对门禁结果。");
 				db.query("UPDATE merge_requests SET status = 'MERGED', merged_sha = ?, verify_log = ?, claimed_by_pid = NULL, updated_at = ? WHERE id = ?").run(
 					curHead,
 					logText.trim() || "门禁验证通过 (0 errors)",
@@ -2332,7 +2366,7 @@ export function getQueueSummary(cwd: string): {
 	}
 	const db = openDb(paths.dbPath, false);
 	try {
-		withImmediateTx(db, () => reconcileStaleLocks(db));
+		reconcileStaleLocks(db);
 		const meta = getMeta(db);
 		const reqRows = db
 			.query(

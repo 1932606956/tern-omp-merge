@@ -580,13 +580,14 @@ class TodoBoardTests(unittest.TestCase):
         run_cli(self.main_wt, "verdict", "--id", str(mr_id), "--verdict", "approved")
         run_cli(self.main_wt, "begin-merge", "--id", str(mr_id))
 
-        # Track TODO.md right before finish-verify so inline flush fails!
+        # Stage the board to block the flush without advancing the commit being verified.
+        merged_head = run_git(self.main_wt, "rev-parse", "HEAD")
         run_git(self.main_wt, "add", "-f", "TODO.md")
-        run_git(self.main_wt, "commit", "-m", "track todo temporarily")
 
         fv = run_cli(self.main_wt, "finish-verify", "--id", str(mr_id), "--passed", "1", "--log", "ok")
         self.assertTrue(fv["ok"])
         self.assertEqual(fv["request"]["status"], "MERGED")
+        self.assertEqual(fv["request"]["merged_sha"], merged_head)
         self.assertIn("todo_sync_warning", fv)
         self.assertTrue(fv["todo_sync_warning"])
 
@@ -600,7 +601,6 @@ class TodoBoardTests(unittest.TestCase):
 
         # Untrack TODO.md and sync -> recovers cleanly and clears board_dirty
         run_git(self.main_wt, "rm", "--cached", "TODO.md")
-        run_git(self.main_wt, "commit", "-m", "untrack todo")
         run_cli(self.main_wt, "todo", "sync")
         self.assertIn(f"- [x] 非致命刷盘测试 [T{t1} @feat/a #MR{mr_id}]", self.todo_path.read_text(encoding="utf-8"))
         conn = sqlite3.connect(self.db_path)
