@@ -668,11 +668,11 @@ local function find_selected_request(state: QueueBlockState): MergeRequestItem?
 	return find_request_by_id(state.snap, state.selected_id)
 end
 
-local function find_selected_todo(state: QueueBlockState): TodoListEntry?
+local function find_selected_todo(state: QueueBlockState, entries: { TodoListEntry }?): TodoListEntry?
 	if state.selected_todo_key == nil then
 		return nil
 	end
-	for _, entry in ordered_todo_entries(state.snap) do
+	for _, entry in (entries or ordered_todo_entries(state.snap)) do
 		if entry.key == state.selected_todo_key then
 			return entry
 		end
@@ -1748,83 +1748,57 @@ local function build_toolbar(state: QueueBlockState): Node
 		then snap.repo_name
 		else repo_short_name(state.cwd)
 	local target_br = if snap and snap.meta then snap.meta.target_branch else "main"
-	local auto_on = if snap and snap.todo then (snap.todo.auto_dispatch == true) else false
-
+	local compact = state.cx.cols < 72
 	local left_items: { Node } = {
 		ui.node("text", {
 			spans = {
 				ui.span(repo_name, "strong"),
-				ui.span("  ->  ", "dim"),
+				ui.span("  →  ", "muted"),
 				ui.span(target_br, "accent mono"),
 			},
-			wrap = "none",
+			truncate = "middle",
 		}),
 	}
-
+	local actions: { Node } = {}
 	if snap and snap.initialized and snap.meta then
-		if snap.meta.paused then
-			table.insert(left_items, ui.badge(t("widget.card_state_paused"), "warning"))
-		else
-			table.insert(left_items, ui.badge(t("widget.card_state_running"), "success"))
-		end
+		local paused = snap.meta.paused
+		local auto_on = snap.todo ~= nil and snap.todo.auto_dispatch == true
+		table.insert(left_items, if paused
+			then ui.badge(t("widget.card_state_paused"), "warning")
+			else ui.badge(t("widget.card_state_running"), "success"))
 		if auto_on then
 			table.insert(left_items, ui.badge(t("queue.badge_auto_on"), "info"))
 		end
-		if snap.meta.verify_cmd ~= "" then
-			table.insert(left_items, ui.badge(snap.meta.verify_cmd, "muted"))
-		end
+		local gate = t("queue.btn_config_verify")
+		local cmd = snap.meta.verify_cmd
+		table.insert(actions, ui.button(if state.cx.cols < 48 then "" else t("queue.btn_todo_add"), {
+			icon = "plus", title = t("queue.btn_todo_add"), size = "sm",
+			busy = state.busy_op, actions = { click = "todo_add" },
+		}))
+		table.insert(actions, ui.button(if auto_on then t("queue.btn_auto_off") else t("queue.btn_auto_on"), {
+			size = "sm", on = auto_on, busy = state.busy_op, actions = { click = "toggle_auto" },
+		}))
+		table.insert(actions, ui.button(if compact then "" else t("queue.btn_todo_sync"), {
+			icon = "list-checks", title = t("queue.btn_todo_sync"), variant = "quiet", size = "sm",
+			busy = state.busy_op, actions = { click = "todo_sync" },
+		}))
+		table.insert(actions, ui.button(if compact then "" else gate, {
+			icon = "sliders", title = gate .. " · " .. (if cmd ~= "" then cmd else t("widget.card_verify_unset")),
+			variant = "quiet", size = "sm", busy = state.busy_op, actions = { click = "config_verify" },
+		}))
+		local pause_label = if paused then t("queue.btn_resume") else t("queue.btn_pause")
+		table.insert(actions, ui.button(if compact then "" else pause_label, {
+			icon = if paused then "play" else "pause", title = pause_label, size = "sm",
+			variant = if paused then "primary" else "quiet", busy = state.busy_op, actions = { click = "toggle_pause" },
+		}))
 	end
-
-	local right_items: { Node } = {}
-	if snap and snap.initialized and snap.meta then
-		table.insert(right_items, ui.button(t("queue.btn_todo_add"), {
-			keys = { "n" },
-			size = "sm",
-			busy = state.busy_op,
-			actions = { click = "todo_add" },
-		}))
-		table.insert(right_items, ui.button(
-			if auto_on then t("queue.btn_auto_off") else t("queue.btn_auto_on"),
-			{
-				keys = { "t" },
-				size = "sm",
-				on = auto_on,
-				variant = if auto_on then "primary" else "default",
-				busy = state.busy_op,
-				actions = { click = "toggle_auto" },
-			}
-		))
-		table.insert(right_items, ui.button(t("queue.btn_todo_sync"), {
-			size = "sm",
-			busy = state.busy_op,
-			actions = { click = "todo_sync" },
-		}))
-		table.insert(right_items, ui.button(t("queue.btn_config_verify"), {
-			size = "sm",
-			busy = state.busy_op,
-			actions = { click = "config_verify" },
-		}))
-		table.insert(right_items, ui.button(
-			if snap.meta.paused then t("queue.btn_resume") else t("queue.btn_pause"),
-			{
-				keys = { "p" },
-				size = "sm",
-				variant = if snap.meta.paused then "primary" else "default",
-				busy = state.busy_op,
-				actions = { click = "toggle_pause" },
-			}
-		))
-	end
-	table.insert(right_items, ui.button(t("queue.btn_refresh"), {
-		keys = { "r" },
-		size = "sm",
-		busy = state.loading,
-		actions = { click = "refresh" },
+	table.insert(actions, ui.button("", {
+		icon = "repeat", title = t("queue.btn_refresh"), variant = "quiet", size = "sm",
+		busy = state.loading, actions = { click = "refresh" },
 	}))
-
-	return ui.node("row", { key = "toolbar", role = "omq-toolbar", gap = "sm", justify = "between" }, {
-		ui.node("row", { key = "tb-left", gap = "sm", align = "center" }, left_items),
-		ui.node("row", { key = "tb-right", gap = "xs", align = "center" }, right_items),
+	return ui.node("row", { key = "toolbar", role = "omq-toolbar", gap = "sm", justify = "between", wrap = true }, {
+		ui.node("row", { key = "tb-left", gap = "sm", wrap = true }, left_items),
+		ui.node("row", { key = "tb-right", gap = "xs", wrap = true }, actions),
 	})
 end
 
@@ -1867,7 +1841,7 @@ local function build_onboarding(state: QueueBlockState): Node
 		ui.card(t("queue.uninit_title"), {
 			ui.text(desc),
 			if #wt_rows > 0 then ui.list(wt_rows) else ui.col({}),
-			ui.node("row", { key = "init-btns", gap = "sm" }, {
+			ui.node("row", { key = "init-btns", gap = "sm", wrap = true }, {
 				ui.button(t("queue.btn_init"), {
 					variant = "primary",
 					busy = state.busy_op,
@@ -1885,13 +1859,12 @@ local function build_onboarding(state: QueueBlockState): Node
 	return ui.node("col", { key = "onboard", role = "omq-onboard", gap = "md", grow = 1 }, body)
 end
 
-local function build_todo_table(state: QueueBlockState, snap: QueueSnapshot): Node
-	local entries = ordered_todo_entries(snap)
+local function build_todo_table(state: QueueBlockState, snap: QueueSnapshot, entries: { TodoListEntry }): Node
 	local cols: { Col } = {
-		{ id = "id", head = t("queue.col_id"), mono = true },
-		{ id = "title", head = t("queue.col_task_title"), grow = 2 },
-		{ id = "link", head = t("queue.col_task_link"), priority = 1 },
-		{ id = "status", head = t("queue.col_status") },
+		{ id = "id", head = t("queue.col_id"), mono = true, priority = 7 },
+		{ id = "title", head = t("queue.col_task_title"), grow = 1, priority = 10 },
+		{ id = "link", head = t("queue.col_task_link"), truncate = "middle" },
+		{ id = "status", head = t("queue.col_status"), priority = 8 },
 	}
 	local rows: { { Cell } | TableRow } = {}
 	for _, entry in entries do
@@ -1952,54 +1925,31 @@ local function build_todo_table(state: QueueBlockState, snap: QueueSnapshot): No
 	return tbl
 end
 
-local function build_left_pane(state: QueueBlockState, snap: QueueSnapshot): Node
+local function build_tabs(state: QueueBlockState, snap: QueueSnapshot, todo_count: number): Node
 	local c = snap.counts
-	local active_cnt = if c then c.active else 0
-	local total_cnt = if c then c.total else 0
-	local todo_cnt = #ordered_todo_entries(snap)
-	local peers_cnt = if c then c.worktrees else 0
-
-	local tab_bar = ui.node("row", { key = "tabs", role = "omq-tabs", gap = "xs" }, {
-		ui.button(t("queue.filter_active", { count = active_cnt }), {
-			keys = { "1" },
-			size = "sm",
-			on = (state.tab == "active"),
-			variant = if state.tab == "active" then "primary" else "default",
-			actions = { click = "tab=active" },
-		}),
-		ui.button(t("queue.filter_all", { count = total_cnt }), {
-			keys = { "2" },
-			size = "sm",
-			on = (state.tab == "all"),
-			variant = if state.tab == "all" then "primary" else "default",
-			actions = { click = "tab=all" },
-		}),
-		ui.button(t("queue.filter_todo", { count = todo_cnt }), {
-			keys = { "3" },
-			size = "sm",
-			on = (state.tab == "todo"),
-			variant = if state.tab == "todo" then "primary" else "default",
-			actions = { click = "tab=todo" },
-		}),
-		ui.button(t("queue.filter_peers", { count = peers_cnt }), {
-			keys = { "4" },
-			size = "sm",
-			on = (state.tab == "peers"),
-			variant = if state.tab == "peers" then "primary" else "default",
-			actions = { click = "tab=peers" },
-		}),
+	return ui.node("tabs", {
+		key = "tabs", role = "omq-tabs", active = state.tab,
+		items = {
+			{ id = "active", label = t("queue.filter_active"), badge = tostring(if c then c.active else 0) },
+			{ id = "all", label = t("queue.filter_all"), badge = tostring(if c then c.total else 0) },
+			{ id = "todo", label = t("queue.filter_todo"), badge = tostring(todo_count) },
+			{ id = "peers", label = t("queue.filter_peers"), badge = tostring(if snap.peers then #snap.peers else 0) },
+		},
 	})
+end
 
+local function build_list(state: QueueBlockState, snap: QueueSnapshot, entries: { TodoListEntry }): Node
+	-- Tern drops the lowest priority first. Keep the row identity even if only one column fits.
 	local content_node: Node
 	if state.tab == "todo" then
-		content_node = build_todo_table(state, snap)
+		content_node = build_todo_table(state, snap, entries)
 	elseif state.tab == "peers" then
 		local cols: { Col } = {
-			{ id = "branch", head = t("queue.col_branch"), grow = 2 },
-			{ id = "role", head = t("queue.col_role"), priority = 1 },
-			{ id = "sha", head = t("queue.col_sha"), mono = true },
-			{ id = "dispatch", head = t("queue.col_dispatchable"), priority = 1 },
-			{ id = "state", head = t("queue.col_status") },
+			{ id = "branch", head = t("queue.col_branch"), grow = 1, truncate = "middle", priority = 10 },
+			{ id = "role", head = t("queue.col_role") },
+			{ id = "sha", head = t("queue.col_sha"), mono = true, priority = 3 },
+			{ id = "dispatch", head = t("queue.col_dispatchable"), priority = 9 },
+			{ id = "state", head = t("queue.col_status"), priority = 8 },
 		}
 		local rows: { { Cell } | TableRow } = {}
 		for _, p in (snap.peers or {}) do
@@ -2019,11 +1969,14 @@ local function build_left_pane(state: QueueBlockState, snap: QueueSnapshot): Nod
 				id = "peer:" .. p.worktree_key,
 				title = p.worktree_path,
 				cells = {
-					{ text = p.branch, icon = "branch", tone = if p.role == "main" then "accent" else "info" },
+					{
+						text = p.branch, title = p.branch .. " · " .. st_txt, icon = "branch",
+						tone = if p.role == "main" then "accent" elseif p.dispatchable then "success" elseif p.online then "info" else "muted",
+					},
 					if p.role == "main" then t("queue.peer_role_main") else t("queue.peer_role_dev"),
 					p.short_sha,
 					disp_cell,
-					{ badge = { text = st_txt, tone = st_tone } },
+					{ badge = { text = if p.online then t("queue.peer_live") else t("queue.peer_inactive"), tone = st_tone, title = st_txt } },
 				},
 			})
 		end
@@ -2036,11 +1989,11 @@ local function build_left_pane(state: QueueBlockState, snap: QueueSnapshot): Nod
 	else
 		local list = filtered_requests(snap, state.tab)
 		local cols: { Col } = {
-			{ id = "id", head = t("queue.col_id"), mono = true },
-			{ id = "branch", head = t("queue.col_branch"), grow = 2 },
-			{ id = "sha", head = t("queue.col_sha"), mono = true },
-			{ id = "round", head = t("queue.col_round"), align = "center", mono = true, priority = 1 },
-			{ id = "status", head = t("queue.col_status") },
+			{ id = "id", head = t("queue.col_id"), mono = true, priority = 10 },
+			{ id = "branch", head = t("queue.col_branch"), grow = 1, truncate = "middle", priority = 9 },
+			{ id = "sha", head = t("queue.col_sha"), mono = true, priority = 4 },
+			{ id = "round", head = t("queue.col_round"), align = "center", mono = true },
+			{ id = "status", head = t("queue.col_status"), priority = 8 },
 			{ id = "updated", head = t("queue.col_updated"), align = "end", priority = 2 },
 		}
 		local rows: { { Cell } | TableRow } = {}
@@ -2054,7 +2007,7 @@ local function build_left_pane(state: QueueBlockState, snap: QueueSnapshot): Nod
 				title = r.summary,
 				cells = {
 					id_cell,
-					{ text = r.source_branch, dot = tone },
+					{ text = r.source_branch, dot = tone, title = r.source_branch },
 					r.short_sha,
 					string.format("R%d/%d", r.round, r.max_rounds),
 					{ badge = { text = status_label(r.status), tone = tone } },
@@ -2070,12 +2023,7 @@ local function build_left_pane(state: QueueBlockState, snap: QueueSnapshot): Nod
 		})
 	end
 
-	return ui.node("col", { key = "left-pane", role = "omq-left-pane", grow = 1 }, {
-		tab_bar,
-		ui.node("scroll", { key = "left-scroll", role = "omq-scroll", grow = 1 }, {
-			content_node,
-		}),
-	})
+	return ui.node("scroll", { key = "list-" .. state.tab, role = "omq-scroll", grow = 1 }, { content_node })
 end
 
 local function build_todo_board_summary(snap: QueueSnapshot): string
@@ -2111,16 +2059,18 @@ local function build_selected_todo_diff_href(state: QueueBlockState): string?
 	return nil
 end
 
-local function build_todo_detail(state: QueueBlockState, snap: QueueSnapshot): Node
-	local entry = find_selected_todo(state)
+local function detail_pane(key: string, head: Node, sections: { Node }): Node
+	-- Keep the actions reachable even if wrapping leaves only a few lines below the divider.
+	return ui.node("scroll", { key = key, role = "omq-detail", grow = 1 }, {
+		head,
+		ui.node("col", { key = "detail-stack", role = "omq-detail-body", gap = "sm" }, sections),
+	})
+end
+
+local function build_todo_detail(state: QueueBlockState, snap: QueueSnapshot, entries: { TodoListEntry }): Node?
+	local entry = find_selected_todo(state, entries)
 	if not entry then
-		return ui.node("col", { key = "right-todo-empty", role = "omq-right-pane", grow = 1 }, {
-			ui.node("empty", {
-				icon = "branch",
-				title = t("queue.todo_head"),
-				text = t("queue.todo_detail_none"),
-			}),
-		})
+		return nil
 	end
 
 	local board_summary = build_todo_board_summary(snap)
@@ -2136,11 +2086,11 @@ local function build_todo_detail(state: QueueBlockState, snap: QueueSnapshot): N
 						ui.span("L" .. tostring(card.line_no) .. "  ", "mono accent"),
 						ui.span(card_title, "strong"),
 					},
-					wrap = "none",
+					wrap = "word",
 				}),
 				ui.badge(todo_status_label("UNTRACKED"), "info"),
 			}),
-			ui.node("row", { key = "tch-acts", gap = "xs", align = "center" }, {
+			ui.node("row", { key = "tch-acts", gap = "xs", wrap = true, align = "center" }, {
 				ui.button(t("queue.btn_todo_assign"), {
 					keys = { "g" },
 					size = "sm",
@@ -2170,17 +2120,12 @@ local function build_todo_detail(state: QueueBlockState, snap: QueueSnapshot): N
 			}))
 		end
 
-		return ui.node("col", { key = "right-todo-card", role = "omq-right-pane", grow = 1 }, {
-			head_bar,
-			ui.node("scroll", { key = "right-scroll", role = "omq-scroll", grow = 1 }, {
-				ui.node("col", { key = "todo-detail-stack", gap = "sm" }, sections),
-			}),
-		})
+		return detail_pane("right-card-" .. tostring(card.line_no), head_bar, sections)
 	end
 
 	local task = entry.task
 	if not task then
-		return ui.node("col", { key = "right-todo-nil", role = "omq-right-pane", grow = 1 }, {})
+		return nil
 	end
 
 	local left_badges: { Node } = {
@@ -2189,7 +2134,7 @@ local function build_todo_detail(state: QueueBlockState, snap: QueueSnapshot): N
 				ui.span("[T" .. tostring(task.id) .. "]  ", "mono accent"),
 				ui.span(task.title, "strong"),
 			},
-			wrap = "none",
+			wrap = "word",
 		}),
 		ui.badge(todo_status_label(task.status), todo_status_tone(task.status)),
 	}
@@ -2238,7 +2183,7 @@ local function build_todo_detail(state: QueueBlockState, snap: QueueSnapshot): N
 
 	local head_bar = ui.node("row", { key = "todo-task-head", role = "omq-detail-head", justify = "between", align = "center" }, {
 		ui.node("row", { key = "tth-left", role = "omq-task-badges", gap = "sm", align = "center" }, left_badges),
-		ui.node("row", { key = "tth-acts", gap = "xs", align = "center" }, acts),
+		ui.node("row", { key = "tth-acts", gap = "xs", wrap = true, align = "center" }, acts),
 	})
 
 	local mr_cell: Spans = "-"
@@ -2288,15 +2233,10 @@ local function build_todo_detail(state: QueueBlockState, snap: QueueSnapshot): N
 		}))
 	end
 
-	return ui.node("col", { key = "right-todo-task", role = "omq-right-pane", grow = 1 }, {
-		head_bar,
-		ui.node("scroll", { key = "right-scroll", role = "omq-scroll", grow = 1 }, {
-			ui.node("col", { key = "todo-detail-stack", gap = "sm" }, sections),
-		}),
-	})
+	return detail_pane("right-task-" .. tostring(task.id), head_bar, sections)
 end
 
-local function build_peer_detail(state: QueueBlockState, snap: QueueSnapshot): Node
+local function build_peer_detail(state: QueueBlockState, snap: QueueSnapshot): Node?
 	local sel_peer: PeerItem? = nil
 	for _, p in (snap.peers or {}) do
 		if p.worktree_key == state.selected_peer_key then
@@ -2305,9 +2245,7 @@ local function build_peer_detail(state: QueueBlockState, snap: QueueSnapshot): N
 		end
 	end
 	if not sel_peer then
-		return ui.node("col", { key = "right-empty", role = "omq-right-pane", grow = 1 }, {
-			ui.node("empty", { icon = "branch", title = t("queue.peers_head"), text = t("queue.detail_none") }),
-		})
+		return nil
 	end
 
 	local peer_acts: { Node } = {
@@ -2338,7 +2276,7 @@ local function build_peer_detail(state: QueueBlockState, snap: QueueSnapshot): N
 				ui.span("  " .. sel_peer.short_sha, "mono muted"),
 			},
 		}),
-		ui.node("row", { key = "peer-acts", gap = "xs" }, peer_acts),
+		ui.node("row", { key = "peer-acts", gap = "xs", wrap = true }, peer_acts),
 	})
 
 	local dispatch_span: Spans
@@ -2354,12 +2292,6 @@ local function build_peer_detail(state: QueueBlockState, snap: QueueSnapshot): N
 	end
 
 	local kv_rows: { { Spans } } = {
-		{ t("queue.kv_source"), ui.span(sel_peer.worktree_path, "mono") },
-		{ t("queue.kv_role"), if sel_peer.role == "main" then t("queue.peer_role_main") else t("queue.peer_role_dev") },
-		{
-			t("queue.kv_worktree_state"),
-			if sel_peer.dirty then ui.span(t("queue.peer_dirty"), "warning") else ui.span(t("queue.peer_clean"), "success"),
-		},
 		{
 			t("queue.kv_omp_instance"),
 			if sel_peer.online
@@ -2367,21 +2299,20 @@ local function build_peer_detail(state: QueueBlockState, snap: QueueSnapshot): N
 				else t("queue.peer_offline"),
 		},
 		{ t("queue.kv_dispatchable"), dispatch_span },
+		{
+			t("queue.kv_worktree_state"),
+			if sel_peer.dirty then ui.span(t("queue.peer_dirty"), "warning") else ui.span(t("queue.peer_clean"), "success"),
+		},
+		{ t("queue.kv_role"), if sel_peer.role == "main" then t("queue.peer_role_main") else t("queue.peer_role_dev") },
+		{ t("queue.kv_source"), ui.span(sel_peer.worktree_path, "mono") },
 	}
 
-	return ui.node("col", { key = "right-peer", role = "omq-right-pane", grow = 1 }, {
-		head_bar,
-		ui.node("scroll", { key = "right-scroll", role = "omq-scroll", grow = 1 }, {
-			ui.col({
-				ui.kv(kv_rows),
-			}),
-		}),
-	})
+	return detail_pane("right-peer", head_bar, { ui.kv(kv_rows) })
 end
 
-local function build_right_pane(state: QueueBlockState, snap: QueueSnapshot): Node
+local function build_detail(state: QueueBlockState, snap: QueueSnapshot, entries: { TodoListEntry }): Node?
 	if state.tab == "todo" then
-		return build_todo_detail(state, snap)
+		return build_todo_detail(state, snap, entries)
 	end
 	if state.tab == "peers" then
 		return build_peer_detail(state, snap)
@@ -2389,13 +2320,7 @@ local function build_right_pane(state: QueueBlockState, snap: QueueSnapshot): No
 
 	local req = find_selected_request(state)
 	if not req then
-		return ui.node("col", { key = "right-empty", role = "omq-right-pane", grow = 1 }, {
-			ui.node("empty", {
-				icon = "branch",
-				title = t("queue.detail_none"),
-				text = t("queue.empty_active"),
-			}),
-		})
+		return nil
 	end
 
 	local action_btns: { Node } = {
@@ -2443,7 +2368,7 @@ local function build_right_pane(state: QueueBlockState, snap: QueueSnapshot): No
 			spans = {
 				ui.span(t("queue.detail_head", { id = req.id, branch = req.source_branch }), "strong"),
 			},
-			wrap = "none",
+			wrap = "word",
 		}),
 		ui.badge(status_label(req.status), status_tone(req.status)),
 	}
@@ -2453,7 +2378,7 @@ local function build_right_pane(state: QueueBlockState, snap: QueueSnapshot): No
 
 	local head_bar = ui.node("row", { key = "detail-head", role = "omq-detail-head", justify = "between", align = "center" }, {
 		ui.node("row", { key = "dh-left", role = "omq-task-badges", gap = "sm", align = "center" }, head_left_nodes),
-		ui.node("row", { key = "dh-acts", gap = "xs", align = "center" }, action_btns),
+		ui.node("row", { key = "dh-acts", gap = "xs", wrap = true, align = "center" }, action_btns),
 	})
 
 	local conflict_span: Span
@@ -2569,39 +2494,34 @@ local function build_right_pane(state: QueueBlockState, snap: QueueSnapshot): No
 		}))
 	end
 
-	return ui.node("col", { key = "right-pane", role = "omq-right-pane", grow = 1 }, {
-		head_bar,
-		ui.node("scroll", { key = "right-scroll", role = "omq-scroll", grow = 1 }, {
-			ui.node("col", { key = "detail-stack", gap = "sm" }, sections),
-		}),
-	})
+	return detail_pane("right-request-" .. tostring(req.id), head_bar, sections)
 end
 
-local function build_dock(): Node
-	local hint = ui.node("row", { key = "dock", justify = "between" }, {
-		ui.node("text", {
-			spans = {
-				ui.span("j/k", "key"), ui.span(" " .. t("queue.hint_nav") .. "  ", "muted"),
-				ui.span("Enter", "key"), ui.span(" " .. t("queue.hint_focus") .. "  ", "muted"),
-				ui.span("d", "key"), ui.span(" " .. t("queue.hint_diff") .. "  ", "muted"),
-				ui.span("a/x", "key"), ui.span(" " .. t("queue.hint_approve") .. "  ", "muted"),
-				ui.span("u", "key"), ui.span(" " .. t("queue.hint_requeue") .. "  ", "muted"),
-				ui.span("n", "key"), ui.span(" " .. t("queue.hint_todo_add") .. "  ", "muted"),
-				ui.span("g", "key"), ui.span(" " .. t("queue.hint_todo_assign") .. "  ", "muted"),
-				ui.span("t", "key"), ui.span(" " .. t("queue.hint_todo_auto") .. "  ", "muted"),
-				ui.span("p", "key"), ui.span(" " .. t("queue.hint_pause") .. "  ", "muted"),
-				ui.span("1-4", "key"), ui.span(" " .. t("queue.hint_tab") .. "  ", "muted"),
-				ui.span("r", "key"), ui.span(" " .. t("queue.hint_refresh") .. "  ", "muted"),
-				ui.span("q", "key"), ui.span(" " .. t("queue.hint_close"), "muted"),
-			},
-			wrap = "none",
-		}),
-		ui.node("text", {
-			spans = { ui.span("SQLite WAL · Zero-Daemon", "dim") },
-			wrap = "none",
-		}),
-	})
-	return ui.node("col", { key = "dock-wrap" }, { hint })
+local function build_dock(state: QueueBlockState): Node
+	local hints: { Node } = {}
+	local function hint(key: string, label: string, priority: number)
+		table.insert(hints, ui.node("seg", {
+			spans = { ui.span(key, "key"), " " .. label }, priority = priority,
+		}))
+	end
+	if state.snap and state.snap.initialized then
+		hint("1-4", t("queue.hint_tab"), 10)
+		hint("j/k", t("queue.hint_nav"), 10)
+		hint("Enter", t("queue.hint_focus"), 7)
+		hint("d", t("queue.hint_diff"), 6)
+		if state.tab == "todo" then
+			hint("g", t("queue.hint_todo_assign"), 8)
+		elseif state.tab ~= "peers" then
+			hint("a/x", t("queue.hint_approve"), 5)
+			hint("u", t("queue.hint_requeue"), 3)
+		end
+		hint("n", t("queue.hint_todo_add"), 4)
+		hint("t", t("queue.hint_todo_auto"), 2)
+		hint("p", t("queue.hint_pause"), 2)
+	end
+	hint("r", t("queue.hint_refresh"), 5)
+	hint("q", t("queue.hint_close"), 9)
+	return ui.col({ ui.node("status", { key = "dock", transparent = true }, hints) })
 end
 
 local function move_selection(state: QueueBlockState, delta: number): boolean
@@ -2856,7 +2776,7 @@ tern.block.define("queue", {
 						text = state.error_msg,
 					}),
 				}),
-				dock = build_dock(),
+				dock = build_dock(state),
 			}
 		end
 
@@ -2866,7 +2786,7 @@ tern.block.define("queue", {
 					build_toolbar(state),
 					ui.progress(nil, t("queue.loading")),
 				}),
-				dock = build_dock(),
+				dock = build_dock(state),
 			}
 		end
 
@@ -2876,28 +2796,37 @@ tern.block.define("queue", {
 					build_toolbar(state),
 					build_onboarding(state),
 				}),
-				dock = build_dock(),
+				dock = build_dock(state),
 			}
 		end
 
-		local split = ui.node("split", {
-			key = "queue-split",
-			variant = "hairline",
-			sizes = state.sizes,
-			min = { "30ch", "38ch" },
-			grow = 1,
-		}, {
-			build_left_pane(state, snap),
-			build_right_pane(state, snap),
-		})
+		local entries = if state.tab == "todo" then ordered_todo_entries(snap) else {}
+		local todo_count = if snap.todo then #(snap.todo.tasks or {}) + #get_untracked_cards(snap.todo) else 0
+		local body = build_list(state, snap, entries)
+		local detail = build_detail(state, snap, entries)
+		if detail then
+			-- The host re-renders on pane resize. Vertical drags must not overwrite the saved wide split.
+			local stacked = state.cx.cols < 108
+			-- Peers have short facts; requests and cards need more space for the description.
+			local list_share = if state.tab == "peers" then 0.55 else 0.40
+			body = ui.node("split", {
+				key = if stacked then "queue-stack" else "queue-split",
+				variant = "hairline",
+				dir = if stacked then "col" else "row",
+				sizes = if stacked then { list_share, 1 - list_share } else state.sizes,
+				min = if stacked then { 0.26, 0.30 } else { "34ch", "38ch" },
+				grow = 1,
+			}, { body, detail })
+		end
 
 		return {
 			main = ui.node("col", { key = "root", role = "omq-root", grow = 1 }, {
 				build_toolbar(state),
 				build_stats_bar(snap),
-				split,
+				build_tabs(state, snap, todo_count),
+				body,
 			}),
-			dock = build_dock(),
+			dock = build_dock(state),
 		}
 	end,
 
@@ -2908,6 +2837,14 @@ tern.block.define("queue", {
 			return
 		end
 
+		if ev.ev == "select" and ev.id == "main.tabs" then
+			local tab = ev.item
+			if tab == "active" or tab == "all" or tab == "todo" or tab == "peers" then
+				state.tab = tab
+				sync_selection(state)
+			end
+			return
+		end
 		if (ev.ev == "select" or ev.ev == "activate") and type(ev.item) == "string" then
 			if string.sub(ev.item, 1, 4) == "req:" then
 				local id_num = tonumber(string.sub(ev.item, 5))
@@ -2994,11 +2931,6 @@ tern.block.define("queue", {
 			if ensure_main_worktree_before_prompt(state, cx) then
 				local cur_cmd = if state.snap and state.snap.meta then state.snap.meta.verify_cmd else ""
 				cx:open(build_prompt_op_href(state, "config_verify", { cwd = state.cwd, current = cur_cmd }), { window = ev.window })
-			end
-		elseif act == "tab" and type(val) == "string" then
-			if val == "active" or val == "all" or val == "todo" or val == "peers" then
-				state.tab = val
-				sync_selection(state)
 			end
 		elseif act == "focus_req" then
 			local req = find_selected_request(state)

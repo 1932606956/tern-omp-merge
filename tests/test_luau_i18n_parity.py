@@ -256,7 +256,7 @@ class TestLuauI18nParity(unittest.TestCase):
                     offenders.append(f"{path.name}:{line_no}: {text!r}")
         self.assertEqual(offenders, [], f"Hardcoded Chinese string literals found:\n" + "\n".join(offenders))
 
-    def test_prompt_op_bridge_and_tabs_and_main_routing_contracts(self) -> None:
+    def test_prompt_op_bridge_and_main_routing_contracts(self) -> None:
         expected_ops = [
             "todo_add",
             "todo_assign",
@@ -274,10 +274,6 @@ class TestLuauI18nParity(unittest.TestCase):
         for kind in ("get_dispatchable_peers", "prompt_result", "focus_cwd", "toggle_pause"):
             self.assertIn(f'"{kind}"', self.host_code, f"host.luau missing message kind '{kind}'")
             self.assertIn(f'"{kind}"', self.window_code, f"window.luau missing message kind '{kind}'")
-
-        # 4 tabs in host.luau
-        for tab_name in ("active", "all", "todo", "peers"):
-            self.assertIn(f'"tab={tab_name}"', self.host_code, f"host.luau missing tab button '{tab_name}'")
 
         # Main worktree resolver
         self.assertIn("resolve_main_worktree_cwd", self.host_code, "host.luau missing resolve_main_worktree_cwd")
