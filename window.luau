@@ -809,8 +809,12 @@ local function team_agent(a: any): any
 	if not a or a.state == "exited" or not a.pid or not a.cwd or a.cwd == "" then return nil end
 	local omp = if type(a.omp_session_file) == "string" then string.match(a.omp_session_file, "([%x%-]+)%.jsonl$") else nil
 	if not omp then
-		local line = if type(a.command) == "string" then string.lower(a.command) else ""
-		if not (string.find(line, "acp", 1, true) and string.find(line, "agy", 1, true)) then return nil end
+		local cmd = if type(a.command) == "string" then string.lower(a.command) else ""
+		local prog = if type(a.program) == "string" then string.lower(a.program) else ""
+		local is_agy = string.find(cmd, "agy", 1, true) ~= nil or string.find(prog, "agy", 1, true) ~= nil
+		-- Tern auto-ACP tabs (e.g. typing `agy` in shell with agents.auto_acp=true) report command=nil;
+		-- let agy_session.py authoritatively verify the live agy.exe + acp-server-*.log identity.
+		if not is_agy and not (cmd == "" and prog == "") then return nil end
 	end
 	return {pane = a.pane, pty = a.pid, cwd = a.cwd, state = a.state, omp = omp}
 end
