@@ -12,6 +12,47 @@ local t = tern.i18n.t
 -- Types
 -- ==========================================================================
 
+type SensitiveRule = {
+	pattern: string,
+	name: string,
+	description: string,
+	source: string, -- "default" | "custom" | "imported"
+}
+
+type SensitiveMatchItem = {
+	file: string,
+	rules: { string },
+	rule_details: { SensitiveRule }?,
+}
+
+type JudgeThresholds = {
+	review_pct: number,
+	tests_pct: number,
+	sensitive_pct: number,
+}
+
+type ReviewDetailSnapshot = {
+	decision_source: string?,
+	judge_model: string?,
+	judge_policy: string?,
+	thresholds: { review_pct: number?, tests_pct: number?, sensitive_pct: number? }?,
+	scores: { review: number?, tests: number?, sensitive: number? }?,
+	passed: { review: boolean?, tests: boolean?, sensitive: boolean? }?,
+	sensitive_applicable: boolean?,
+	sensitive_hits: { string }?,
+	sensitive_matches: { SensitiveMatchItem }?,
+	risk_route: string?,
+	verdict: string?,
+	outcome: string?,
+	reason: string?,
+	suggested_evidence: string?,
+	round: number?,
+	max_rounds: number?,
+	remaining_rounds: number?,
+	human_override: boolean?,
+	reviewed_at: number?,
+}
+
 type QueueMeta = {
 	paused: boolean,
 	pause_reason: string,
@@ -20,10 +61,19 @@ type QueueMeta = {
 	member_agent: string,
 	member_fast: string?,
 	judge_model: string,
+	judge_policy: string?,
+	judge_review_pct: number?,
+	judge_tests_pct: number?,
+	judge_sensitive_pct: number?,
+	effective_judge_thresholds: JudgeThresholds?,
+	config_version: number?,
 	todo_auto_dispatch: boolean,
 	todo_cooldown_sec: number,
+	todo_file: string?,
+	stale_lock_ttl_sec: number?,
 	max_rounds: number,
 	blocked_globs: { string },
+	sensitive_rules: { SensitiveRule }?,
 	merge_strategy: string,
 }
 
@@ -81,6 +131,8 @@ type MergeRequestItem = MergeRequestRef & {
 	test_notes: string,
 	changed_files: { string },
 	sensitive_hits: { string },
+	sensitive_matches: { SensitiveMatchItem }?,
+	review_detail: ReviewDetailSnapshot?,
 	conflict_status: string,
 	review_feedback: string,
 	verify_log: string,
@@ -198,8 +250,62 @@ type QueueSnapshot = {
 	peers: { PeerItem }?,
 	requests: { MergeRequestItem }?,
 	events: { AuditEventItem }?,
+	config_events: { AuditEventItem }?,
+	default_blocked_globs: { string }?,
 	todo: TodoSnapshot?,
 	error: string?,
+}
+
+type AutoDraft = {
+	judge_policy: string,
+	judge_review_pct: number,
+	judge_tests_pct: number,
+	judge_sensitive_pct: number,
+	sensitive_rules: { SensitiveRule },
+	target_branch: string,
+	verify_cmd: string,
+	max_rounds: number,
+	merge_strategy: string,
+	todo_auto_dispatch: boolean,
+	todo_cooldown_sec: number,
+	member_agent: string,
+	member_fast: string,
+	base_version: number,
+}
+
+type AutoBatchPreview = {
+	added: number,
+	duplicate: number,
+	modified: number,
+	removed: number,
+	invalid: number,
+	incoming: { SensitiveRule },
+	conflicts: { string },
+	conflict_resolution: string, -- "keep" | "incoming"
+}
+
+type AutoPendingConfirm = {
+	kind: string, -- "save" | "reset" | "import"
+	patch_json: string?,
+	import_json: string?,
+	import_mode: string?,
+	accept_verify_cmd: boolean?,
+	verify_cmd_pending: string?,
+	suggested_judge_model: string?,
+	conflicts: { string }?,
+	conflict_resolution: string?,
+	diff_lines: { string },
+	weakening_reasons: { string },
+	diagnostics: { string },
+	expected_version: number,
+}
+
+type SensitiveTestResult = {
+	query: string,
+	mode: string, -- "saved" | "draft"
+	hits: { string },
+	matches: { SensitiveMatchItem },
+	threshold_pct: number,
 }
 
 type MemberChoice = { pane: string, session: string, title: string }
@@ -223,6 +329,19 @@ type QueueBlockState = {
 	member_picker: MemberPicker?,
 	more_peer_key: string?,
 	automation: boolean?,
+	auto_section: string?,
+	auto_draft: AutoDraft?,
+	auto_show_diff: boolean?,
+	auto_sens_search: string?,
+	auto_sens_source: string?,
+	auto_sens_expanded: string?,
+	auto_batch_preview: AutoBatchPreview?,
+	auto_pending_confirm: AutoPendingConfirm?,
+	auto_sensitive_test: SensitiveTestResult?,
+	auto_test_use_draft: boolean?,
+	auto_export_json: string?,
+	auto_export_version: number?,
+	auto_export_loading: boolean?,
 	judge_candidate: string?,
 	bind_progress: string?,
 	bind_report: string?,
@@ -388,6 +507,7 @@ end
 
 local function build_prompt_op_href(state: QueueBlockState, op: string, params: { [string]: string }): string
 	params.common_dir = if state.snap then state.snap.common_dir or "" else ""
+	params.pane = tostring(state.cx.pane)
 	local parts: { string } = { "op=" .. url_encode(op) }
 	for k, v in params do
 		if v ~= "" then
@@ -877,15 +997,24 @@ local function team_call(data: any, done: (any) -> ())
 	if not ok then complete({ id = id, ok = false, error = tostring(reason) }) end
 end
 
-local function run_cli(cwd: string, cli_args: { string }, cb: (ok: boolean, data: any, err: string?) -> ())
+local function run_cli_stdin(
+	cwd: string,
+	cli_args: { string },
+	stdin_text: string?,
+	cb: (ok: boolean, data: any, err: string?) -> ()
+)
 	local py = resolve_python_exe()
 	local argv: { string } = { py, "-B", "-E", cli_script_path(), "--cwd=" .. cwd, "--json" }
 	for _, a in cli_args do
 		table.insert(argv, a)
 	end
 	local run_cwd = if tern.fs.exists(cwd) then cwd else tern.plugin.dir
+	local opts: { [string]: any } = { cwd = run_cwd, timeout_ms = 12000 }
+	if stdin_text ~= nil then
+		opts.stdin = stdin_text
+	end
 	local ok_spawn, spawn_err = pcall(function()
-		tern.process.run(argv, { cwd = run_cwd, timeout_ms = 12000 }, function(res: ProcessResult)
+		tern.process.run(argv, opts, function(res: ProcessResult)
 			local out = string.gsub(res.stdout or "", "^%s+", "")
 			if out == "" then
 				cb(false, nil, if res.stderr and res.stderr ~= "" then res.stderr else ("exit " .. tostring(res.status)))
@@ -908,13 +1037,30 @@ local function run_cli(cwd: string, cli_args: { string }, cb: (ok: boolean, data
 	end
 end
 
-local function run_write_cli(snap: QueueSnapshot?, cwd: string, args: { string }, cb: (boolean, any, string?) -> ())
+local function run_cli(cwd: string, cli_args: { string }, cb: (ok: boolean, data: any, err: string?) -> ())
+	run_cli_stdin(cwd, cli_args, nil, cb)
+end
+
+local function run_write_cli_stdin(
+	snap: QueueSnapshot?,
+	cwd: string,
+	args: { string },
+	stdin_text: string?,
+	cb: (boolean, any, string?) -> ()
+)
 	if not snap or not snap.common_dir or snap.common_dir == "" then
 		cb(false, nil, t("queue.toast_no_main_worktree"))
 		return
 	end
-	table.insert(args, 1, "--expected-common-dir=" .. snap.common_dir)
-	run_cli(cwd, args, cb)
+	local full_args: { string } = { "--expected-common-dir=" .. snap.common_dir }
+	for _, a in args do
+		table.insert(full_args, a)
+	end
+	run_cli_stdin(cwd, full_args, stdin_text, cb)
+end
+
+local function run_write_cli(snap: QueueSnapshot?, cwd: string, args: { string }, cb: (boolean, any, string?) -> ())
+	run_write_cli_stdin(snap, cwd, args, nil, cb)
 end
 
 local function is_non_git_response(data: any, err: string?): boolean
@@ -1008,6 +1154,17 @@ local function broadcast_snapshot(cwd: string, snap: QueueSnapshot)
 			if bstate.automation and bstate.snap and (bstate.snap.common_dir ~= snap.common_dir or not snap.meta or not bstate.snap.meta
 				or bstate.snap.meta.judge_model ~= snap.meta.judge_model) then
 				bstate.judge_candidate = nil
+			end
+			if bstate.snap and bstate.snap.common_dir ~= snap.common_dir then
+				bstate.auto_draft = nil
+				bstate.auto_pending_confirm = nil
+				bstate.auto_batch_preview = nil
+				bstate.auto_sensitive_test = nil
+				bstate.auto_export_json = nil
+				bstate.auto_export_version = nil
+			elseif bstate.auto_export_version ~= nil and snap.meta and snap.meta.config_version ~= bstate.auto_export_version then
+				bstate.auto_export_json = nil
+				bstate.auto_export_version = nil
 			end
 			bstate.snap = snap
 			bstate.board = project_todo(snap.todo)
@@ -1562,6 +1719,1026 @@ local function collect_dispatchable_peers(snap: QueueSnapshot?): ({ { [string]: 
 	return out, table.concat(reasons, "; ")
 end
 
+-- ==========================================================================
+-- Automation Settings & Config Center Helpers
+-- ==========================================================================
+
+local FALLBACK_DEFAULT_GLOBS: { string } = {
+	"*security*",
+	"*secrets*",
+	"*auth*",
+	"*safety*",
+	"*interlock*",
+}
+
+local function trim_str(s: string): string
+	return (string.match(s, "^%s*(.-)%s*$") or "")
+end
+
+local function normalize_glob_pattern(raw: string): string
+	local s = trim_str(raw)
+	s = string.gsub(s, "\\", "/")
+	while string.sub(s, 1, 2) == "./" do
+		s = string.sub(s, 3)
+	end
+	while string.sub(s, 1, 1) == "/" do
+		s = string.sub(s, 2)
+	end
+	return s
+end
+
+local function is_valid_glob_pattern(pat: string): boolean
+	if pat == "" or #pat > 256 then
+		return false
+	end
+	if string.find(pat, "[%c]") ~= nil then
+		return false
+	end
+	local depth = 0
+	for i = 1, #pat do
+		local ch = string.sub(pat, i, i)
+		if ch == "[" then
+			depth += 1
+		elseif ch == "]" then
+			depth -= 1
+			if depth < 0 then
+				return false
+			end
+		end
+	end
+	return depth == 0
+end
+
+local function is_overly_broad_glob(pat: string): boolean
+	local p = string.lower(normalize_glob_pattern(pat))
+	return p == "*" or p == "**" or p == "*.*" or p == "**/*" or p == "*/**" or p == "?"
+end
+
+local function default_globs_for_snap(snap: QueueSnapshot?): { string }
+	if snap and type(snap.default_blocked_globs) == "table" and #snap.default_blocked_globs > 0 then
+		return snap.default_blocked_globs
+	end
+	return FALLBACK_DEFAULT_GLOBS
+end
+
+local function is_default_glob(pat: string, defaults: { string }): boolean
+	local low = string.lower(normalize_glob_pattern(pat))
+	for _, d in defaults do
+		if string.lower(normalize_glob_pattern(d)) == low then
+			return true
+		end
+	end
+	return false
+end
+
+local function extract_sensitive_rules(meta: QueueMeta, snap: QueueSnapshot?): { SensitiveRule }
+	local defaults = default_globs_for_snap(snap)
+	local out: { SensitiveRule } = {}
+	local seen: { [string]: boolean } = {}
+	if type(meta.sensitive_rules) == "table" and #meta.sensitive_rules > 0 then
+		for _, r in meta.sensitive_rules do
+			if type(r) == "table" and type(r.pattern) == "string" then
+				local pat = normalize_glob_pattern(r.pattern)
+				local key = string.lower(pat)
+				if pat ~= "" and not seen[key] then
+					seen[key] = true
+					local src = tostring(r.source or "")
+					if src ~= "default" and src ~= "custom" and src ~= "imported" then
+						src = if is_default_glob(pat, defaults) then "default" else "custom"
+					end
+					table.insert(out, {
+						pattern = pat,
+						name = trim_str(tostring(r.name or "")),
+						description = trim_str(tostring(r.description or "")),
+						source = src,
+					})
+				end
+			end
+		end
+		return out
+	end
+	for _, g in (meta.blocked_globs or {}) do
+		local pat = normalize_glob_pattern(tostring(g))
+		local key = string.lower(pat)
+		if pat ~= "" and not seen[key] then
+			seen[key] = true
+			table.insert(out, {
+				pattern = pat,
+				name = "",
+				description = "",
+				source = if is_default_glob(pat, defaults) then "default" else "custom",
+			})
+		end
+	end
+	return out
+end
+
+local function clone_sensitive_rules(rules: { SensitiveRule }): { SensitiveRule }
+	local out: { SensitiveRule } = {}
+	for _, r in rules do
+		table.insert(out, {
+			pattern = r.pattern,
+			name = r.name,
+			description = r.description,
+			source = r.source,
+		})
+	end
+	return out
+end
+
+local function rules_to_globs(rules: { SensitiveRule }): { string }
+	local out: { string } = {}
+	for _, r in rules do
+		table.insert(out, r.pattern)
+	end
+	return out
+end
+
+local function parse_rule_spec(raw: string): (string, string, string)
+	local p1, rest1 = string.match(raw, "^([^|]+)|(.*)$")
+	if not p1 then
+		return normalize_glob_pattern(raw), "", ""
+	end
+	local p2, p3 = string.match(rest1 or "", "^([^|]*)|(.*)$")
+	if not p2 then
+		return normalize_glob_pattern(p1), trim_str(rest1 or ""), ""
+	end
+	return normalize_glob_pattern(p1), trim_str(p2), trim_str(p3 or "")
+end
+
+local function is_in_main_worktree(state: QueueBlockState, snap: QueueSnapshot?): boolean
+	if not snap or not snap.meta then
+		return false
+	end
+	local main_cwd = resolve_main_worktree_cwd_from_snap(snap)
+	if not main_cwd then
+		return false
+	end
+	local main_key = norm_key(main_cwd)
+	local cwd_key = norm_key(state.cwd)
+	if cwd_key == "." or cwd_key == "" then
+		if snap.toplevel and snap.toplevel ~= "" then
+			cwd_key = norm_key(snap.toplevel)
+		else
+			return false
+		end
+	end
+	if type(snap.worktrees) == "table" and #snap.worktrees > 0 then
+		local best_len = -1
+		local best_key = ""
+		for _, wt in snap.worktrees do
+			if type(wt.path) == "string" and wt.path ~= "" then
+				local wkey = norm_key(wt.path)
+				if cwd_key == wkey or string.sub(cwd_key, 1, #wkey + 1) == (wkey .. "/") then
+					if #wkey > best_len then
+						best_len = #wkey
+						best_key = wkey
+					end
+				end
+			end
+		end
+		if best_len >= 0 then
+			return best_key == main_key
+		end
+	end
+	return cwd_key == main_key
+end
+
+local function meta_to_draft(meta: QueueMeta, snap: QueueSnapshot?): AutoDraft
+	local pol = if meta.judge_policy == "tiered" then "tiered" else "strict"
+	local rev_pct = if type(meta.judge_review_pct) == "number" then math.floor(meta.judge_review_pct) else 85
+	local test_pct = if type(meta.judge_tests_pct) == "number" then math.floor(meta.judge_tests_pct) else 80
+	local sens_pct = if type(meta.judge_sensitive_pct) == "number" then math.floor(meta.judge_sensitive_pct) else 85
+	local mrounds = if type(meta.max_rounds) == "number" then math.floor(meta.max_rounds) else 3
+	local cd = if type(meta.todo_cooldown_sec) == "number" then math.floor(meta.todo_cooldown_sec) else 20
+	local cver = if type(meta.config_version) == "number" then math.floor(meta.config_version) else 1
+	return {
+		judge_policy = pol,
+		judge_review_pct = math.clamp(rev_pct, 1, 100),
+		judge_tests_pct = math.clamp(test_pct, 1, 100),
+		judge_sensitive_pct = math.clamp(sens_pct, 1, 100),
+		sensitive_rules = extract_sensitive_rules(meta, snap),
+		target_branch = meta.target_branch or "main",
+		verify_cmd = meta.verify_cmd or "",
+		max_rounds = math.clamp(mrounds, 1, 20),
+		merge_strategy = meta.merge_strategy or "ff-first",
+		todo_auto_dispatch = meta.todo_auto_dispatch == true,
+		todo_cooldown_sec = math.max(0, cd),
+		member_agent = if meta.member_agent == "agy" then "agy" else "omp",
+		member_fast = if meta.member_fast == "on" or meta.member_fast == "off" then meta.member_fast else "",
+		base_version = cver,
+	}
+end
+
+local function ensure_auto_draft(state: QueueBlockState, snap: QueueSnapshot, meta: QueueMeta): AutoDraft
+	if state.auto_draft == nil then
+		state.auto_draft = meta_to_draft(meta, snap)
+	end
+	return state.auto_draft :: AutoDraft
+end
+
+local function rules_equal(a: { SensitiveRule }, b: { SensitiveRule }): boolean
+	if #a ~= #b then
+		return false
+	end
+	for i = 1, #a do
+		if a[i].pattern ~= b[i].pattern
+			or a[i].name ~= b[i].name
+			or a[i].description ~= b[i].description
+			or a[i].source ~= b[i].source
+		then
+			return false
+		end
+	end
+	return true
+end
+
+local function compute_draft_patch(meta: QueueMeta, draft: AutoDraft, snap: QueueSnapshot?): ({ [string]: any }, { string })
+	local patch: { [string]: any } = {}
+	local lines: { string } = {}
+	local cur_pol = if meta.judge_policy == "tiered" then "tiered" else "strict"
+	local cur_rev = if type(meta.judge_review_pct) == "number" then math.floor(meta.judge_review_pct) else 85
+	local cur_test = if type(meta.judge_tests_pct) == "number" then math.floor(meta.judge_tests_pct) else 80
+	local cur_sens = if type(meta.judge_sensitive_pct) == "number" then math.floor(meta.judge_sensitive_pct) else 85
+	local cur_rules = extract_sensitive_rules(meta, snap)
+
+	if draft.judge_policy ~= cur_pol then
+		patch.judge_policy = draft.judge_policy
+		table.insert(lines, t("queue.auto_diff_policy", { from = cur_pol, to = draft.judge_policy }))
+	end
+	if draft.judge_policy == "tiered" then
+		if draft.judge_review_pct ~= cur_rev then
+			patch.judge_review_pct = draft.judge_review_pct
+			table.insert(lines, t("queue.auto_diff_thr", {
+				name = t("queue.auto_thr_review"),
+				from = tostring(cur_rev),
+				to = tostring(draft.judge_review_pct),
+			}))
+		end
+		if draft.judge_tests_pct ~= cur_test then
+			patch.judge_tests_pct = draft.judge_tests_pct
+			table.insert(lines, t("queue.auto_diff_thr", {
+				name = t("queue.auto_thr_tests"),
+				from = tostring(cur_test),
+				to = tostring(draft.judge_tests_pct),
+			}))
+		end
+		if draft.judge_sensitive_pct ~= cur_sens then
+			patch.judge_sensitive_pct = draft.judge_sensitive_pct
+			table.insert(lines, t("queue.auto_diff_thr", {
+				name = t("queue.auto_thr_sensitive"),
+				from = tostring(cur_sens),
+				to = tostring(draft.judge_sensitive_pct),
+			}))
+		end
+	end
+	if not rules_equal(cur_rules, draft.sensitive_rules) then
+		patch.sensitive_rules = clone_sensitive_rules(draft.sensitive_rules)
+		patch.blocked_globs = rules_to_globs(draft.sensitive_rules)
+		table.insert(lines, t("queue.auto_diff_globs", {
+			from = tostring(#cur_rules),
+			to = tostring(#draft.sensitive_rules),
+		}))
+	end
+	if draft.target_branch ~= (meta.target_branch or "main") then
+		patch.target_branch = draft.target_branch
+		table.insert(lines, t("queue.auto_diff_field", {
+			name = t("queue.auto_gate_target"),
+			from = meta.target_branch or "main",
+			to = draft.target_branch,
+		}))
+	end
+	if draft.verify_cmd ~= (meta.verify_cmd or "") then
+		patch.verify_cmd = draft.verify_cmd
+		local from_cmd = if meta.verify_cmd ~= "" then meta.verify_cmd else "-"
+		local to_cmd = if draft.verify_cmd ~= "" then draft.verify_cmd else "-"
+		table.insert(lines, t("queue.auto_diff_field", {
+			name = t("queue.auto_gate_verify"),
+			from = from_cmd,
+			to = to_cmd,
+		}))
+	end
+	if draft.max_rounds ~= meta.max_rounds then
+		patch.max_rounds = draft.max_rounds
+		table.insert(lines, t("queue.auto_diff_field", {
+			name = t("queue.auto_gate_rounds"),
+			from = tostring(meta.max_rounds),
+			to = tostring(draft.max_rounds),
+		}))
+	end
+	if draft.merge_strategy ~= meta.merge_strategy then
+		patch.merge_strategy = draft.merge_strategy
+		table.insert(lines, t("queue.auto_diff_field", {
+			name = t("queue.auto_gate_strategy"),
+			from = meta.merge_strategy,
+			to = draft.merge_strategy,
+		}))
+	end
+	if draft.todo_auto_dispatch ~= meta.todo_auto_dispatch then
+		patch.todo_auto_dispatch = draft.todo_auto_dispatch
+		local from_auto = if meta.todo_auto_dispatch then t("queue.todo_auto_enabled") else t("queue.todo_auto_disabled")
+		local to_auto = if draft.todo_auto_dispatch then t("queue.todo_auto_enabled") else t("queue.todo_auto_disabled")
+		table.insert(lines, t("queue.auto_diff_field", {
+			name = t("queue.dispatch"),
+			from = from_auto,
+			to = to_auto,
+		}))
+	end
+	if draft.todo_cooldown_sec ~= meta.todo_cooldown_sec then
+		patch.todo_cooldown_sec = draft.todo_cooldown_sec
+		table.insert(lines, t("queue.auto_diff_field", {
+			name = t("queue.dispatch"),
+			from = tostring(meta.todo_cooldown_sec) .. "s",
+			to = tostring(draft.todo_cooldown_sec) .. "s",
+		}))
+	end
+	if draft.member_agent ~= meta.member_agent then
+		patch.member_agent = draft.member_agent
+		table.insert(lines, t("queue.auto_diff_field", {
+			name = t("queue.member_default"),
+			from = meta.member_agent,
+			to = draft.member_agent,
+		}))
+	end
+	local cur_fast = if meta.member_fast == "on" or meta.member_fast == "off" then meta.member_fast else ""
+	if draft.member_fast ~= cur_fast and (draft.member_fast == "on" or draft.member_fast == "off") then
+		patch.member_fast = draft.member_fast
+		table.insert(lines, t("queue.auto_diff_field", {
+			name = t("queue.member_fast"),
+			from = if cur_fast ~= "" then cur_fast else "-",
+			to = draft.member_fast,
+		}))
+	end
+	return patch, lines
+end
+
+local function split_multi_values(raw: string): { string }
+	local out: { string } = {}
+	local normalized = string.gsub(raw, "\r\n", "\n")
+	normalized = string.gsub(normalized, "\r", "\n")
+	for line in string.gmatch(normalized, "[^\n]+") do
+		if string.find(line, "|", 1, true) ~= nil then
+			local tr = trim_str(line)
+			if tr ~= "" then
+				table.insert(out, tr)
+			end
+		else
+			for tok in string.gmatch(line, "[^,;]+") do
+				local tr = trim_str(tok)
+				if tr ~= "" then
+					table.insert(out, tr)
+				end
+			end
+		end
+	end
+	return out
+end
+
+local function build_batch_preview(existing: { SensitiveRule }, raw: string): AutoBatchPreview
+	local existing_by_key: { [string]: SensitiveRule } = {}
+	for _, r in existing do
+		existing_by_key[string.lower(r.pattern)] = r
+	end
+	local parsed_items: { SensitiveRule } = {}
+	local invalid = 0
+	local trimmed = trim_str(raw)
+	if string.sub(trimmed, 1, 1) == "[" then
+		local ok_j, dec = pcall(tern.json.decode, trimmed)
+		if ok_j and type(dec) == "table" then
+			for _, elem in dec do
+				if type(elem) == "string" then
+					local pat, name, desc = parse_rule_spec(elem)
+					if is_valid_glob_pattern(pat) then
+						table.insert(parsed_items, { pattern = pat, name = name, description = desc, source = "imported" })
+					else
+						invalid += 1
+					end
+				elseif type(elem) == "table" and type(elem.pattern) == "string" then
+					local pat = normalize_glob_pattern(elem.pattern)
+					if is_valid_glob_pattern(pat) then
+						table.insert(parsed_items, {
+							pattern = pat,
+							name = trim_str(tostring(elem.name or "")),
+							description = trim_str(tostring(elem.description or "")),
+							source = "imported",
+						})
+					else
+						invalid += 1
+					end
+				else
+					invalid += 1
+				end
+			end
+		else
+			invalid += 1
+		end
+	else
+		for _, tok in split_multi_values(trimmed) do
+			local pat, name, desc = parse_rule_spec(tok)
+			if is_valid_glob_pattern(pat) then
+				table.insert(parsed_items, { pattern = pat, name = name, description = desc, source = "imported" })
+			else
+				invalid += 1
+			end
+		end
+	end
+
+	local added = 0
+	local duplicate = 0
+	local modified = 0
+	local conflicts: { string } = {}
+	local seen_batch: { [string]: boolean } = {}
+	local incoming: { SensitiveRule } = {}
+	for _, item in parsed_items do
+		local key = string.lower(item.pattern)
+		if seen_batch[key] then
+			duplicate += 1
+		else
+			seen_batch[key] = true
+			local prev = existing_by_key[key]
+			if prev == nil then
+				added += 1
+				table.insert(incoming, item)
+			else
+				local name_conflict = item.name ~= "" and prev.name ~= "" and item.name ~= prev.name
+				local desc_conflict = item.description ~= "" and prev.description ~= "" and item.description ~= prev.description
+				local fills_empty = (item.name ~= "" and prev.name == "") or (item.description ~= "" and prev.description == "")
+				if name_conflict or desc_conflict or fills_empty then
+					modified += 1
+					table.insert(incoming, item)
+					if name_conflict or desc_conflict then
+						table.insert(conflicts, item.pattern)
+					end
+				else
+					duplicate += 1
+				end
+			end
+		end
+	end
+	return {
+		added = added,
+		duplicate = duplicate,
+		modified = modified,
+		removed = 0,
+		invalid = invalid,
+		incoming = incoming,
+		conflicts = conflicts,
+		conflict_resolution = "keep",
+	}
+end
+
+local function apply_batch_preview(draft: AutoDraft, preview: AutoBatchPreview): (number, number)
+	local idx_by_key: { [string]: number } = {}
+	for i, r in draft.sensitive_rules do
+		idx_by_key[string.lower(r.pattern)] = i
+	end
+	local added = 0
+	for _, item in preview.incoming do
+		local key = string.lower(item.pattern)
+		local pos = idx_by_key[key]
+		if pos == nil then
+			table.insert(draft.sensitive_rules, {
+				pattern = item.pattern,
+				name = item.name,
+				description = item.description,
+				source = "imported",
+			})
+			idx_by_key[key] = #draft.sensitive_rules
+			added += 1
+		else
+			local cur = draft.sensitive_rules[pos]
+			if preview.conflict_resolution == "incoming" then
+				if item.name ~= "" then
+					cur.name = item.name
+				end
+				if item.description ~= "" then
+					cur.description = item.description
+				end
+			else
+				if cur.name == "" and item.name ~= "" then
+					cur.name = item.name
+				end
+				if cur.description == "" and item.description ~= "" then
+					cur.description = item.description
+				end
+			end
+		end
+	end
+	return added, #draft.sensitive_rules
+end
+
+local function pretty_json(val: any, depth: number?): string
+	local d = depth or 0
+	local tv = type(val)
+	if tv ~= "table" then
+		return tern.json.encode(val)
+	end
+	local is_arr = true
+	local count = 0
+	for k, _ in val do
+		count += 1
+		if type(k) ~= "number" or k < 1 or k ~= math.floor(k) then
+			is_arr = false
+			break
+		end
+	end
+	if count == 0 then
+		return if is_arr then "[]" else "{}"
+	end
+	if is_arr and count ~= #val then
+		is_arr = false
+	end
+	local pad = string.rep("  ", d + 1)
+	local close_pad = string.rep("  ", d)
+	local parts: { string } = {}
+	if is_arr then
+		for i = 1, #val do
+			table.insert(parts, pad .. pretty_json(val[i], d + 1))
+		end
+		return "[\n" .. table.concat(parts, ",\n") .. "\n" .. close_pad .. "]"
+	end
+	local keys: { string } = {}
+	for k, _ in val do
+		table.insert(keys, tostring(k))
+	end
+	table.sort(keys)
+	for _, k in keys do
+		table.insert(parts, pad .. tern.json.encode(k) .. ": " .. pretty_json(val[k], d + 1))
+	end
+	return "{\n" .. table.concat(parts, ",\n") .. "\n" .. close_pad .. "}"
+end
+
+local function extract_string_list(v: any): { string }
+	local out: { string } = {}
+	if type(v) ~= "table" then
+		return out
+	end
+	for _, item in v do
+		if type(item) == "string" and item ~= "" then
+			table.insert(out, item)
+		elseif type(item) == "table" then
+			local txt = tostring(item.message or item.reason or item.pattern or item.field or "")
+			if txt ~= "" then
+				table.insert(out, txt)
+			end
+		end
+	end
+	return out
+end
+
+local function extract_diff_lines(data: any, fallback: { string }): { string }
+	if type(data) == "table" and type(data.diff) == "table" then
+		local out: { string } = {}
+		local is_arr = (#data.diff > 0)
+		if is_arr then
+			for _, item in data.diff do
+				if type(item) == "string" then
+					table.insert(out, item)
+				elseif type(item) == "table" and item.field ~= nil then
+					table.insert(out, tostring(item.field) .. ": " .. tern.json.encode(item.before) .. " -> " .. tern.json.encode(item.after))
+				end
+			end
+		else
+			local keys: { string } = {}
+			for k, _ in data.diff do
+				table.insert(keys, tostring(k))
+			end
+			table.sort(keys)
+			for _, k in keys do
+				local entry = data.diff[k]
+				if type(entry) == "table" and (entry.before ~= nil or entry.after ~= nil) then
+					table.insert(out, k .. ": " .. tern.json.encode(entry.before) .. " -> " .. tern.json.encode(entry.after))
+				else
+					table.insert(out, k .. ": " .. tern.json.encode(entry))
+				end
+			end
+		end
+		if #out > 0 then
+			return out
+		end
+	end
+	return fallback
+end
+
+local function find_auto_block_state(pane: number?, common_dir: string?): QueueBlockState?
+	if pane ~= nil and running_blocks[pane] ~= nil then
+		return running_blocks[pane]
+	end
+	for _, bstate in running_blocks do
+		if bstate.automation and bstate.snap and (not common_dir or bstate.snap.common_dir == common_dir) then
+			return bstate
+		end
+	end
+	return nil
+end
+
+local function fetch_config_export(state: QueueBlockState)
+	if state.auto_export_loading or not state.snap or not state.snap.initialized then
+		return
+	end
+	state.auto_export_loading = true
+	safe_render_block(state)
+	run_cli(state.cwd, { "config-export" }, function(ok, data, err)
+		state.auto_export_loading = false
+		if running_blocks[state.cx.pane] ~= state then
+			return
+		end
+		if not ok or type(data) ~= "table" then
+			state.cx:toast("error", t("queue.toast_op_failed"), err or "config-export failed")
+			safe_render_block(state)
+			return
+		end
+		local payload: any = data
+		if type(data.export) == "table" then
+			payload = data.export
+		elseif type(data.portable) == "table" then
+			payload = data.portable
+		elseif data.schema ~= nil and data.ok == true then
+			local cleaned: { [string]: any } = {}
+			for k, v in data do
+				if k ~= "ok" then
+					cleaned[k] = v
+				end
+			end
+			payload = cleaned
+		end
+		state.auto_export_json = pretty_json(payload, 0)
+		state.auto_export_version = if state.snap and state.snap.meta then state.snap.meta.config_version else nil
+		safe_render_block(state)
+	end)
+end
+
+local function run_sensitive_match_test(state: QueueBlockState, paths: { string }, query_label: string)
+	local snap = state.snap
+	if not snap or not snap.meta or #paths == 0 then
+		return
+	end
+	local draft = ensure_auto_draft(state, snap, snap.meta)
+	local use_draft = (state.auto_test_use_draft ~= false)
+	local args: { string } = { "match-sensitive", "--paths-json=" .. tern.json.encode(paths) }
+	if use_draft then
+		table.insert(args, "--rules-json=" .. tern.json.encode(draft.sensitive_rules))
+	end
+	local thr_pct = if use_draft
+		then (if draft.judge_policy == "strict" then 95 else draft.judge_sensitive_pct)
+		else (if snap.meta.effective_judge_thresholds then snap.meta.effective_judge_thresholds.sensitive_pct else 95)
+
+	state.busy_op = true
+	safe_render_block(state)
+	run_cli(state.cwd, args, function(ok, data, err)
+		state.busy_op = false
+		if running_blocks[state.cx.pane] ~= state then
+			return
+		end
+		if not ok or type(data) ~= "table" then
+			state.cx:toast("error", t("queue.toast_op_failed"), err or "match-sensitive failed")
+			safe_render_block(state)
+			return
+		end
+		local matches: { SensitiveMatchItem } = if type(data.matches) == "table" then data.matches else {}
+		local hits: { string } = if type(data.hits) == "table" then data.hits else {}
+		-- Annotate draft rule names/descriptions when testing unsaved draft rules
+		if use_draft then
+			local by_pat: { [string]: SensitiveRule } = {}
+			for _, r in draft.sensitive_rules do
+				by_pat[string.lower(r.pattern)] = r
+			end
+			for _, m in matches do
+				if type(m.rule_details) ~= "table" or #m.rule_details == 0 then
+					local details: { SensitiveRule } = {}
+					for _, rp in (m.rules or {}) do
+						local found = by_pat[string.lower(rp)]
+						if found then
+							table.insert(details, found)
+						end
+					end
+					if #details > 0 then
+						m.rule_details = details
+					end
+				end
+			end
+		end
+		state.auto_sensitive_test = {
+			query = query_label,
+			mode = if use_draft then "draft" else "saved",
+			hits = hits,
+			matches = matches,
+			threshold_pct = thr_pct,
+		}
+		safe_render_block(state)
+	end)
+end
+
+local function run_import_dry_run(state: QueueBlockState, mode: string, json_text: string)
+	local snap = state.snap
+	if not snap or not snap.meta then
+		return
+	end
+	if not is_in_main_worktree(state, snap) then
+		state.cx:toast("error", t("queue.auto_readonly_short"))
+		return
+	end
+	local main_cwd = resolve_main_worktree_cwd(state)
+	if not main_cwd then
+		state.cx:toast("error", t("queue.toast_no_main_worktree"))
+		return
+	end
+	local ver = if type(snap.meta.config_version) == "number" then math.floor(snap.meta.config_version) else 1
+	local args: { string } = {
+		"config-import",
+		"--mode=" .. mode,
+		"--expected-config-version=" .. tostring(ver),
+		"--dry-run",
+		"--json=-",
+	}
+	state.busy_op = true
+	safe_render_block(state)
+	run_write_cli_stdin(snap, main_cwd, args, json_text, function(ok, data, err)
+		state.busy_op = false
+		if running_blocks[state.cx.pane] ~= state then
+			return
+		end
+		if not ok or type(data) ~= "table" then
+			state.cx:toast("error", t("queue.toast_op_failed"), err or "config-import dry-run failed")
+			safe_render_block(state)
+			return
+		end
+		local pending_vcmd = if type(data.verify_cmd_pending) == "string" and data.verify_cmd_pending ~= ""
+			then data.verify_cmd_pending
+			else nil
+		local suggested = if type(data.suggested_judge_model) == "string" and data.suggested_judge_model ~= ""
+			then data.suggested_judge_model
+			else nil
+		local diags = extract_string_list(data.diagnostics)
+		for _, w in extract_string_list(data.warnings) do
+			table.insert(diags, w)
+		end
+		state.auto_pending_confirm = {
+			kind = "import",
+			import_json = json_text,
+			import_mode = mode,
+			accept_verify_cmd = false,
+			verify_cmd_pending = pending_vcmd,
+			suggested_judge_model = suggested,
+			conflicts = extract_string_list(data.conflicts),
+			conflict_resolution = "keep",
+			diff_lines = extract_diff_lines(data, {}),
+			weakening_reasons = extract_string_list(data.weakening_reasons),
+			diagnostics = diags,
+			expected_version = ver,
+		}
+		safe_render_block(state)
+	end)
+end
+
+local function commit_draft_patch(state: QueueBlockState, patch_json: string, expected_ver: number, confirm_weakening: boolean)
+	local snap = state.snap
+	if not snap or not snap.meta then
+		return
+	end
+	local main_cwd = resolve_main_worktree_cwd(state)
+	if not main_cwd then
+		state.cx:toast("error", t("queue.toast_no_main_worktree"))
+		return
+	end
+	local args: { string } = {
+		"config",
+		"--patch-json=-",
+		"--expected-config-version=" .. tostring(expected_ver),
+		"--actor-type=operator_ui",
+	}
+	if confirm_weakening then
+		table.insert(args, "--confirm-weakening")
+	end
+	state.busy_op = true
+	safe_render_block(state)
+	run_write_cli_stdin(snap, main_cwd, args, patch_json, function(ok, data, err)
+		state.busy_op = false
+		if running_blocks[state.cx.pane] ~= state then
+			return
+		end
+		if not ok then
+			-- Preserve user draft on failure!
+			state.cx:toast("error", t("queue.toast_op_failed"), err or "config save failed")
+			refresh_dir(state.cwd, function()
+				safe_render_block(state)
+			end, nil)
+			return
+		end
+		local new_ver = if type(data) == "table" and type(data.meta) == "table" and type(data.meta.config_version) == "number"
+			then tostring(math.floor(data.meta.config_version))
+			elseif type(data) == "table" and type(data.config_version) == "number" then tostring(math.floor(data.config_version))
+			else tostring(expected_ver + 1)
+		state.auto_draft = nil
+		state.auto_show_diff = false
+		state.auto_pending_confirm = nil
+		state.auto_batch_preview = nil
+		state.auto_export_json = nil
+		state.auto_export_version = nil
+		state.cx:toast("success", t("queue.auto_config_saved", { version = new_ver }))
+		refresh_dir(state.cwd, function()
+			safe_render_block(state)
+		end, nil)
+	end)
+end
+
+local function run_save_draft_dry_run(state: QueueBlockState)
+	local snap = state.snap
+	if not snap or not snap.meta then
+		return
+	end
+	if not is_in_main_worktree(state, snap) then
+		state.cx:toast("error", t("queue.auto_readonly_short"))
+		return
+	end
+	local draft = ensure_auto_draft(state, snap, snap.meta)
+	local patch, local_lines = compute_draft_patch(snap.meta, draft, snap)
+	if #local_lines == 0 then
+		return
+	end
+	local main_cwd = resolve_main_worktree_cwd(state)
+	if not main_cwd then
+		state.cx:toast("error", t("queue.toast_no_main_worktree"))
+		return
+	end
+	local patch_json = tern.json.encode(patch)
+	local expected_ver = draft.base_version
+	local args: { string } = {
+		"config",
+		"--patch-json=-",
+		"--expected-config-version=" .. tostring(expected_ver),
+		"--dry-run",
+	}
+	state.busy_op = true
+	safe_render_block(state)
+	run_write_cli_stdin(snap, main_cwd, args, patch_json, function(ok, data, err)
+		state.busy_op = false
+		if running_blocks[state.cx.pane] ~= state then
+			return
+		end
+		if not ok or type(data) ~= "table" then
+			-- Preserve user draft on failure!
+			state.cx:toast("error", t("queue.toast_op_failed"), err or "config dry-run failed")
+			safe_render_block(state)
+			return
+		end
+		local weakening = extract_string_list(data.weakening_reasons)
+		local diags = extract_string_list(data.diagnostics)
+		for _, w in extract_string_list(data.warnings) do
+			table.insert(diags, w)
+		end
+		if #weakening > 0 or data.weakening == true or data.is_weakening == true then
+			state.auto_pending_confirm = {
+				kind = "save",
+				patch_json = patch_json,
+				conflicts = extract_string_list(data.conflicts),
+				diff_lines = extract_diff_lines(data, local_lines),
+				weakening_reasons = weakening,
+				diagnostics = diags,
+				expected_version = expected_ver,
+			}
+			safe_render_block(state)
+			return
+		end
+		commit_draft_patch(state, patch_json, expected_ver, false)
+	end)
+end
+
+local function run_reset_defaults_dry_run(state: QueueBlockState)
+	local snap = state.snap
+	if not snap or not snap.meta then
+		return
+	end
+	if not is_in_main_worktree(state, snap) then
+		state.cx:toast("error", t("queue.auto_readonly_short"))
+		return
+	end
+	local main_cwd = resolve_main_worktree_cwd(state)
+	if not main_cwd then
+		state.cx:toast("error", t("queue.toast_no_main_worktree"))
+		return
+	end
+	local ver = if type(snap.meta.config_version) == "number" then math.floor(snap.meta.config_version) else 1
+	local args: { string } = {
+		"config",
+		"--reset-defaults",
+		"--expected-config-version=" .. tostring(ver),
+		"--dry-run",
+	}
+	state.busy_op = true
+	safe_render_block(state)
+	run_write_cli(snap, main_cwd, args, function(ok, data, err)
+		state.busy_op = false
+		if running_blocks[state.cx.pane] ~= state then
+			return
+		end
+		if not ok or type(data) ~= "table" then
+			state.cx:toast("error", t("queue.toast_op_failed"), err or "reset dry-run failed")
+			safe_render_block(state)
+			return
+		end
+		state.auto_pending_confirm = {
+			kind = "reset",
+			diff_lines = extract_diff_lines(data, { t("queue.auto_btn_reset_defaults") }),
+			weakening_reasons = extract_string_list(data.weakening_reasons),
+			diagnostics = extract_string_list(data.diagnostics),
+			expected_version = ver,
+		}
+		safe_render_block(state)
+	end)
+end
+
+local function execute_pending_confirm(state: QueueBlockState)
+	local pending = state.auto_pending_confirm
+	local snap = state.snap
+	if not pending or not snap or not snap.meta then
+		return
+	end
+	if not is_in_main_worktree(state, snap) then
+		state.cx:toast("error", t("queue.auto_readonly_short"))
+		return
+	end
+	if pending.kind == "save" and pending.patch_json then
+		commit_draft_patch(state, pending.patch_json, pending.expected_version, true)
+		return
+	end
+	local main_cwd = resolve_main_worktree_cwd(state)
+	if not main_cwd then
+		state.cx:toast("error", t("queue.toast_no_main_worktree"))
+		return
+	end
+	if pending.kind == "reset" then
+		local args: { string } = {
+			"config",
+			"--reset-defaults",
+			"--expected-config-version=" .. tostring(pending.expected_version),
+			"--actor-type=operator_ui",
+			"--confirm-weakening",
+		}
+		state.busy_op = true
+		safe_render_block(state)
+		run_write_cli(snap, main_cwd, args, function(ok, _, err)
+			state.busy_op = false
+			if running_blocks[state.cx.pane] ~= state then
+				return
+			end
+			if not ok then
+				state.cx:toast("error", t("queue.toast_op_failed"), err or "reset failed")
+				safe_render_block(state)
+				return
+			end
+			state.auto_draft = nil
+			state.auto_show_diff = false
+			state.auto_pending_confirm = nil
+			state.auto_batch_preview = nil
+			state.auto_export_json = nil
+			state.auto_export_version = nil
+			state.cx:toast("success", t("queue.auto_config_reset_done"))
+			refresh_dir(state.cwd, function()
+				safe_render_block(state)
+			end, nil)
+		end)
+	elseif pending.kind == "import" and pending.import_json then
+		local args: { string } = {
+			"config-import",
+			"--mode=" .. (pending.import_mode or "merge"),
+			"--expected-config-version=" .. tostring(pending.expected_version),
+			"--actor-type=operator_ui",
+			"--confirm-weakening",
+			"--json=-",
+		}
+		if pending.accept_verify_cmd == true then
+			table.insert(args, "--accept-verify-cmd")
+		end
+		if pending.conflict_resolution == "incoming" then
+			table.insert(args, "--conflict-resolution=incoming")
+		end
+		state.busy_op = true
+		safe_render_block(state)
+		run_write_cli_stdin(snap, main_cwd, args, pending.import_json, function(ok, _, err)
+			state.busy_op = false
+			if running_blocks[state.cx.pane] ~= state then
+				return
+			end
+			if not ok then
+				state.cx:toast("error", t("queue.toast_op_failed"), err or "config-import failed")
+				safe_render_block(state)
+				return
+			end
+			state.auto_draft = nil
+			state.auto_show_diff = false
+			state.auto_pending_confirm = nil
+			state.auto_batch_preview = nil
+			state.auto_export_json = nil
+			state.auto_export_version = nil
+			state.cx:toast("success", t("queue.auto_config_imported"))
+			refresh_dir(state.cwd, function()
+				safe_render_block(state)
+			end, nil)
+		end)
+	end
+end
+
 local function handle_prompt_result(ev: HostMessage, cx: EffectCx, data: { [string]: any })
 	local op = tostring(data.op or "")
 	local cwd = if type(data.cwd) == "string" and data.cwd ~= "" then data.cwd else active_widget_cwd
@@ -1578,6 +2755,152 @@ local function handle_prompt_result(ev: HostMessage, cx: EffectCx, data: { [stri
 			ev:reply({ ok = false, error = t("queue.toast_no_main_worktree") })
 			return
 		end
+
+		-- Draft-scoped & read-only Automation Settings prompt ops
+		if string.sub(op, 1, 5) == "auto_" then
+			local bstate = find_auto_block_state(tonumber(data.pane), snap.common_dir)
+			if not bstate or not snap.meta then
+				pcall(function()
+					ev:reply({ ok = false, error = "automation panel not active" })
+				end)
+				return
+			end
+			if op == "auto_sens_search" then
+				bstate.auto_sens_search = trim_str(tostring(data.query or ""))
+				safe_render_block(bstate)
+				pcall(function() ev:reply({ ok = true }) end)
+				return
+			elseif op == "auto_sensitive_test" then
+				local raw_paths = trim_str(tostring(data.paths or ""))
+				local list = split_multi_values(raw_paths)
+				if #list == 0 then
+					pcall(function() ev:reply({ ok = false, error = t("window.toast_empty_input") }) end)
+					return
+				end
+				run_sensitive_match_test(bstate, list, raw_paths)
+				pcall(function() ev:reply({ ok = true }) end)
+				return
+			end
+			if not is_in_main_worktree(bstate, snap) then
+				local msg = t("queue.auto_readonly_short")
+				cx:toast("error", msg)
+				pcall(function() ev:reply({ ok = false, error = msg, toasted = true }) end)
+				return
+			end
+			local draft = ensure_auto_draft(bstate, snap, snap.meta)
+			if op == "auto_threshold" then
+				local dim = tostring(data.dim or "")
+				local raw_v = trim_str(tostring(data.value or ""))
+				local n = if string.match(raw_v, "^%d+$") then tonumber(raw_v) else nil
+				if not n or n < 1 or n > 100 then
+					pcall(function() ev:reply({ ok = false, error = t("queue.auto_thr_invalid") }) end)
+					return
+				end
+				if dim == "review" then
+					draft.judge_review_pct = n
+				elseif dim == "tests" then
+					draft.judge_tests_pct = n
+				elseif dim == "sensitive" then
+					draft.judge_sensitive_pct = n
+				end
+				bstate.auto_pending_confirm = nil
+			elseif op == "auto_glob_add" then
+				local pat, name, desc = parse_rule_spec(tostring(data.glob or ""))
+				if not is_valid_glob_pattern(pat) then
+					pcall(function() ev:reply({ ok = false, error = t("queue.auto_sens_invalid_err", { pattern = tostring(data.glob or "") }) }) end)
+					return
+				end
+				local key = string.lower(pat)
+				for _, r in draft.sensitive_rules do
+					if string.lower(r.pattern) == key then
+						pcall(function() ev:reply({ ok = false, error = t("queue.auto_sens_dup_err", { pattern = pat }) }) end)
+						return
+					end
+				end
+				table.insert(draft.sensitive_rules, {
+					pattern = pat,
+					name = name,
+					description = desc,
+					source = "custom",
+				})
+				if is_overly_broad_glob(pat) then
+					cx:toast("warning", t("queue.auto_sens_broad_warn", { pattern = pat }))
+				end
+				bstate.auto_pending_confirm = nil
+			elseif op == "auto_glob_edit" then
+				local idx = tonumber(data.index)
+				if not idx or idx < 1 or idx > #draft.sensitive_rules then
+					pcall(function() ev:reply({ ok = false, error = "invalid rule index" }) end)
+					return
+				end
+				local pat, name, desc = parse_rule_spec(tostring(data.glob or ""))
+				if not is_valid_glob_pattern(pat) then
+					pcall(function() ev:reply({ ok = false, error = t("queue.auto_sens_invalid_err", { pattern = tostring(data.glob or "") }) }) end)
+					return
+				end
+				local key = string.lower(pat)
+				for i, r in draft.sensitive_rules do
+					if i ~= idx and string.lower(r.pattern) == key then
+						pcall(function() ev:reply({ ok = false, error = t("queue.auto_sens_dup_err", { pattern = pat }) }) end)
+						return
+					end
+				end
+				local cur = draft.sensitive_rules[idx]
+				cur.pattern = pat
+				cur.name = name
+				cur.description = desc
+				if is_overly_broad_glob(pat) then
+					cx:toast("warning", t("queue.auto_sens_broad_warn", { pattern = pat }))
+				end
+				bstate.auto_pending_confirm = nil
+			elseif op == "auto_glob_batch" then
+				local raw_txt = tostring(data.raw or "")
+				bstate.auto_batch_preview = build_batch_preview(draft.sensitive_rules, raw_txt)
+				bstate.auto_pending_confirm = nil
+			elseif op == "auto_verify_cmd" then
+				draft.verify_cmd = trim_str(tostring(data.verify_cmd or ""))
+				bstate.auto_pending_confirm = nil
+			elseif op == "auto_target_branch" then
+				local br = trim_str(tostring(data.target_branch or ""))
+				if br == "" then
+					pcall(function() ev:reply({ ok = false, error = t("window.toast_empty_input") }) end)
+					return
+				end
+				draft.target_branch = br
+				bstate.auto_pending_confirm = nil
+			elseif op == "auto_max_rounds" then
+				local raw_r = trim_str(tostring(data.max_rounds or ""))
+				local n = if string.match(raw_r, "^%d+$") then tonumber(raw_r) else nil
+				if not n or n < 1 or n > 20 then
+					pcall(function() ev:reply({ ok = false, error = t("queue.auto_gate_rounds_invalid") }) end)
+					return
+				end
+				draft.max_rounds = n
+				bstate.auto_pending_confirm = nil
+			elseif op == "auto_cooldown" then
+				local raw_cd = trim_str(tostring(data.cooldown or ""))
+				if not string.match(raw_cd, "^%d+$") or #raw_cd > 9 then
+					pcall(function() ev:reply({ ok = false, error = t("queue.invalid_cooldown") }) end)
+					return
+				end
+				draft.todo_cooldown_sec = tonumber(raw_cd) or 0
+				bstate.auto_pending_confirm = nil
+			elseif op == "auto_import_json" then
+				local mode = if data.mode == "overwrite" then "overwrite" else "merge"
+				local jtxt = trim_str(tostring(data.json_text or ""))
+				if jtxt == "" then
+					pcall(function() ev:reply({ ok = false, error = t("window.toast_empty_input") }) end)
+					return
+				end
+				run_import_dry_run(bstate, mode, jtxt)
+				pcall(function() ev:reply({ ok = true }) end)
+				return
+			end
+			safe_render_block(bstate)
+			pcall(function() ev:reply({ ok = true }) end)
+			return
+		end
+
 		local cli_args: { string } = {}
 		local ok_toast = ""
 
@@ -1950,28 +3273,55 @@ local function build_toolbar(state: QueueBlockState): Node
 		else repo_short_name(state.cwd)
 	local target_br = if snap and snap.meta then snap.meta.target_branch else "main"
 	local compact = state.cx.cols < 72
-	local left_items: { Node } = {
-		ui.node("text", {
-			spans = {
-				ui.span(repo_name, "strong"),
-				ui.span("  →  ", "muted"),
-				ui.span(target_br, "accent mono"),
-			},
-			truncate = "middle",
-		}),
-	}
+	local left_items: { Node }
+	if state.automation and snap and snap.initialized and snap.meta then
+		local is_main = is_in_main_worktree(state, snap)
+		left_items = {
+			ui.node("text", {
+				spans = {
+					ui.span(t("queue.auto_topbar_title"), "strong"),
+					ui.span("  |  ", "muted"),
+					ui.span(repo_name .. " / ", "muted"),
+					ui.span(target_br, "accent mono"),
+				},
+				truncate = "middle",
+			}),
+		}
+		table.insert(left_items, if snap.meta.paused
+			then ui.badge(t("widget.card_state_paused"), "warning")
+			else ui.badge(t("widget.card_state_running"), "success"))
+		if not is_main then
+			table.insert(left_items, ui.badge(t("queue.auto_readonly_badge"), "warning"))
+		end
+	else
+		left_items = {
+			ui.node("text", {
+				spans = {
+					ui.span(repo_name, "strong"),
+					ui.span("  →  ", "muted"),
+					ui.span(target_br, "accent mono"),
+				},
+				truncate = "middle",
+			}),
+		}
+	end
 	local actions: { Node } = {}
 	if snap and snap.initialized and snap.meta then
 		local paused = snap.meta.paused
 		local auto_on = snap.meta.todo_auto_dispatch
-		table.insert(left_items, if paused
-			then ui.badge(t("widget.card_state_paused"), "warning")
-			else ui.badge(t("widget.card_state_running"), "success"))
-		if auto_on then
-			table.insert(left_items, ui.badge(t("queue.badge_auto_on"), "info"))
+		if not state.automation then
+			table.insert(left_items, if paused
+				then ui.badge(t("widget.card_state_paused"), "warning")
+				else ui.badge(t("widget.card_state_running"), "success"))
+			if auto_on then
+				table.insert(left_items, ui.badge(t("queue.badge_auto_on"), "info"))
+			end
 		end
 		if state.automation then
-			table.insert(left_items, ui.node("text", { spans = { ui.span(t("queue.automation"), "strong") } }))
+			table.insert(actions, ui.button(t("queue.automation_back"), {
+				keys = { "esc" }, title = t("queue.automation_back"), variant = "default", size = "sm",
+				actions = { click = "automation" },
+			}))
 		elseif state.tab == "peers" then
 			table.insert(actions, ui.button(state.bind_progress or t("queue.btn_bind_online"), {
 				variant = "primary", size = "sm", title = t("queue.bind_online_hint"),
@@ -1999,11 +3349,13 @@ local function build_toolbar(state: QueueBlockState): Node
 				variant = if paused then "primary" else "quiet", busy = state.busy_op, actions = { click = "toggle_pause" },
 			}))
 		end
-		local label = if state.automation then t("queue.automation_back") else t("queue.automation")
-		table.insert(actions, ui.button(if compact and not state.automation then "" else label, {
-			icon = if state.automation then nil else "settings", title = label, variant = "quiet", size = "sm",
-			actions = { click = "automation" },
-		}))
+		if not state.automation then
+			local label = t("queue.automation")
+			table.insert(actions, ui.button(if compact then "" else label, {
+				icon = "gear", title = label, variant = "quiet", size = "sm",
+				actions = { click = "automation" },
+			}))
+		end
 	end
 	table.insert(actions, ui.button("", {
 		icon = "repeat", title = t("queue.btn_refresh"), variant = "quiet", size = "sm",
@@ -2174,7 +3526,7 @@ local function build_todo_board(state: QueueBlockState, snap: QueueSnapshot): No
 		table.insert(body, ui.node("scroll", { key = "todo-warn-banner", role = "omq-todo-banner", max = { h = "4lines" } }, {
 			ui.card(t("queue.todo_tracked_warning_title"), {
 				ui.text(snap.todo.tracked_warning),
-			}, { icon = "alert", tone = "error" }),
+			}, { icon = "warn", tone = "error" }),
 		}))
 	end
 
@@ -2198,7 +3550,7 @@ local function build_todo_board(state: QueueBlockState, snap: QueueSnapshot): No
 		if compact then
 			table.insert(switches, ui.node("badge", {
 				key = lane, role = "omq-lane-switch", tone = tone, text = label .. " " .. amount,
-				mark = if active then "pick" else nil,
+				mark = if active then "selected" else nil,
 				actions = if #entries > 0 then { click = "todo_lane=" .. lane } else nil,
 			}))
 			if not active then
@@ -2776,14 +4128,189 @@ local function build_detail(state: QueueBlockState, snap: QueueSnapshot): Node?
 		ui.kv(kv_items),
 	}
 
+	local function format_score_pct(raw: number?): (string, number)
+		if type(raw) ~= "number" then
+			return "-", 0
+		end
+		local pct = if raw <= 1.0 then raw * 100 else raw
+		local ratio = math.clamp(pct / 100, 0, 1)
+		return string.format("%.1f%%", pct), ratio
+	end
+
+	local function verify_gate_status_span(r: MergeRequestItem, s: QueueSnapshot): Span
+		local has_cmd = (s.meta ~= nil and s.meta.verify_cmd ~= "")
+		if not has_cmd then
+			return ui.span(t("widget.card_verify_unset"), "muted")
+		end
+		if r.status == "MERGED" then
+			return ui.span(t("queue.rd_verify_passed"), "success")
+		elseif r.status == "VERIFYING" then
+			return ui.span(t("queue.rd_verify_running"), "accent")
+		elseif r.verify_log ~= "" and (r.status == "CHANGES_REQUESTED" or r.status == "BLOCKED_HUMAN" or r.status == "REJECTED") then
+			return ui.span(t("queue.rd_verify_failed"), "error")
+		end
+		return ui.span(t("queue.rd_verify_pending"), "muted")
+	end
+
+	local rd = req.review_detail
+	if rd ~= nil then
+		local src_label = if rd.decision_source == "human" or rd.human_override == true
+			then t("queue.rd_source_human")
+			elseif rd.decision_source == "judge" then t("queue.rd_source_judge")
+			else t("queue.rd_source_main")
+		local src_tone = if rd.decision_source == "human" or rd.human_override == true
+			then "warning"
+			elseif rd.decision_source == "judge" then "accent"
+			else "info"
+		local pol_label = if rd.judge_policy == "tiered"
+			then t("queue.auto_policy_tiered")
+			else t("queue.auto_policy_strict")
+		local route_label = "-"
+		local route_tone = "muted"
+		if rd.risk_route == "clear" then
+			route_label = t("queue.rd_route_clear")
+			route_tone = "success"
+		elseif rd.risk_route == "evidence" then
+			route_label = t("queue.rd_route_evidence")
+			route_tone = "warning"
+		elseif rd.risk_route == "fix" then
+			route_label = t("queue.rd_route_fix")
+			route_tone = "warning"
+		elseif rd.risk_route == "manual" then
+			route_label = t("queue.rd_route_manual")
+			route_tone = "error"
+		elseif rd.risk_route == "invalid" then
+			route_label = t("queue.rd_route_invalid")
+			route_tone = "error"
+		end
+
+		local rd_round = if type(rd.round) == "number" then rd.round else req.round
+		local rd_max = if type(rd.max_rounds) == "number" then rd.max_rounds else req.max_rounds
+		local rd_rem = if type(rd.remaining_rounds) == "number" then rd.remaining_rounds else math.max(0, rd_max - rd_round)
+
+		local rd_kv: { { Spans } } = {
+			{ t("queue.rd_source"), ui.span(src_label, src_tone .. " strong") },
+			{ t("queue.rd_model"), ui.span(if rd.judge_model and rd.judge_model ~= "" then rd.judge_model else "-", "mono") },
+			{ t("queue.rd_policy"), ui.span(pol_label, "accent") },
+			{ t("queue.rd_route"), ui.span(route_label, route_tone) },
+			{ t("queue.kv_round"), t("queue.rd_round_detail", { round = tostring(rd_round), max = tostring(rd_max), remaining = tostring(rd_rem) }) },
+			{ t("queue.rd_verify_gate"), verify_gate_status_span(req, snap) },
+		}
+
+		local rd_children: { Node } = { ui.kv(rd_kv) }
+
+		local is_supplement = (rd.risk_route == "evidence" or rd.verdict == "supplement")
+		if is_supplement then
+			local sup_nodes: { Node } = {
+				ui.node("row", { key = "rd-sup-head", gap = "sm", align = "center", wrap = true }, {
+					ui.badge(t("queue.rd_supplement_badge"), "warning"),
+					ui.node("text", {
+						spans = { ui.span(t("queue.rd_round_detail", { round = tostring(rd_round), max = tostring(rd_max), remaining = tostring(rd_rem) }), "muted") },
+					}),
+				}),
+			}
+			if type(rd.reason) == "string" and rd.reason ~= "" then
+				table.insert(sup_nodes, ui.node("text", {
+					spans = { ui.span(t("queue.rd_supplement_missing") .. ": ", "strong"), ui.span(rd.reason, "warning") },
+					wrap = "word",
+				}))
+			end
+			if type(rd.suggested_evidence) == "string" and rd.suggested_evidence ~= "" then
+				table.insert(sup_nodes, ui.node("text", {
+					spans = { ui.span(t("queue.rd_supplement_next") .. ": ", "strong"), ui.span(rd.suggested_evidence, "info") },
+					wrap = "word",
+				}))
+			end
+			table.insert(rd_children, ui.node("col", { key = "rd-sup-box", role = "omq-auto-callout", gap = "xs" }, sup_nodes))
+		end
+
+		local thrs = rd.thresholds or {}
+		local scores = rd.scores or {}
+		local passed = rd.passed or {}
+
+		local function score_row(key: string, label: string, score_val: number?, thr_val: number?, pass_val: boolean?, applicable: boolean): Node
+			if not applicable then
+				return ui.node("row", { key = key, role = "omq-review-score", justify = "between", align = "center", gap = "sm", wrap = true }, {
+					ui.node("text", { spans = { ui.span(label, "strong") } }),
+					ui.badge(t("queue.rd_not_applicable"), "muted"),
+				})
+			end
+			local s_txt, s_ratio = format_score_pct(score_val)
+			local t_num = if type(thr_val) == "number" then math.floor(thr_val) else 95
+			local badge_txt = if pass_val == true then t("queue.rd_pass") elseif pass_val == false then t("queue.rd_fail") else "-"
+			local badge_tone = if pass_val == true then "success" elseif pass_val == false then "error" else "muted"
+			local row_children: { Node } = {
+				ui.node("row", { justify = "between", align = "center", gap = "sm", wrap = true }, {
+					ui.node("text", { spans = { ui.span(label, "strong") } }),
+					ui.node("row", { gap = "xs", align = "center" }, {
+						ui.node("text", { spans = { ui.span(t("queue.rd_score_vs_thr", { score = s_txt, threshold = tostring(t_num) }), "mono") } }),
+						ui.badge(badge_txt, badge_tone),
+					}),
+				}),
+			}
+			if type(score_val) == "number" then
+				table.insert(row_children, ui.node("progress", { value = s_ratio, tone = badge_tone, grow = 1 }))
+			end
+			return ui.node("col", { key = key, role = "omq-review-score", gap = "xs" }, row_children)
+		end
+
+		local sens_app = (rd.sensitive_applicable ~= false)
+		table.insert(rd_children, ui.node("text", { spans = { ui.span(t("queue.rd_scores_head"), "strong muted") } }))
+		table.insert(rd_children, score_row("rd-sc-rev", t("queue.auto_thr_review"), scores.review, thrs.review_pct, passed.review, true))
+		table.insert(rd_children, score_row("rd-sc-tst", t("queue.auto_thr_tests"), scores.tests, thrs.tests_pct, passed.tests, true))
+		table.insert(rd_children, score_row("rd-sc-sen", t("queue.auto_thr_sensitive"), scores.sensitive, thrs.sensitive_pct, passed.sensitive, sens_app))
+
+		local rd_matches = rd.sensitive_matches or req.sensitive_matches
+		if type(rd_matches) == "table" and #rd_matches > 0 then
+			local m_items: { Item } = {}
+			for _, m in rd_matches do
+				local r_txt = table.concat(m.rules or {}, ", ")
+				table.insert(m_items, { icon = "shield-alert", label = m.file, detail = r_txt, tone = "warning" })
+			end
+			table.insert(rd_children, ui.node("text", { spans = { ui.span(t("queue.rd_sensitive_rules"), "strong muted") } }))
+			table.insert(rd_children, ui.list(m_items))
+		end
+
+		if not is_supplement and type(rd.reason) == "string" and rd.reason ~= "" then
+			table.insert(rd_children, ui.node("text", {
+				spans = { ui.span(t("queue.rd_reason") .. ": ", "strong"), ui.span(rd.reason, "muted") },
+				wrap = "word",
+			}))
+		end
+		if not is_supplement and type(rd.suggested_evidence) == "string" and rd.suggested_evidence ~= "" then
+			table.insert(rd_children, ui.node("text", {
+				spans = { ui.span(t("queue.rd_suggested_evidence") .. ": ", "strong"), ui.span(rd.suggested_evidence, "info") },
+				wrap = "word",
+			}))
+		end
+
+		local card_tone = if req.status == "APPROVED" or req.status == "MERGED"
+			then "success"
+			elseif req.status == "BLOCKED_HUMAN" or req.status == "REJECTED" then "error"
+			elseif req.status == "CHANGES_REQUESTED" then "warning"
+			else "info"
+		table.insert(sections, ui.card(t("queue.rd_title"), rd_children, { icon = "list-checks", tone = card_tone }))
+	elseif req.status == "MERGED" or req.status == "REJECTED" or req.status == "BLOCKED_HUMAN"
+		or req.status == "CHANGES_REQUESTED" or req.status == "APPROVED" or req.review_feedback ~= "" then
+		table.insert(sections, ui.card(t("queue.auto_legacy_review_title"), {
+			ui.node("text", { spans = { ui.span(t("queue.auto_legacy_review_desc"), "muted") }, wrap = "word" }),
+		}, { icon = "info", tone = "muted" }))
+	end
+
 	if req.sensitive_hits and #req.sensitive_hits > 0 then
+		local match_map: { [string]: string } = {}
+		for _, m in (req.sensitive_matches or {}) do
+			if type(m.file) == "string" and type(m.rules) == "table" then
+				match_map[m.file] = table.concat(m.rules, ", ")
+			end
+		end
 		local sens_items: { Item } = {}
 		for _, sp in req.sensitive_hits do
-			table.insert(sens_items, { icon = "alert", label = sp, tone = "error" })
+			table.insert(sens_items, { icon = "shield-alert", label = sp, detail = match_map[sp], tone = "error" })
 		end
 		table.insert(sections, ui.card(t("queue.kv_sensitive"), {
 			ui.list(sens_items),
-		}, { icon = "alert", tone = "error" }))
+		}, { icon = "shield-alert", tone = "error" }))
 	end
 
 	if req.review_feedback ~= "" then
@@ -2868,63 +4395,638 @@ local function main_runtime(snap: QueueSnapshot): PeerItem?
 end
 
 local function build_automation(state: QueueBlockState, snap: QueueSnapshot, meta: QueueMeta): Node
+	local is_main = is_in_main_worktree(state, snap)
+	local ro_reason: (boolean | string) = if is_main then false else t("queue.auto_readonly_short")
+	local draft = ensure_auto_draft(state, snap, meta)
+	local _, diff_lines = compute_draft_patch(meta, draft, snap)
+	local cur_section = state.auto_section or "policy"
+	local config_events: { AuditEventItem } = snap.config_events or {}
+	if #config_events == 0 and type(snap.events) == "table" then
+		local filtered: { AuditEventItem } = {}
+		for _, ev in snap.events do
+			if ev.request_id == nil and string.sub(ev.action, 1, 7) == "config:" then
+				table.insert(filtered, ev)
+			end
+		end
+		config_events = filtered
+	end
+
 	local function note(text: string, tone: string?): Node
 		return ui.node("text", { spans = { ui.span(text, tone or "muted") }, wrap = "word" })
 	end
 	local function row(key: string, items: { Node }): Node
 		return ui.node("row", { key = key, gap = "sm", align = "center", wrap = true }, items)
 	end
-	local function button(text: string, action: string, selected: boolean?): Node
-		return ui.button(text, { size = "sm", on = selected == true, busy = state.busy_op, actions = { click = action } })
+	local function repo_btn(text: string, action: string, selected: boolean?, variant: ButtonVariant?): Node
+		return ui.button(text, {
+			size = "sm",
+			variant = variant,
+			on = selected == true,
+			busy = state.busy_op,
+			disabled = ro_reason,
+			actions = { click = action },
+		})
 	end
-	local enabled = meta.judge_model ~= ""
-	local judge = { note(t("queue.judge"), "strong"),
-		ui.badge(if enabled then t("queue.todo_auto_enabled") else t("queue.todo_auto_disabled"), if enabled then "success" else "muted") }
-	if enabled and not state.judge_candidate then table.insert(judge, note(meta.judge_model, "mono")) end
-	if state.judge_candidate then
-		table.insert(judge, note(state.judge_candidate, "accent mono"))
-		table.insert(judge, button(t("queue.judge_confirm"), "judge=enable"))
-		table.insert(judge, button(t("queue.btn_cancel_member"), "judge=cancel"))
-	else
-		table.insert(judge, button(if enabled then t("queue.judge_change") else t("queue.judge_preview"), "judge=preview"))
-		if enabled then table.insert(judge, button(t("queue.judge_off"), "judge=disable")) end
+	local function free_btn(text: string, action: string, selected: boolean?, variant: ButtonVariant?): Node
+		return ui.button(text, {
+			size = "sm",
+			variant = variant,
+			on = selected == true,
+			busy = state.busy_op,
+			actions = { click = action },
+		})
 	end
-	local auto = meta.todo_auto_dispatch
-	local agy = meta.member_agent == "agy"
-	local peer = main_runtime(snap)
-	local budget = { note(t("queue.member_budget"), "strong") }
-	if peer then
-		for _, count in {0, 1, 2, 4, 8} do
-			table.insert(budget, button(tostring(count), "member_budget=" .. tostring(count), peer.member_budget == count))
+
+	-- Left 6-section Navigation Sidebar
+	local nav_specs = {
+		{ id = "policy", label = t("queue.auto_nav_policy"), icon = "sliders" },
+		{ id = "sensitive", label = t("queue.auto_nav_sensitive") .. " (" .. tostring(#draft.sensitive_rules) .. ")", icon = "shield" },
+		{ id = "gate", label = t("queue.auto_nav_gate"), icon = "branch" },
+		{ id = "dispatch", label = t("queue.auto_nav_dispatch"), icon = "play" },
+		{ id = "migration", label = t("queue.auto_nav_migration"), icon = "file" },
+		{ id = "audit", label = t("queue.auto_nav_audit") .. " (" .. tostring(#config_events) .. ")", icon = "list-checks" },
+	}
+	local nav_nodes: { Node } = {}
+	for _, spec in nav_specs do
+		local active = (cur_section == spec.id)
+		table.insert(nav_nodes, ui.button(spec.label, {
+			key = "nav-" .. spec.id,
+			role = "omq-auto-nav-item",
+			icon = spec.icon,
+			variant = "quiet",
+			on = active,
+			mark = if active then "selected" else nil,
+			actions = { click = "auto_nav=" .. spec.id },
+		}))
+	end
+	local sidebar = ui.node("col", { key = "auto-nav", role = "omq-auto-nav", gap = "xs" }, nav_nodes)
+
+	-- Right Section Content
+	local body_nodes: { Node } = {}
+
+	if cur_section == "policy" then
+		local enabled = meta.judge_model ~= ""
+		local auth_row: { Node } = {
+			note(t("queue.judge"), "strong"),
+			ui.badge(if enabled then t("queue.todo_auto_enabled") else t("queue.todo_auto_disabled"), if enabled then "success" else "muted"),
+		}
+		if state.judge_candidate then
+			table.insert(auth_row, note(state.judge_candidate, "accent mono"))
+			table.insert(auth_row, repo_btn(t("queue.judge_confirm"), "judge=enable", false, "primary"))
+			table.insert(auth_row, free_btn(t("queue.btn_cancel_member"), "judge=cancel", false, "quiet"))
+		else
+			table.insert(auth_row, repo_btn(if enabled then t("queue.judge_change") else t("queue.judge_preview"), "judge=preview"))
+			if enabled then
+				table.insert(auth_row, repo_btn(t("queue.judge_off"), "judge=disable", false, "danger"))
+			end
 		end
-		table.insert(budget, note(t("queue.budget_left", { count = tostring(peer.member_budget) }), "accent"))
-	else
-		table.insert(budget, note(t("queue.budget_offline"), "warning"))
-	end
-	local sections = {
-		ui.section(t("queue.automation_repo"), {
-			row("judge", judge),
+		local model_display = if enabled then meta.judge_model else t("queue.auto_policy_model_unset")
+		table.insert(body_nodes, ui.card(t("queue.auto_policy_card_auth"), {
+			row("judge-auth", auth_row),
+			ui.kv({
+				{ t("queue.auto_policy_model"), ui.span(model_display, if enabled then "mono accent" else "muted") },
+				{ t("queue.auto_gate_target"), ui.span(draft.target_branch, "mono") },
+			}),
 			note(t("queue.judge_disclosure"), if state.judge_candidate then "warning" else "muted"),
-			row("dispatch", {
+		}, { icon = "check" }))
+
+		local is_tiered = (draft.judge_policy == "tiered")
+		local mode_row_items: { Node } = {
+			note(t("queue.auto_policy_mode"), "strong"),
+			repo_btn(t("queue.auto_policy_strict"), "draft_policy=strict", not is_tiered),
+			repo_btn(t("queue.auto_policy_tiered"), "draft_policy=tiered", is_tiered),
+		}
+		if is_tiered then
+			table.insert(mode_row_items, repo_btn(t("queue.auto_thr_reset_btn"), "draft_thr_reset", false, "quiet"))
+		end
+		local mode_nodes: { Node } = {
+			row("policy-mode", mode_row_items),
+			note(if is_tiered then t("queue.auto_policy_tiered_hint") else t("queue.auto_policy_strict_hint")),
+		}
+
+		local function threshold_block(dim: string, label: string, custom_pct: number, def_pct: number): Node
+			local eff_pct = if is_tiered then custom_pct else 95
+			local header_right: { Node } = {
+				ui.badge(tostring(eff_pct) .. "%", if is_tiered then "accent" else "muted"),
+				note(t("queue.auto_thr_default_ref", { pct = tostring(def_pct) }), "muted"),
+			}
+			if not is_tiered then
+				table.insert(header_right, ui.badge(t("queue.auto_thr_locked"), "muted"))
+			end
+			local col_items: { Node } = {
+				ui.node("row", { justify = "between", align = "center", gap = "sm", wrap = true }, {
+					note(label, "strong"),
+					ui.node("row", { gap = "xs", align = "center", wrap = true }, header_right),
+				}),
+				ui.node("progress", {
+					value = math.clamp(eff_pct / 100, 0, 1),
+					tone = if is_tiered then "accent" else "muted",
+					grow = 1,
+				}),
+			}
+			if is_tiered then
+				table.insert(col_items, row("thr-ctl-" .. dim, {
+					repo_btn("-5%", "draft_thr=" .. dim .. ":-5"),
+					repo_btn("-1%", "draft_thr=" .. dim .. ":-1"),
+					repo_btn(t("queue.auto_thr_custom") .. " (" .. tostring(custom_pct) .. "%)", "draft_thr_prompt=" .. dim),
+					repo_btn("+1%", "draft_thr=" .. dim .. ":+1"),
+					repo_btn("+5%", "draft_thr=" .. dim .. ":+5"),
+				}))
+			end
+			return ui.node("col", { key = "thr-" .. dim, role = "omq-thr-row", gap = "xs" }, col_items)
+		end
+
+		table.insert(mode_nodes, threshold_block("review", t("queue.auto_thr_review"), draft.judge_review_pct, 85))
+		table.insert(mode_nodes, threshold_block("tests", t("queue.auto_thr_tests"), draft.judge_tests_pct, 80))
+		table.insert(mode_nodes, threshold_block("sensitive", t("queue.auto_thr_sensitive"), draft.judge_sensitive_pct, 85))
+		table.insert(mode_nodes, note(t("queue.auto_thr_meaning"), "muted"))
+		table.insert(body_nodes, ui.card(t("queue.auto_policy_mode_title"), mode_nodes, { icon = "sliders" }))
+
+		table.insert(body_nodes, ui.card(t("queue.auto_hard_veto_title"), {
+			note(t("queue.auto_hard_veto_desc"), "warning"),
+		}, { icon = "warn", tone = "warning", role = "omq-auto-callout" }))
+
+	elseif cur_section == "sensitive" then
+		local search_q = trim_str(state.auto_sens_search or "")
+		local src_filter = state.auto_sens_source or "all"
+		local search_label = if search_q ~= ""
+			then t("queue.auto_sens_btn_search", { query = search_q })
+			else t("queue.auto_sens_btn_search_empty")
+
+		local sens_acts: { Node } = {
+			ui.badge(t("queue.auto_sens_count", { count = tostring(#draft.sensitive_rules) }), "info"),
+			repo_btn(t("queue.auto_sens_btn_add"), "auto_glob_add", false, "primary"),
+			repo_btn(t("queue.auto_sens_btn_batch"), "auto_glob_batch"),
+			free_btn(t("queue.auto_sens_btn_copy"), "auto_glob_copy"),
+			repo_btn(t("queue.auto_sens_btn_reset"), "auto_glob_reset", false, "quiet"),
+		}
+		local filter_row: { Node } = {
+			free_btn(search_label, "auto_sens_search", search_q ~= ""),
+			free_btn(t("queue.auto_sens_filter_all"), "auto_sens_source=all", src_filter == "all"),
+			free_btn(t("queue.auto_sens_filter_default"), "auto_sens_source=default", src_filter == "default"),
+			free_btn(t("queue.auto_sens_filter_custom"), "auto_sens_source=custom", src_filter == "custom"),
+			free_btn(t("queue.auto_sens_filter_imported"), "auto_sens_source=imported", src_filter == "imported"),
+		}
+		if search_q ~= "" then
+			table.insert(filter_row, free_btn(t("queue.auto_sens_btn_search_clear"), "auto_sens_search_clear", false, "quiet"))
+		end
+
+		local rule_nodes: { Node } = {
+			row("sens-acts", sens_acts),
+			row("sens-filters", filter_row),
+		}
+
+		local bp = state.auto_batch_preview
+		if bp ~= nil then
+			local conflict_lbl = if bp.conflict_resolution == "incoming"
+				then t("queue.auto_sens_conflict_incoming")
+				else t("queue.auto_sens_conflict_keep")
+			local bp_children: { Node } = {
+				note(t("queue.auto_sens_batch_counts", {
+					added = tostring(bp.added),
+					duplicate = tostring(bp.duplicate),
+					modified = tostring(bp.modified),
+					removed = tostring(bp.removed),
+					invalid = tostring(bp.invalid),
+				}), "strong"),
+			}
+			if #bp.conflicts > 0 then
+				table.insert(bp_children, note(t("queue.auto_confirm_conflicts_head", { count = tostring(#bp.conflicts) }) .. ": " .. table.concat(bp.conflicts, ", "), "warning"))
+				table.insert(bp_children, repo_btn(conflict_lbl, "auto_batch_toggle_conflict", bp.conflict_resolution == "incoming"))
+			end
+			table.insert(bp_children, row("bp-acts", {
+				repo_btn(t("queue.auto_sens_batch_apply"), "auto_batch_apply", false, "primary"),
+				free_btn(t("queue.auto_confirm_cancel"), "auto_batch_cancel", false, "quiet"),
+			}))
+			table.insert(rule_nodes, ui.card(t("queue.auto_sens_batch_preview_title"), bp_children, { icon = "list-checks", tone = "info" }))
+		end
+
+		local function source_label(src: string): (string, string)
+			if src == "default" then
+				return t("queue.auto_sens_filter_default"), "muted"
+			elseif src == "imported" then
+				return t("queue.auto_sens_filter_imported"), "info"
+			end
+			return t("queue.auto_sens_filter_custom"), "accent"
+		end
+
+		if #draft.sensitive_rules == 0 then
+			table.insert(rule_nodes, note(t("queue.auto_sens_empty"), "warning"))
+		else
+			local low_q = string.lower(search_q)
+			for i, r in draft.sensitive_rules do
+				if src_filter ~= "all" and r.source ~= src_filter then
+					continue
+				end
+				if low_q ~= "" then
+					local hay = string.lower(r.pattern .. " " .. r.name .. " " .. r.description)
+					if string.find(hay, low_q, 1, true) == nil then
+						continue
+					end
+				end
+				local slabel, stone = source_label(r.source)
+				local expanded = (state.auto_sens_expanded == r.pattern)
+				local title_name = if r.name ~= "" then r.name else t("queue.auto_sens_unnamed")
+				local left_spans: { Span } = {
+					ui.span(tostring(i) .. ". ", "muted"),
+					ui.span(r.pattern, "mono strong"),
+					ui.span("  " .. title_name, if r.name ~= "" then "info" else "muted"),
+				}
+				local r_row_items: { Node } = {
+					ui.node("row", { gap = "xs", align = "center", wrap = true }, {
+						ui.node("text", { spans = left_spans, wrap = "word" }),
+						ui.badge(slabel, stone),
+					}),
+					ui.node("row", { gap = "xs", align = "center" }, {
+						free_btn(if expanded then t("queue.auto_sens_btn_hide") else t("queue.auto_sens_btn_view"), "auto_sens_toggle_desc=" .. tostring(i), expanded, "quiet"),
+						repo_btn(t("queue.auto_sens_btn_edit"), "auto_glob_edit=" .. tostring(i)),
+						repo_btn(t("queue.auto_sens_btn_delete"), "auto_glob_del=" .. tostring(i), false, "danger"),
+					}),
+				}
+				local r_col: { Node } = {
+					ui.node("row", { justify = "between", align = "center", gap = "sm", wrap = true }, r_row_items),
+				}
+				if expanded then
+					table.insert(r_col, note(if r.description ~= "" then r.description else t("queue.auto_sens_no_desc"), "muted"))
+				end
+				table.insert(rule_nodes, ui.node("col", { key = "glob-row-" .. tostring(i), role = "omq-glob-row", gap = "xs" }, r_col))
+			end
+		end
+
+		table.insert(body_nodes, ui.card(t("queue.auto_sens_title"), rule_nodes, { icon = "shield" }))
+
+		-- Bottom Panel: Path Match Testing + Active MR Comparison
+		local use_draft_test = (state.auto_test_use_draft ~= false)
+		local sel_req = find_selected_request(state)
+		local test_controls: { Node } = {
+			free_btn(t("queue.auto_sens_test_mode_draft"), "auto_sens_test_mode=draft", use_draft_test),
+			free_btn(t("queue.auto_sens_test_mode_saved"), "auto_sens_test_mode=saved", not use_draft_test),
+			free_btn(t("queue.auto_sens_btn_test"), "auto_sensitive_test", false, "primary"),
+		}
+		if sel_req and #(sel_req.changed_files or {}) > 0 then
+			table.insert(test_controls, free_btn(t("queue.auto_sens_test_mr_btn") .. " (#MR" .. tostring(sel_req.id) .. ")", "auto_sensitive_test_mr"))
+		end
+		if state.auto_sensitive_test then
+			table.insert(test_controls, free_btn(t("queue.auto_sens_test_clear"), "auto_sens_test_clear", false, "quiet"))
+		end
+
+		local test_children: { Node } = {
+			row("sens-test-ctl", test_controls),
+			note(t("queue.auto_sens_test_readonly_note"), "muted"),
+		}
+		local stest = state.auto_sensitive_test
+		if stest then
+			local mode_badge = if stest.mode == "draft"
+				then ui.badge(t("queue.auto_sens_test_mode_draft"), "accent")
+				else ui.badge(t("queue.auto_sens_test_mode_saved"), "info")
+			table.insert(test_children, row("sens-test-meta", {
+				mode_badge,
+				ui.badge(t("queue.auto_sens_test_threshold", { pct = tostring(stest.threshold_pct) }), "muted"),
+				note(t("queue.auto_sens_test_query", { paths = stest.query }), "mono muted"),
+			}))
+			if #stest.matches > 0 then
+				table.insert(test_children, note(t("queue.auto_sens_test_hit", { count = tostring(#stest.matches) }), "warning"))
+				local hit_items: { Item } = {}
+				for _, m in stest.matches do
+					local detail_parts: { string } = {}
+					if type(m.rule_details) == "table" and #m.rule_details > 0 then
+						for _, d in m.rule_details do
+							local dtxt = d.pattern
+							if d.name ~= "" then
+								dtxt ..= " (" .. d.name .. ")"
+							end
+							if d.description ~= "" then
+								dtxt ..= " — " .. d.description
+							end
+							table.insert(detail_parts, dtxt)
+						end
+					else
+						for _, rp in (m.rules or {}) do
+							table.insert(detail_parts, rp)
+						end
+					end
+					table.insert(hit_items, {
+						icon = "shield-alert",
+						label = m.file,
+						detail = table.concat(detail_parts, "; "),
+						tone = "warning",
+					})
+				end
+				table.insert(test_children, ui.list(hit_items))
+			else
+				table.insert(test_children, note(t("queue.auto_sens_test_none"), "success"))
+			end
+		end
+		table.insert(body_nodes, ui.card(t("queue.auto_sens_test_title"), test_children, { icon = "file" }))
+
+		-- Active MR Historical Snapshot Comparison
+		if sel_req then
+			local mr_matches = (if sel_req.review_detail and sel_req.review_detail.sensitive_matches then sel_req.review_detail.sensitive_matches else nil)
+				or sel_req.sensitive_matches
+			local mr_hits = sel_req.sensitive_hits or {}
+			if (mr_matches and #mr_matches > 0) or #mr_hits > 0 then
+				local items: { Item } = {}
+				if mr_matches and #mr_matches > 0 then
+					for _, m in mr_matches do
+						table.insert(items, { icon = "shield-alert", label = m.file, detail = table.concat(m.rules or {}, ", "), tone = "error" })
+					end
+				else
+					for _, h in mr_hits do
+						table.insert(items, { icon = "shield-alert", label = h, tone = "error" })
+					end
+				end
+				table.insert(body_nodes, ui.card(t("queue.auto_sens_active_req", { id = tostring(sel_req.id), branch = sel_req.source_branch }), {
+					ui.badge(t("queue.auto_sens_test_mode_snapshot"), "muted"),
+					ui.list(items),
+				}, { icon = "shield-alert", tone = "warning" }))
+			else
+				table.insert(body_nodes, note(t("queue.auto_sens_active_none", { id = tostring(sel_req.id) }), "muted"))
+			end
+		end
+
+	elseif cur_section == "gate" then
+		local gate_nodes: { Node } = {
+			row("gate-target", {
+				note(t("queue.auto_gate_target"), "strong"),
+				ui.node("text", { spans = { ui.span(draft.target_branch, "mono accent") } }),
+				repo_btn(t("queue.auto_btn_edit"), "auto_target_branch"),
+			}),
+			row("gate-verify-head", {
+				note(t("queue.auto_gate_verify"), "strong"),
+				repo_btn(t("queue.auto_btn_edit"), "auto_verify_cmd"),
+			}),
+			if draft.verify_cmd ~= ""
+				then ui.code(draft.verify_cmd, "text")
+				else note(t("widget.card_verify_unset"), "muted"),
+		}
+		if draft.judge_policy == "tiered" and draft.verify_cmd == "" then
+			table.insert(gate_nodes, ui.card(t("queue.auto_gate_verify"), {
+				note(t("queue.auto_gate_verify_tiered_warn"), "warning"),
+			}, { icon = "warn", tone = "warning", role = "omq-auto-callout" }))
+		end
+
+		local round_btns: { Node } = { note(t("queue.auto_gate_rounds"), "strong") }
+		for _, rnum in { 1, 2, 3, 5 } do
+			table.insert(round_btns, repo_btn(tostring(rnum), "draft_max_rounds=" .. tostring(rnum), draft.max_rounds == rnum))
+		end
+		table.insert(round_btns, repo_btn(t("queue.auto_thr_custom") .. " (" .. tostring(draft.max_rounds) .. ")", "auto_max_rounds"))
+		table.insert(gate_nodes, row("gate-rounds", round_btns))
+
+		table.insert(gate_nodes, row("gate-strat", {
+			note(t("queue.auto_gate_strategy"), "strong"),
+			repo_btn("ff-first", "draft_merge_strategy=ff-first", draft.merge_strategy == "ff-first"),
+			repo_btn("no-ff", "draft_merge_strategy=no-ff", draft.merge_strategy == "no-ff"),
+			repo_btn("ff-only", "draft_merge_strategy=ff-only", draft.merge_strategy == "ff-only"),
+		}))
+		table.insert(gate_nodes, note(t("queue.auto_gate_strategy_hint"), "muted"))
+
+		table.insert(body_nodes, ui.card(t("queue.auto_gate_title"), gate_nodes, { icon = "branch" }))
+
+	elseif cur_section == "dispatch" then
+		local auto_on = draft.todo_auto_dispatch
+		local agy = draft.member_agent == "agy"
+		local peer = main_runtime(snap)
+		local budget_nodes: { Node } = { note(t("queue.member_budget"), "strong") }
+		if peer then
+			for _, count in { 0, 1, 2, 4, 8 } do
+				table.insert(budget_nodes, free_btn(tostring(count), "member_budget=" .. tostring(count), peer.member_budget == count))
+			end
+			table.insert(budget_nodes, note(t("queue.budget_left", { count = tostring(peer.member_budget) }), "accent"))
+		else
+			table.insert(budget_nodes, note(t("queue.budget_offline"), "warning"))
+		end
+
+		table.insert(body_nodes, ui.section(t("queue.automation_repo"), {
+			row("dispatch-auto", {
 				note(t("queue.dispatch"), "strong"),
-				button(if auto then t("queue.btn_auto_off") else t("queue.btn_auto_on"), "toggle_auto", auto),
-				button(t("queue.cooldown", { seconds = tostring(meta.todo_cooldown_sec) }), "config_cooldown"),
+				repo_btn(t("queue.btn_auto_on"), "draft_todo_auto=on", auto_on),
+				repo_btn(t("queue.btn_auto_off"), "draft_todo_auto=off", not auto_on),
+				repo_btn(t("queue.cooldown", { seconds = tostring(draft.todo_cooldown_sec) }), "auto_cooldown"),
 			}),
 			note(if meta.paused then t("queue.automation_paused") else t("queue.dispatch_hint"), if meta.paused then "warning" else "muted"),
-			row("program", { note(t("queue.member_default"), "strong"), button("OMP", "member_agent=omp", not agy), button("agy", "member_agent=agy", agy) }),
+			row("dispatch-prog", {
+				note(t("queue.member_default"), "strong"),
+				repo_btn("OMP", "draft_member_agent=omp", not agy),
+				repo_btn("agy", "draft_member_agent=agy", agy),
+			}),
 			note(t("queue.agy_permissions"), if agy then "warning" else "muted"),
-			row("member_fast", {
+			row("dispatch-fast", {
 				note(t("queue.member_fast"), "strong"),
-				button(t("queue.fast_on"), "member_fast=on", meta.member_fast == "on"),
-				button(t("queue.fast_off"), "member_fast=off", meta.member_fast == "off"),
+				repo_btn(t("queue.fast_on"), "draft_member_fast=on", draft.member_fast == "on"),
+				repo_btn(t("queue.fast_off"), "draft_member_fast=off", draft.member_fast == "off"),
 			}),
 			note(t("queue.fast_hint")),
-		}),
-		ui.section(t("queue.automation_session"), { row("budget", budget), note(t("queue.budget_hint")) }),
-	}
-	return ui.node("scroll", { key = "automation", role = "omq-detail", grow = 1 }, {
-		ui.node("col", { key = "settings", role = "omq-detail-body", gap = "md" }, sections),
+		}))
+		table.insert(body_nodes, ui.section(t("queue.automation_session"), {
+			row("dispatch-budget", budget_nodes),
+			note(t("queue.budget_hint")),
+		}))
+
+	elseif cur_section == "migration" then
+		local cver = if type(meta.config_version) == "number" then math.floor(meta.config_version) else 1
+		table.insert(body_nodes, ui.card(t("queue.auto_mig_scope_title"), {
+			ui.kv({
+				{ t("queue.auto_mig_repo_root"), ui.span(snap.toplevel or state.cwd, "mono") },
+				{ t("queue.auto_mig_storage"), ui.span(snap.db_path or ".git/omp-merge-queue/queue.sqlite", "mono") },
+				{ t("queue.auto_mig_version"), ui.span("v" .. tostring(cver), "mono accent") },
+			}),
+			note(t("queue.auto_mig_scope_hint"), "muted"),
+		}, { icon = "info" }))
+
+		local exp_children: { Node } = {
+			row("mig-exp-acts", {
+				free_btn(t("queue.auto_mig_btn_refresh"), "auto_export_refresh"),
+				free_btn(t("queue.auto_mig_btn_copy"), "auto_export_copy", false, "primary"),
+			}),
+			note(t("queue.auto_mig_export_hint"), "muted"),
+		}
+		if state.auto_export_loading then
+			table.insert(exp_children, ui.progress(nil, t("queue.auto_mig_loading")))
+		elseif type(state.auto_export_json) == "string" and state.auto_export_json ~= "" then
+			table.insert(exp_children, ui.code(state.auto_export_json, "json"))
+		else
+			table.insert(exp_children, ui.progress(nil, t("queue.auto_mig_loading")))
+		end
+		table.insert(body_nodes, ui.card(t("queue.auto_mig_export_title"), exp_children, { icon = "file" }))
+
+		table.insert(body_nodes, ui.card(t("queue.auto_mig_import_title"), {
+			row("mig-imp-acts", {
+				repo_btn(t("queue.auto_mig_btn_import_merge"), "auto_import_merge", false, "primary"),
+				repo_btn(t("queue.auto_mig_btn_import_overwrite"), "auto_import_overwrite", false, "danger"),
+			}),
+			note(t("queue.auto_mig_import_hint"), "muted"),
+		}, { icon = "sliders" }))
+
+	elseif cur_section == "audit" then
+		local audit_nodes: { Node } = {}
+		if #config_events == 0 then
+			table.insert(audit_nodes, note(t("queue.auto_audit_empty"), "muted"))
+		else
+			local items: { Item } = {}
+			for _, ev in config_events do
+				local detail_txt = ev.detail or ""
+				local ok_j, parsed = pcall(tern.json.decode, detail_txt)
+				if ok_j and type(parsed) == "table" then
+					local parts: { string } = {}
+					if type(parsed.actor_type) == "string" and parsed.actor_type ~= "" then
+						table.insert(parts, parsed.actor_type)
+					end
+					if type(parsed.source) == "string" and parsed.source ~= "" then
+						table.insert(parts, parsed.source)
+					end
+					if type(parsed.config_version) == "number" then
+						table.insert(parts, "v" .. tostring(math.floor(parsed.config_version)))
+					end
+					if type(parsed.changes) == "table" then
+						local ck: { string } = {}
+						for k, _ in parsed.changes do
+							table.insert(ck, tostring(k))
+						end
+						table.sort(ck)
+						if #ck > 0 then
+							table.insert(parts, table.concat(ck, ", "))
+						end
+					end
+					if type(parsed.reason) == "string" and parsed.reason ~= "" then
+						table.insert(parts, parsed.reason)
+					end
+					if #parts > 0 then
+						detail_txt = table.concat(parts, " · ")
+					end
+				end
+				table.insert(items, {
+					icon = "list-checks",
+					label = string.format("[%s] %s", ev.actor, ev.action),
+					detail = detail_txt,
+					value = format_ago(ev.created_at),
+				})
+			end
+			table.insert(audit_nodes, ui.list(items))
+		end
+		table.insert(body_nodes, ui.card(t("queue.auto_audit_title"), audit_nodes, { icon = "list-checks" }))
+	end
+
+	local content_pane = ui.node("scroll", { key = "auto-content", role = "omq-auto-content", grow = 1 }, {
+		ui.node("col", { key = "auto-body", role = "omq-auto-body", gap = "md" }, body_nodes),
 	})
+
+	local wrap_children: { Node } = {}
+	if not is_main then
+		table.insert(wrap_children, ui.node("col", { key = "auto-ro", role = "omq-auto-readonly", gap = "xs" }, {
+			ui.card(t("queue.auto_readonly_title"), {
+				note(t("queue.auto_readonly_desc", { branch = meta.target_branch }), "warning"),
+			}, { icon = "warn", tone = "warning" }),
+		}))
+	end
+
+	table.insert(wrap_children, ui.node("row", { key = "auto-shell", role = "omq-auto-shell", grow = 1, align = "stretch" }, {
+		sidebar,
+		content_pane,
+	}))
+
+	-- Draft Diff Preview Panel (toggled from footer)
+	if state.auto_show_diff and #diff_lines > 0 then
+		local d_items: { Item } = {}
+		for _, dl in diff_lines do
+			table.insert(d_items, { icon = "sliders", label = dl, tone = "info" })
+		end
+		table.insert(wrap_children, ui.node("col", { key = "auto-diff-panel", role = "omq-auto-confirm", gap = "xs" }, {
+			ui.card(t("queue.auto_draft_diff_title"), { ui.list(d_items) }, { icon = "list-checks", tone = "info" }),
+		}))
+	end
+
+	-- Confirmation Panel (Weakening Save / Reset / Import Dry-run)
+	local pending = state.auto_pending_confirm
+	if pending ~= nil then
+		local c_title = if pending.kind == "import"
+			then t("queue.auto_confirm_import_title", { mode = pending.import_mode or "merge" })
+			elseif pending.kind == "reset" then t("queue.auto_confirm_reset_title")
+			else t("queue.auto_confirm_save_title")
+		local c_nodes: { Node } = {}
+		if #pending.diff_lines > 0 then
+			table.insert(c_nodes, note(t("queue.auto_confirm_diff_head"), "strong"))
+			local items: { Item } = {}
+			for _, l in pending.diff_lines do
+				table.insert(items, { icon = "sliders", label = l })
+			end
+			table.insert(c_nodes, ui.list(items))
+		end
+		if #pending.weakening_reasons > 0 then
+			table.insert(c_nodes, note(t("queue.auto_confirm_weaken_head"), "strong error"))
+			local witems: { Item } = {}
+			for _, w in pending.weakening_reasons do
+				table.insert(witems, { icon = "warn", label = w, tone = "error" })
+			end
+			table.insert(c_nodes, ui.list(witems))
+		end
+		if pending.suggested_judge_model and pending.suggested_judge_model ~= "" then
+			table.insert(c_nodes, note(t("queue.auto_confirm_suggested_model", { model = pending.suggested_judge_model }), "info"))
+		end
+		if pending.conflicts and #pending.conflicts > 0 then
+			local clbl = if pending.conflict_resolution == "incoming"
+				then t("queue.auto_sens_conflict_incoming")
+				else t("queue.auto_sens_conflict_keep")
+			table.insert(c_nodes, note(t("queue.auto_confirm_conflicts_head", { count = tostring(#pending.conflicts) }) .. ": " .. table.concat(pending.conflicts, ", "), "warning"))
+			table.insert(c_nodes, repo_btn(clbl, "auto_confirm_toggle_conflict", pending.conflict_resolution == "incoming"))
+		end
+		if pending.verify_cmd_pending and pending.verify_cmd_pending ~= "" then
+			local vlbl = if pending.accept_verify_cmd == true
+				then t("queue.auto_confirm_verify_on", { cmd = pending.verify_cmd_pending })
+				else t("queue.auto_confirm_verify_off", { cmd = pending.verify_cmd_pending })
+			table.insert(c_nodes, repo_btn(vlbl, "auto_confirm_toggle_verify", pending.accept_verify_cmd == true))
+		end
+		if #pending.diagnostics > 0 then
+			table.insert(c_nodes, note(t("queue.auto_confirm_diag_head"), "strong muted"))
+			for _, d in pending.diagnostics do
+				table.insert(c_nodes, note("• " .. d, "muted"))
+			end
+		end
+		local apply_variant: ButtonVariant = if #pending.weakening_reasons > 0 then "danger" else "primary"
+		table.insert(c_nodes, row("confirm-acts", {
+			repo_btn(t("queue.auto_confirm_apply"), "auto_confirm_apply", false, apply_variant),
+			free_btn(t("queue.auto_confirm_cancel"), "auto_confirm_cancel", false, "quiet"),
+		}))
+		table.insert(wrap_children, ui.node("col", { key = "auto-confirm", role = "omq-auto-confirm", gap = "xs" }, {
+			ui.card(c_title, c_nodes, { icon = "warn", tone = if #pending.weakening_reasons > 0 then "warning" else "info" }),
+		}))
+	end
+
+	-- Bottom Unified Action Footer
+	local footer_left: { Node } = {
+		repo_btn(t("queue.auto_btn_reset_defaults"), "auto_reset_defaults", false, "quiet"),
+	}
+	if #diff_lines > 0 then
+		table.insert(footer_left, ui.badge(t("queue.auto_draft_dirty", { count = tostring(#diff_lines) }), "warning"))
+		table.insert(footer_left, free_btn(
+			if state.auto_show_diff then t("queue.auto_btn_hide_diff") else t("queue.auto_btn_view_diff", { count = tostring(#diff_lines) }),
+			"auto_toggle_diff",
+			state.auto_show_diff == true,
+			"quiet"
+		))
+	else
+		table.insert(footer_left, ui.badge(t("queue.auto_draft_clean"), "muted"))
+	end
+
+	local save_disabled: (boolean | string) = if not is_main
+		then t("queue.auto_readonly_short")
+		elseif #diff_lines == 0 then true
+		else false
+	local footer_right: { Node } = {
+		free_btn(t("queue.auto_btn_cancel"), "auto_cancel", false, "default"),
+		ui.button(t("queue.auto_btn_save"), {
+			size = "sm",
+			variant = "primary",
+			busy = state.busy_op,
+			disabled = save_disabled,
+			actions = { click = "auto_save" },
+		}),
+	}
+	table.insert(wrap_children, ui.node("row", { key = "auto-footer", role = "omq-auto-footer", justify = "between", align = "center", gap = "sm", wrap = true }, {
+		ui.node("row", { key = "af-left", gap = "xs", align = "center", wrap = true }, footer_left),
+		ui.node("row", { key = "af-right", gap = "xs", align = "center", wrap = true }, footer_right),
+	}))
+
+	return ui.node("col", { key = "automation", role = "omq-auto-wrap", grow = 1 }, wrap_children)
 end
 
 local function build_dock(state: QueueBlockState): Node
@@ -3450,6 +5552,20 @@ end
 local function toggle_automation(state: QueueBlockState)
 	state.automation = not state.automation
 	state.judge_candidate = nil
+	state.auto_pending_confirm = nil
+	state.auto_batch_preview = nil
+	state.auto_show_diff = false
+	if state.automation then
+		state.auto_section = state.auto_section or "policy"
+		if state.snap and state.snap.meta then
+			ensure_auto_draft(state, state.snap, state.snap.meta)
+		end
+		if state.auto_section == "migration" and not state.auto_export_json then
+			fetch_config_export(state)
+		end
+	else
+		state.auto_draft = nil
+	end
 end
 
 -- Load the operator profile on demand in a separate process, never on the heartbeat worker.
@@ -3582,7 +5698,7 @@ tern.block.define("queue", {
 				main = ui.node("col", { key = "err-root", role = "omq-root", gap = "sm", grow = 1 }, {
 					build_toolbar(state),
 					ui.node("empty", {
-						icon = "alert",
+						icon = "warn",
 						title = t("queue.toast_op_failed"),
 						text = state.error_msg,
 					}),
@@ -3725,22 +5841,254 @@ tern.block.define("queue", {
 		if state.automation and act ~= "refresh" then
 			local snap = state.snap
 			if state.busy_op or not snap or not snap.initialized or not snap.meta then return end
-			if act == "judge" then
+			local meta = snap.meta
+			local is_main = is_in_main_worktree(state, snap)
+			local draft = ensure_auto_draft(state, snap, meta)
+
+			if act == "auto_nav" and type(val) == "string" then
+				if val == "policy" or val == "sensitive" or val == "gate" or val == "dispatch" or val == "migration" or val == "audit" then
+					state.auto_section = val
+					if val == "migration" and (not state.auto_export_json or state.auto_export_version ~= meta.config_version) then
+						fetch_config_export(state)
+					end
+				end
+			elseif act == "auto_toggle_diff" then
+				state.auto_show_diff = not state.auto_show_diff
+			elseif act == "auto_cancel" then
+				local _, dlines = compute_draft_patch(meta, draft, snap)
+				state.auto_pending_confirm = nil
+				state.auto_batch_preview = nil
+				state.auto_show_diff = false
+				if #dlines > 0 then
+					state.auto_draft = meta_to_draft(meta, snap)
+					cx:toast("info", t("queue.auto_draft_discarded"))
+				else
+					toggle_automation(state)
+				end
+			elseif act == "auto_confirm_cancel" then
+				state.auto_pending_confirm = nil
+			elseif act == "auto_confirm_toggle_verify" then
+				if state.auto_pending_confirm then
+					state.auto_pending_confirm.accept_verify_cmd = not (state.auto_pending_confirm.accept_verify_cmd == true)
+				end
+			elseif act == "auto_confirm_toggle_conflict" then
+				if state.auto_pending_confirm then
+					state.auto_pending_confirm.conflict_resolution = if state.auto_pending_confirm.conflict_resolution == "incoming" then "keep" else "incoming"
+				end
+			elseif act == "auto_confirm_apply" then
+				execute_pending_confirm(state)
+			elseif act == "auto_save" then
+				run_save_draft_dry_run(state)
+			elseif act == "auto_reset_defaults" then
+				run_reset_defaults_dry_run(state)
+			elseif act == "judge" then
 				if val == "cancel" then
 					state.judge_candidate = nil
+				elseif not is_main then
+					cx:toast("error", t("queue.auto_readonly_short"))
 				elseif val == "preview" or val == "enable" or val == "disable" then
 					configure_judge(state, snap, val)
 				end
-			elseif act == "toggle_auto" then
-				local auto = snap.meta.todo_auto_dispatch
-				execute_block_op(state, { "todo", "auto", if auto then "--off" else "--on" },
-					if auto then t("queue.toast_auto_off") else t("queue.toast_auto_on"), true)
-			elseif act == "config_cooldown" and ensure_main_worktree_before_prompt(state, cx) then
-				cx:open(build_prompt_op_href(state, "config_cooldown", { cwd = state.cwd, current = tostring(snap.meta.todo_cooldown_sec) }), { window = ev.window })
-			elseif act == "member_agent" and (val == "omp" or val == "agy") and val ~= snap.meta.member_agent then
-				execute_block_op(state, { "config", "--member-agent=" .. val }, t("queue.automation_updated"), true)
-			elseif act == "member_fast" and (val == "on" or val == "off") and val ~= snap.meta.member_fast then
-				execute_block_op(state, { "config", "--member-fast=" .. val }, t("queue.automation_updated"), true)
+			elseif act == "draft_policy" and (val == "strict" or val == "tiered") then
+				if not is_main then
+					cx:toast("error", t("queue.auto_readonly_short"))
+					return
+				end
+				draft.judge_policy = val
+				state.auto_pending_confirm = nil
+			elseif act == "draft_thr" and type(val) == "string" then
+				if not is_main then
+					cx:toast("error", t("queue.auto_readonly_short"))
+					return
+				end
+				local dim, delta_s = string.match(val, "^([^:]+):([%+%-]?%d+)$")
+				local delta = tonumber(delta_s or "")
+				if dim and delta then
+					if dim == "review" then
+						draft.judge_review_pct = math.clamp(draft.judge_review_pct + delta, 1, 100)
+					elseif dim == "tests" then
+						draft.judge_tests_pct = math.clamp(draft.judge_tests_pct + delta, 1, 100)
+					elseif dim == "sensitive" then
+						draft.judge_sensitive_pct = math.clamp(draft.judge_sensitive_pct + delta, 1, 100)
+					end
+					state.auto_pending_confirm = nil
+				end
+			elseif act == "draft_thr_prompt" and type(val) == "string" then
+				if not is_main then
+					cx:toast("error", t("queue.auto_readonly_short"))
+					return
+				end
+				local cur_v = if val == "review" then draft.judge_review_pct elseif val == "tests" then draft.judge_tests_pct else draft.judge_sensitive_pct
+				local dname = if val == "review" then t("queue.auto_thr_review") elseif val == "tests" then t("queue.auto_thr_tests") else t("queue.auto_thr_sensitive")
+				cx:open(build_prompt_op_href(state, "auto_threshold", { cwd = state.cwd, dim = val, name = dname, current = tostring(cur_v) }), { window = ev.window })
+			elseif act == "draft_thr_reset" then
+				if not is_main then
+					cx:toast("error", t("queue.auto_readonly_short"))
+					return
+				end
+				draft.judge_review_pct = 85
+				draft.judge_tests_pct = 80
+				draft.judge_sensitive_pct = 85
+				state.auto_pending_confirm = nil
+			elseif act == "auto_sens_search" then
+				cx:open(build_prompt_op_href(state, "auto_sens_search", { cwd = state.cwd, current = state.auto_sens_search or "" }), { window = ev.window })
+			elseif act == "auto_sens_search_clear" then
+				state.auto_sens_search = ""
+			elseif act == "auto_sens_source" and type(val) == "string" then
+				state.auto_sens_source = val
+			elseif act == "auto_sens_toggle_desc" and type(val) == "string" then
+				local idx = tonumber(val)
+				local r = if idx then draft.sensitive_rules[idx] else nil
+				if r then
+					state.auto_sens_expanded = if state.auto_sens_expanded == r.pattern then nil else r.pattern
+				end
+			elseif act == "auto_glob_add" then
+				if not is_main then
+					cx:toast("error", t("queue.auto_readonly_short"))
+					return
+				end
+				cx:open(build_prompt_op_href(state, "auto_glob_add", { cwd = state.cwd }), { window = ev.window })
+			elseif act == "auto_glob_edit" and type(val) == "string" then
+				if not is_main then
+					cx:toast("error", t("queue.auto_readonly_short"))
+					return
+				end
+				local idx = tonumber(val)
+				if idx and draft.sensitive_rules[idx] then
+					local r = draft.sensitive_rules[idx]
+					local encoded_cur = r.pattern
+					if r.name ~= "" or r.description ~= "" then
+						encoded_cur = r.pattern .. " | " .. r.name .. (if r.description ~= "" then (" | " .. r.description) else "")
+					end
+					cx:open(build_prompt_op_href(state, "auto_glob_edit", { cwd = state.cwd, index = tostring(idx), current = encoded_cur }), { window = ev.window })
+				end
+			elseif act == "auto_glob_del" and type(val) == "string" then
+				if not is_main then
+					cx:toast("error", t("queue.auto_readonly_short"))
+					return
+				end
+				local idx = tonumber(val)
+				if idx and draft.sensitive_rules[idx] then
+					table.remove(draft.sensitive_rules, idx)
+					state.auto_pending_confirm = nil
+				end
+			elseif act == "auto_glob_batch" then
+				if not is_main then
+					cx:toast("error", t("queue.auto_readonly_short"))
+					return
+				end
+				cx:open(build_prompt_op_href(state, "auto_glob_batch", { cwd = state.cwd }), { window = ev.window })
+			elseif act == "auto_batch_toggle_conflict" then
+				if state.auto_batch_preview then
+					state.auto_batch_preview.conflict_resolution = if state.auto_batch_preview.conflict_resolution == "incoming" then "keep" else "incoming"
+				end
+			elseif act == "auto_batch_apply" then
+				if is_main and state.auto_batch_preview then
+					local added_n, total_n = apply_batch_preview(draft, state.auto_batch_preview)
+					state.auto_batch_preview = nil
+					state.auto_pending_confirm = nil
+					cx:toast("success", t("queue.auto_sens_batch_added", { added = tostring(added_n), total = tostring(total_n) }))
+				end
+			elseif act == "auto_batch_cancel" then
+				state.auto_batch_preview = nil
+			elseif act == "auto_glob_copy" then
+				local lines: { string } = {}
+				for _, r in draft.sensitive_rules do
+					if r.name ~= "" or r.description ~= "" then
+						table.insert(lines, r.pattern .. " | " .. r.name .. (if r.description ~= "" then (" | " .. r.description) else ""))
+					else
+						table.insert(lines, r.pattern)
+					end
+				end
+				pcall(function()
+					cx:copy(table.concat(lines, "\n"))
+				end)
+				cx:toast("success", t("queue.auto_sens_copied", { count = tostring(#draft.sensitive_rules) }))
+			elseif act == "auto_glob_reset" then
+				if not is_main then
+					cx:toast("error", t("queue.auto_readonly_short"))
+					return
+				end
+				local defs: { SensitiveRule } = {}
+				for _, g in default_globs_for_snap(snap) do
+					table.insert(defs, { pattern = g, name = "", description = "", source = "default" })
+				end
+				draft.sensitive_rules = defs
+				state.auto_pending_confirm = nil
+			elseif act == "auto_sens_test_mode" and (val == "draft" or val == "saved") then
+				state.auto_test_use_draft = (val == "draft")
+			elseif act == "auto_sensitive_test" then
+				local prev_q = if state.auto_sensitive_test then state.auto_sensitive_test.query else ""
+				cx:open(build_prompt_op_href(state, "auto_sensitive_test", { cwd = state.cwd, current = prev_q }), { window = ev.window })
+			elseif act == "auto_sensitive_test_mr" then
+				local req = find_selected_request(state)
+				if req and #(req.changed_files or {}) > 0 then
+					run_sensitive_match_test(state, req.changed_files, "#MR" .. tostring(req.id) .. " (" .. tostring(#req.changed_files) .. ")")
+				end
+			elseif act == "auto_sens_test_clear" then
+				state.auto_sensitive_test = nil
+			elseif act == "auto_target_branch" then
+				if not is_main then
+					cx:toast("error", t("queue.auto_readonly_short"))
+					return
+				end
+				cx:open(build_prompt_op_href(state, "auto_target_branch", { cwd = state.cwd, current = draft.target_branch }), { window = ev.window })
+			elseif act == "auto_verify_cmd" then
+				if not is_main then
+					cx:toast("error", t("queue.auto_readonly_short"))
+					return
+				end
+				cx:open(build_prompt_op_href(state, "auto_verify_cmd", { cwd = state.cwd, current = draft.verify_cmd }), { window = ev.window })
+			elseif act == "draft_max_rounds" and type(val) == "string" then
+				if not is_main then
+					cx:toast("error", t("queue.auto_readonly_short"))
+					return
+				end
+				local rn = tonumber(val)
+				if rn and rn >= 1 and rn <= 20 then
+					draft.max_rounds = math.floor(rn)
+					state.auto_pending_confirm = nil
+				end
+			elseif act == "auto_max_rounds" then
+				if not is_main then
+					cx:toast("error", t("queue.auto_readonly_short"))
+					return
+				end
+				cx:open(build_prompt_op_href(state, "auto_max_rounds", { cwd = state.cwd, current = tostring(draft.max_rounds) }), { window = ev.window })
+			elseif act == "draft_merge_strategy" and (val == "ff-first" or val == "no-ff" or val == "ff-only") then
+				if not is_main then
+					cx:toast("error", t("queue.auto_readonly_short"))
+					return
+				end
+				draft.merge_strategy = val
+				state.auto_pending_confirm = nil
+			elseif act == "draft_todo_auto" and (val == "on" or val == "off") then
+				if not is_main then
+					cx:toast("error", t("queue.auto_readonly_short"))
+					return
+				end
+				draft.todo_auto_dispatch = (val == "on")
+				state.auto_pending_confirm = nil
+			elseif act == "auto_cooldown" then
+				if not is_main then
+					cx:toast("error", t("queue.auto_readonly_short"))
+					return
+				end
+				cx:open(build_prompt_op_href(state, "auto_cooldown", { cwd = state.cwd, current = tostring(draft.todo_cooldown_sec) }), { window = ev.window })
+			elseif act == "draft_member_agent" and (val == "omp" or val == "agy") then
+				if not is_main then
+					cx:toast("error", t("queue.auto_readonly_short"))
+					return
+				end
+				draft.member_agent = val
+				state.auto_pending_confirm = nil
+			elseif act == "draft_member_fast" and (val == "on" or val == "off") then
+				if not is_main then
+					cx:toast("error", t("queue.auto_readonly_short"))
+					return
+				end
+				draft.member_fast = val
+				state.auto_pending_confirm = nil
 			elseif act == "member_budget" and val then
 				local peer = main_runtime(snap)
 				local count = tonumber(val)
@@ -3752,12 +6100,33 @@ tern.block.define("queue", {
 					if not reply.ok then cx:toast("error", t("queue.toast_op_failed"), reply.error) end
 					refresh_dir(state.cwd, nil, nil)
 				end)
+			elseif act == "auto_export_refresh" then
+				fetch_config_export(state)
+			elseif act == "auto_export_copy" then
+				if type(state.auto_export_json) == "string" and state.auto_export_json ~= "" then
+					pcall(function()
+						cx:copy(state.auto_export_json)
+					end)
+					cx:toast("success", t("queue.auto_mig_copied"))
+				else
+					fetch_config_export(state)
+				end
+			elseif act == "auto_import_merge" or act == "auto_import_overwrite" then
+				if not is_main then
+					cx:toast("error", t("queue.auto_readonly_short"))
+					return
+				end
+				local mode = if act == "auto_import_overwrite" then "overwrite" else "merge"
+				cx:open(build_prompt_op_href(state, "auto_import_json", { cwd = state.cwd, mode = mode }), { window = ev.window })
 			end
 			return
 		end
 		if act == "refresh" then
 			state.loading = true
 			safe_render_block(state)
+			if state.automation and state.auto_section == "migration" then
+				fetch_config_export(state)
+			end
 			refresh_dir(state.cwd, function(snap, err)
 				state.loading = false
 				if not snap and err and running_blocks[state.cx.pane] == state then
@@ -4375,7 +6744,7 @@ local function build_diff_left_pane(state: DiffBlockState): Node
 			then t("diff.binary_short")
 			else string.format("+%d -%d", tonumber(f.added) or 0, tonumber(f.deleted) or 0)
 		local path_cell: Cell = if f.sensitive == true
-			then { text = f.path, icon = "alert", tone = "error" }
+			then { text = f.path, icon = "shield-alert", tone = "error" }
 			else { text = f.path, icon = "file" }
 		table.insert(rows, {
 			id = "file:" .. f.path,
@@ -4476,7 +6845,7 @@ local function build_diff_right_pane(state: DiffBlockState): Node
 		if state.truncated then
 			table.insert(body_nodes, ui.card(t("diff.truncated_title"), {
 				ui.text(t("diff.truncated_desc")),
-			}, { icon = "alert", tone = "warning" }))
+			}, { icon = "warn", tone = "warning" }))
 		end
 		local patch_node = build_diff_patch_node(state.patch, sel.path, state.diff_mode)
 		table.insert(body_nodes, ui.card(sel.path, {
@@ -4620,7 +6989,7 @@ tern.block.define("diff", {
 				main = ui.node("col", { key = "diff-err-root", role = "omq-root", gap = "sm", grow = 1 }, {
 					build_diff_toolbar(state),
 					ui.node("empty", {
-						icon = "alert",
+						icon = "warn",
 						title = t("diff.error_title"),
 						text = state.error_msg,
 					}),

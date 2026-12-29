@@ -5,22 +5,34 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
+	DEFAULT_JUDGE_REVIEW_PCT,
+	DEFAULT_JUDGE_SENSITIVE_PCT,
+	DEFAULT_JUDGE_TESTS_PCT,
+	PORTABLE_CONFIG_SCHEMA,
 	SCHEMA_VERSION,
+	applyConfigImport,
 	claimNextRequest,
+	classifyConfigWeakening,
 	computeChangedFiles,
 	executeLocalMerge,
+	exportPortableConfig,
 	finalizeVerification,
+	getConfigInspection,
 	getMeta,
 	getQueueSummary,
 	humanGateOverride,
 	initQueue,
 	joinSession,
 	issueReworkOrder,
+	matchSensitiveDetails,
 	openDb,
+	planAndUpdateConfig,
+	planConfigImport,
 	pollWakeAndPendingWork,
 	reconcileStaleLocks,
 	recordVerdict,
 	resolveRepoPaths,
+	runMergeCli,
 	setPausedState,
 	submitMergeRequest,
 	syncTodoTaskOnMrChange,
@@ -839,5 +851,367 @@ describe("store.ts P0 state machine hardening", () => {
 
 		// 5) Both <= 0 -> Python rejects with clear error
 		expect(() => todoAssign(mainDir, { id: 0, cardLine: -1, branch: "feat/b" })).toThrow(/正整数/);
+	});
+
+	test("legacy upgrade preserves strict(95/95/95), history MRs/peers, maps blocked_globs to sensitive_rules, and keeps thresholds across tiered->strict->tiered", () => {
+		const { paths } = initQueue(mainDir, "echo verify", "main");
+		joinSession(mainDir, "00000000-0000-4000-8000-000000000011");
+		commitFile(devADir, "old.ts", "export const old = 1;\n", "old commit");
+		const oldMr = submitMergeRequest(devADir, "old mr", "tested").request;
+
+		// Simulate pre-upgrade DB missing new columns/meta keys
+		const rawDb = openDb(paths.dbPath, false);
+		try {
+			rawDb
+				.query(
+					"DELETE FROM queue_meta WHERE key IN ('judge_review_pct','judge_tests_pct','judge_sensitive_pct','config_version','sensitive_rules','judge_policy')",
+				)
+				.run();
+			rawDb
+				.query("INSERT OR REPLACE INTO queue_meta(key, value) VALUES ('blocked_globs', ?)")
+				.run(JSON.stringify(["*security*", "custom/billing/**"]));
+		} finally {
+			rawDb.close();
+		}
+
+		const summary = getQueueSummary(mainDir);
+		const meta = summary.meta!;
+		expect(meta.judge_policy).toBe("strict");
+		expect(meta.effective_judge_thresholds).toEqual({ review_pct: 95, tests_pct: 95, sensitive_pct: 95 });
+		expect(meta.judge_review_pct).toBe(DEFAULT_JUDGE_REVIEW_PCT);
+		expect(meta.judge_tests_pct).toBe(DEFAULT_JUDGE_TESTS_PCT);
+		expect(meta.judge_sensitive_pct).toBe(DEFAULT_JUDGE_SENSITIVE_PCT);
+		expect(meta.config_version).toBe(1);
+		expect(summary.requests.find(r => r.id === oldMr.id)?.review_detail).toBeNull();
+		expect(summary.peers.some(p => p.session_id === "00000000-0000-4000-8000-000000000011")).toBe(true);
+
+		const byPat = new Map(meta.sensitive_rules.map(r => [r.pattern, r]));
+		expect(byPat.get("*security*")?.source).toBe("default");
+		expect(byPat.get("custom/billing/**")?.source).toBe("custom");
+		expect(byPat.get("custom/billing/**")?.description).toBe("");
+
+		// Strict rejects custom threshold modification without switching to tiered
+		expect(() => updateQueueConfig(mainDir, { judge_review_pct: 90 })).toThrow(/strict|tiered/i);
+
+		// Invalid threshold values rejected without polluting stored config
+		updateQueueConfig(mainDir, { judge_policy: "tiered" });
+		for (const bad of [0, -1, 101, 85.5, Number.NaN, Number.POSITIVE_INFINITY, "" as any, "abc" as any]) {
+			expect(() => updateQueueConfig(mainDir, { judge_review_pct: bad })).toThrow();
+		}
+		expect(getQueueSummary(mainDir).meta!.judge_review_pct).toBe(85);
+
+		// tiered -> custom (91/84/89) -> strict (effective 95/95/95) -> tiered (restores 91/84/89)
+		updateQueueConfig(mainDir, { judge_review_pct: 91, judge_tests_pct: 84, judge_sensitive_pct: 89 });
+		const strictMeta = updateQueueConfig(mainDir, { judge_policy: "strict" });
+		expect(strictMeta.effective_judge_thresholds).toEqual({ review_pct: 95, tests_pct: 95, sensitive_pct: 95 });
+		expect(strictMeta.judge_review_pct).toBe(91);
+		const tieredAgain = updateQueueConfig(mainDir, { judge_policy: "tiered" });
+		expect(tieredAgain.effective_judge_thresholds).toEqual({ review_pct: 91, tests_pct: 84, sensitive_pct: 89 });
+
+		// Optimistic lock expected_config_version rejects stale overwrite & records structured audit event
+		const curVer = tieredAgain.config_version;
+		expect(() => updateQueueConfig(mainDir, { max_rounds: 4, expected_config_version: curVer - 1 })).toThrow(/版本冲突|config_version/);
+		const bumped = updateQueueConfig(mainDir, { max_rounds: 4, expected_config_version: curVer });
+		expect(bumped.config_version).toBe(curVer + 1);
+		const policyFile = JSON.parse(fs.readFileSync(paths.policyPath, "utf-8"));
+		expect(policyFile.config_version).toBe(curVer + 1);
+		expect(policyFile.judge_review_pct).toBe(91);
+
+		const afterSummary = getQueueSummary(mainDir);
+		expect(afterSummary.config_events.length).toBeGreaterThan(0);
+		const auditDetail = JSON.parse(afterSummary.config_events[0]!.detail);
+		expect(auditDetail.config_version).toBe(curVer + 1);
+		expect(auditDetail.changes).toBeTruthy();
+
+		// Multi-worktree shares config; separate repo is strictly isolated
+		expect(getConfigInspection(devADir).meta.judge_review_pct).toBe(91);
+		expect(getConfigInspection(devADir).permissions.can_write).toBe(false);
+
+		const isolatedDir = path.join(tmp, "other-repo");
+		fs.mkdirSync(isolatedDir, { recursive: true });
+		git(isolatedDir, "init", "-q", "-b", "main");
+		git(isolatedDir, "config", "user.name", "Test Engineer");
+		git(isolatedDir, "config", "user.email", "engineer@example.com");
+		commitFile(isolatedDir, "f.txt", "x\n", "init");
+		initQueue(isolatedDir, "", "main");
+		expect(getQueueSummary(isolatedDir).meta!.judge_policy).toBe("strict");
+		expect(getQueueSummary(isolatedDir).meta!.judge_review_pct).toBe(85);
+	});
+
+	test("TS and Python sensitive_rules matching (separators, case, basename, wildcards, multi-rule, git rename) and conflicts are 100% consistent", () => {
+		const { paths } = initQueue(mainDir, "echo verify", "main");
+		const rules = [
+			{ pattern: "core/payment/**", name: "Payment", description: "Check idempotency", source: "custom" as const },
+			{ pattern: "*billing*", name: "Billing", description: "Check ledger", source: "custom" as const },
+			{ pattern: "config/?.env", name: "ShortEnv", description: "No secrets", source: "custom" as const },
+		];
+		const updated = updateQueueConfig(mainDir, { sensitive_rules_add: rules });
+		expect(updated.blocked_globs).toEqual(updated.sensitive_rules.map(r => r.pattern));
+
+		// Legacy blocked_globs_add preserves existing name/description and deduplicates
+		const afterLegacyAdd = updateQueueConfig(mainDir, { blocked_globs_add: ["core/payment/**", "ops/deploy/*"] });
+		const payRule = afterLegacyAdd.sensitive_rules.find(r => r.pattern === "core/payment/**");
+		expect(payRule?.name).toBe("Payment");
+		expect(payRule?.description).toBe("Check idempotency");
+
+		// Conflict on same pattern with different non-empty description does NOT silently overwrite
+		const mainSid = "00000000-0000-4000-8000-000000000099";
+		joinSession(mainDir, mainSid);
+		const keepRes = planAndUpdateConfig(
+			mainDir,
+			{
+				sensitive_rules_add: [
+					{ pattern: "core/payment/**", name: "NewPayment", description: "Override desc", source: "imported" },
+				],
+			},
+			{ sessionId: mainSid, pid: process.pid, agentKind: "main", channel: "omp-tool", dryRun: false },
+		);
+		expect(keepRes.conflicts.length).toBe(1);
+		expect(keepRes.after.sensitive_rules.find(r => r.pattern === "core/payment/**")?.description).toBe("Check idempotency");
+
+		// Incoming resolution is classified as weakening (overwriting existing description)
+		const incPreview = planAndUpdateConfig(
+			mainDir,
+			{
+				sensitive_rules_add: [
+					{ pattern: "core/payment/**", name: "NewPayment", description: "Override desc", source: "imported" },
+				],
+				conflict_resolution: "incoming",
+			},
+			{ sessionId: mainSid, pid: process.pid, agentKind: "main", channel: "omp-tool", dryRun: true },
+		);
+		expect(incPreview.is_weakening).toBe(true);
+
+		// Cross-engine parity: TS matchSensitiveDetails === Python match-sensitive
+		const testPaths = [
+			"./CORE\\Payment\\Billing_Auth.ts",
+			"src/normal.ts",
+			"config/a.env",
+			"config/ab.env",
+			"docs/SECURITY.md",
+			"ops/deploy/release.sh",
+		];
+		const tsMatch = matchSensitiveDetails(testPaths, keepRes.after.sensitive_rules);
+		const pyMatch = runMergeCli(mainDir, ["match-sensitive", `--paths-json=${JSON.stringify(testPaths)}`]);
+		expect(pyMatch.hits).toEqual(tsMatch.hits);
+		expect(pyMatch.rule_hits).toEqual(tsMatch.rule_hits);
+		expect(pyMatch.matches).toEqual(tsMatch.matches);
+		expect(tsMatch.hits).toContain("CORE/Payment/Billing_Auth.ts");
+		expect(tsMatch.hits).toContain("config/a.env");
+		expect(tsMatch.hits).not.toContain("config/ab.env");
+		expect(tsMatch.matches.find(m => m.file === "CORE/Payment/Billing_Auth.ts")?.rules).toEqual(
+			expect.arrayContaining(["core/payment/**", "*billing*", "*auth*"]),
+		);
+
+		// Git rename parity: renaming a sensitive file to a neutral path MUST include both old and new paths in TS & Python
+		commitFile(mainDir, "core/payment/gate.ts", "export const g = 1;\n", "add sensitive file");
+		git(devADir, "merge", "--ff-only", "main");
+		fs.mkdirSync(path.join(devADir, "utils"), { recursive: true });
+		git(devADir, "mv", "core/payment/gate.ts", "utils/neutral_gate.ts");
+		git(devADir, "commit", "-qm", "rename sensitive file");
+		const headSha = git(devADir, "rev-parse", "HEAD");
+		const { files: tsFiles } = computeChangedFiles(mainDir, "main", headSha);
+		expect(tsFiles).toContain("core/payment/gate.ts");
+		expect(tsFiles).toContain("utils/neutral_gate.ts");
+
+		// Submit via Python CLI & verify Python also detects old sensitive path
+		const pySub = runMergeCli(devADir, ["submit", "--summary", "rename parity"]);
+		expect(pySub.request.changed_files).toContain("core/payment/gate.ts");
+		expect(pySub.request.changed_files).toContain("utils/neutral_gate.ts");
+		expect(pySub.request.sensitive_hits).toContain("core/payment/gate.ts");
+
+		// Enable judge_model and verify claimNextRequest surfaces rule name & description
+		const db = openDb(paths.dbPath, false);
+		try {
+			db.query("INSERT OR REPLACE INTO queue_meta(key, value) VALUES ('judge_model', 'google/test-judge')").run();
+			db.query("UPDATE merge_requests SET status = 'QUEUED' WHERE id = ?").run(pySub.request.id);
+		} finally {
+			db.close();
+		}
+		const claimed = claimNextRequest(mainDir);
+		expect(claimed.claimed).toBe(true);
+		expect(claimed.request?.sensitive_matches?.some(m => m.rules.includes("core/payment/**"))).toBe(true);
+		expect(claimed.request?.review_guidance).toContain("Payment");
+		expect(claimed.request?.review_guidance).toContain("Check idempotency");
+	});
+
+	test("executeLocalMerge rejects stale APPROVED MR after policy tightening or new sensitive rule, and verify failure rolls back cleanly", () => {
+		const { paths } = initQueue(mainDir, "echo verify", "main");
+		updateQueueConfig(mainDir, { judge_policy: "tiered", judge_model: "google/test-judge" });
+		commitFile(devADir, "feature_x.ts", "export const x = 1;\n", "feat x");
+		const sub = submitMergeRequest(devADir, "feat x", "unit ok").request;
+		const baseMainHead = git(mainDir, "rev-parse", "HEAD");
+
+		// Mark APPROVED with tiered 85/80/85 review_detail snapshot
+		const db = openDb(paths.dbPath, false);
+		try {
+			const snap = {
+				decision_source: "judge",
+				judge_model: "google/test-judge",
+				judge_policy: "tiered",
+				thresholds: { review_pct: 85, tests_pct: 80, sensitive_pct: 85 },
+				scores: { review: 0.88, tests: 0.85, sensitive: null },
+				passed: { review: true, tests: true, sensitive: null },
+				sensitive_applicable: false,
+				sensitive_hits: [],
+				sensitive_matches: [],
+				risk_route: "clear",
+				verdict: "approved",
+				outcome: "APPROVED",
+				reason: "ok",
+				suggested_evidence: "",
+				round: 1,
+				max_rounds: 3,
+				remaining_rounds: 2,
+				human_override: false,
+				reviewed_at: Date.now(),
+			};
+			db.query("UPDATE merge_requests SET status = 'APPROVED', human_override = 0, review_detail_json = ? WHERE id = ?").run(
+				JSON.stringify(snap),
+				sub.id,
+			);
+		} finally {
+			db.close();
+		}
+
+		// Tightening review threshold from 85 -> 90 must block merge of stale APPROVED MR
+		updateQueueConfig(mainDir, { judge_review_pct: 90 });
+		expect(() => executeLocalMerge(mainDir, sub.id)).toThrow(/失效|门槛|调严|重新审校/);
+		expect(git(mainDir, "rev-parse", "HEAD")).toBe(baseMainHead);
+
+		// Restore threshold to 85, then add new sensitive rule matching feature_x.ts -> must also block merge!
+		updateQueueConfig(mainDir, { judge_review_pct: 85, blocked_globs_add: ["*feature_x*"] });
+		expect(() => executeLocalMerge(mainDir, sub.id)).toThrow(/敏感路径|重新审校/);
+		expect(git(mainDir, "rev-parse", "HEAD")).toBe(baseMainHead);
+
+		// Remove the extra rule -> merge proceeds, then verify failure rolls back main HEAD cleanly!
+		updateQueueConfig(mainDir, { blocked_globs_remove: ["*feature_x*"] });
+		const merged = executeLocalMerge(mainDir, sub.id);
+		expect(merged.request.status).toBe("VERIFYING");
+		expect(git(mainDir, "rev-parse", "HEAD")).not.toBe(baseMainHead);
+
+		const failed = finalizeVerification(mainDir, sub.id, false, "compile error");
+		expect(failed.request.status).toBe("CHANGES_REQUESTED");
+		expect(git(mainDir, "rev-parse", "HEAD")).toBe(baseMainHead);
+	});
+
+	test("portable config export/import strips secrets/runtime/judge_model, gates verify_cmd, and round-trips TS <-> Python", () => {
+		initQueue(mainDir, "cmake --build build", "main");
+		const mainSid = "00000000-0000-4000-8000-000000000077";
+		joinSession(mainDir, mainSid);
+		updateQueueConfig(mainDir, {
+			judge_model: "google/gemini-decision-2",
+			judge_policy: "tiered",
+			judge_review_pct: 87,
+			judge_tests_pct: 82,
+			judge_sensitive_pct: 90,
+			sensitive_rules_add: [{ pattern: "ops/release/**", name: "Release", description: "Check tag", source: "custom" }],
+		});
+
+		const exported = exportPortableConfig(mainDir);
+		expect(exported.schema).toBe(PORTABLE_CONFIG_SCHEMA);
+		expect(exported.suggested_judge_model).toBe("google/gemini-decision-2");
+		expect((exported.config as any).judge_model).toBeUndefined();
+		expect((exported.config as any).session_id).toBeUndefined();
+		expect((exported.config as any).pid).toBeUndefined();
+		expect(JSON.stringify(exported)).not.toContain(mainSid);
+
+		// Prepare a clean target repo with an existing conflicting rule
+		const dst = path.join(tmp, "dst-import-repo");
+		fs.mkdirSync(dst, { recursive: true });
+		git(dst, "init", "-q", "-b", "main");
+		git(dst, "config", "user.name", "Test Engineer");
+		git(dst, "config", "user.email", "engineer@example.com");
+		commitFile(dst, "init.txt", "hi\n", "init");
+		initQueue(dst, "", "main");
+		const dstSid = "00000000-0000-4000-8000-000000000088";
+		joinSession(dst, dstSid);
+		updateQueueConfig(dst, {
+			sensitive_rules_add: [
+				{ pattern: "ops/release/**", name: "LocalRelease", description: "Local rule", source: "custom" },
+				{ pattern: "local/only/**", name: "LocalOnly", description: "", source: "custom" },
+			],
+		});
+
+		// Incompatible schema rejected
+		expect(() => planConfigImport(dst, { schema: "tern-omp-merge-config/v99", config: {} })).toThrow(/schema/i);
+
+		// Inject forbidden keys and test TS import plan & apply
+		const poisoned = {
+			...exported,
+			config: {
+				...exported.config,
+				api_key: "sk-secret",
+				judge_model: "evil/model",
+				session_id: "fake-sess",
+				pid: 12345,
+				human_override: true,
+			},
+		};
+		const plan = planConfigImport(dst, poisoned, "merge", false, "keep");
+		expect(plan.verify_cmd_pending).toEqual({ incoming: "cmake --build build", current: "", skipped: true });
+		expect(plan.suggested_judge_model_hint).toBe("google/gemini-decision-2");
+		expect(plan.is_weakening).toBe(true);
+		expect(plan.conflicts.length).toBe(1);
+		expect(plan.ignored_fields).toEqual(expect.arrayContaining(["api_key", "judge_model", "session_id", "pid", "human_override"]));
+
+		// agy-cli channel cannot execute weakening import
+		expect(() =>
+			applyConfigImport(dst, poisoned, {
+				mode: "merge",
+				acceptVerifyCmd: false,
+				confirmWeakening: false,
+				allowWeakening: false,
+				sessionId: dstSid,
+				pid: process.pid,
+				agentKind: "main",
+			}),
+		).toThrow(/削弱|确认/);
+
+		// Confirmed apply without acceptVerifyCmd skips verify_cmd, preserves local description & never enables judge_model
+		const applied = applyConfigImport(dst, poisoned, {
+			mode: "merge",
+			acceptVerifyCmd: false,
+			confirmWeakening: true,
+			userAuthorized: true,
+			sessionId: dstSid,
+			pid: process.pid,
+			agentKind: "main",
+		});
+		expect(applied.meta.verify_cmd).toBe("");
+		expect(applied.meta.judge_model).toBe("");
+		expect(applied.meta.judge_review_pct).toBe(87);
+		expect(applied.meta.blocked_globs).toContain("local/only/**");
+		expect(applied.meta.sensitive_rules.find(r => r.pattern === "ops/release/**")?.name).toBe("LocalRelease");
+
+		// Cross-engine: Python config-export -> TS planConfigImport works seamlessly
+		const pyExport = runMergeCli(mainDir, ["config-export"]);
+		expect(pyExport.export.schema).toBe(PORTABLE_CONFIG_SCHEMA);
+		const pyToTsPlan = planConfigImport(dst, pyExport.export, "merge", true, "incoming");
+		expect(pyToTsPlan.mode).toBe("merge");
+		expect(pyToTsPlan.verify_cmd_pending).toEqual({ incoming: "cmake --build build", current: "", skipped: false });
+		expect(pyToTsPlan.conflicts.length).toBe(1);
+	});
+
+	test("classifyConfigWeakening flags all 6 weakening categories", () => {
+		initQueue(mainDir, "cmake --build build", "main");
+		const base = getQueueSummary(mainDir).meta!;
+		expect(
+			classifyConfigWeakening(base, {
+				...base,
+				judge_policy: "tiered",
+				effective_judge_thresholds: { review_pct: 85, tests_pct: 80, sensitive_pct: 85 },
+			}).length,
+		).toBeGreaterThan(0);
+		expect(classifyConfigWeakening(base, { ...base, verify_cmd: "" }).length).toBeGreaterThan(0);
+		expect(classifyConfigWeakening(base, { ...base, target_branch: "develop" }).length).toBeGreaterThan(0);
+		expect(classifyConfigWeakening({ ...base, judge_model: "google/j1" }, { ...base, judge_model: "" }).length).toBeGreaterThan(0);
+		expect(
+			classifyConfigWeakening(base, {
+				...base,
+				blocked_globs: base.blocked_globs.slice(1),
+				sensitive_rules: base.sensitive_rules.slice(1),
+			}).length,
+		).toBeGreaterThan(0);
 	});
 });

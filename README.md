@@ -36,27 +36,23 @@
 
   * 本地试合入前记录 `pre_merge_main_sha`，归档通过时要求当前 HEAD 仍为该笔合入提交；门禁构建失败时仅在能安全回退时执行 `git reset --keep`；通过后止步于本地 `MERGED` 状态，绝不自动执行 `git push`。
 
-* **原生精确范围差异审查块 (`omp-merge.diff`) + 可选外部差异审查扩展 (`~/.omp/omp-merge.json`)**：
+* **原生系统 Git 范围差异审查 (`omp-merge.diff`) + 不可读源码差异阻断 + 可选展示块 (`~/.omp/omp-merge.json`)**：
 
-  * **常规环境（未配置外部扩展）**：`claim` 直接生成标准 `git diff <base>...<head>`，未启用 judge 时 `verdict=approved` 无需额外校验。在单据页或关联 MR 的任务页按 `d` 打开 **`omp-merge.diff`**，按单据锁定的 `base...head` 显示变更文件与补丁，提交列表取 `base..head`。即使单据已不在当前列表内，任务仍可查看原范围；源工作树已删除时从主工作树读取提交。范围视图不可用时会报错，不会把工作区改动当成提交差异。
+  * **直接走系统 Git 审查**：`claim` 直接使用系统 Git 生成标准 `git diff <base>...<head>`，不依赖任何外部审查 provider、`esafenet.exe` 或 `tern-esafenet-diff.exe`（状态轮询零探测开销）。在单据页或关联 MR 的任务页按 `d` 默认打开 **`omp-merge.diff`**，按单据锁定的 `base...head` 显示变更文件与补丁，提交列表取 `base..head`。
 
-  * **按需挂载**：可在 `~/.omp/omp-merge.json`（或环境变量 `OMP_MERGE_CONFIG`；设为 `off`/`none`/`0` 可临时禁用）中声明：
+  * **不可读源码阻断与二进制资源兼容**：认领与审批阶段直接通过系统 Git 检查变更源码文件可读性。若源码文件被 Git 判定为二进制差异或含密文头/二进制控制字节（如未解密密文、损坏源码或 `-diff` 属性掩盖差异），禁止自动审批并自动转入 `BLOCKED_HUMAN` 交人工裁决；普通二进制资源（如 `.png`、`.ico`、`.dll`、`.woff2`、`.pdf`、`.zip`、`.bin` 等）正常放行，不被误伤。
+
+  * **可选纯展示层 `tern_diff_block`**：可在 `~/.omp/omp-merge.json`（或环境变量 `OMP_MERGE_CONFIG`；设为 `off`/`none`/`0` 可临时禁用）中声明按 `d` 时优先打开的 Tern 差异展示块（纯 UI 偏好，不介入合入审查或审批；对应展示插件未安装时自动回退原生视图）：
 
     ```json
     {
       "schema": 1,
-      "review_provider": ["python", "-B", "-E", "/path/to/custom_review_provider.py"],
-      "tern_diff_block": "custom-diff.review"
+      "tern_diff_block": "esafenet-diff.review"
     }
     ```
 
-  * **JSON CLI 契约（Fail-Closed）**：仅在 `claim` 和 `verdict=approved` 两个低频节点调用外部扩展（状态轮询零调用）：
-    * `plan --cwd <dir> --base <sha> --head <sha>`：输出 `{"ok": true, "mode": "plain"|"custom"|"blocked", "cmd": "...", "argv": [[...]], "commits": [...], "provider": {...}|null, "reason": "...", "message": "..."}`。
-    * `verify --cwd <dir> --base <sha> --head <sha>`：通过时退出码 `0` 并输出 `{"ok": true}`；阻断或失败时退出码非 `0` 并输出 `{"ok": false, "error": "..."}`。
-    * 配置文件非法/缺失、扩展启动失败、返回非零或输出非有效 JSON 时，一律 Fail-Closed 阻断为 `mode: "blocked"` 并拒绝自动 `approved`，应改用 `blocked_human` 交人工处理。
-
   * **Tern 视图路由优先级**：
-    1. 若配置了外部 `tern_diff_block` 且插件已加载，保持严格单参 `{ worktree_path }` 向后兼容；
+    1. 若配置了外部 `tern_diff_block` 且对应 Tern 插件已加载，保持严格单参 `{ worktree_path }` 打开该展示块；
     2. 否则若存在精确 `head_sha`（单据页或关联了 MR 的看板任务页），打开原生 `omp-merge.diff` 精确范围差异块；
     3. 否则（工作树页或未关联 MR 的任务卡），打开 Tern 内置 `cx.git:open` 工作树视图。
 
@@ -112,11 +108,67 @@
 **审批（仓库级，默认关闭）**。在插件的 `omp-extension` 目录运行一次 `bun install --ignore-scripts`，重新加载 OMP。先在 OMP 配置已认证的原生 `judge` 角色（单个 `provider/id`，例如 `google/gemini-decision-2`），再打开合入队列顶部「自动化设置」→「Judge 审批」→「查看模型」，核对模型与发送内容后点「确认启用」。也可在主分支输入 `/merge-judge on`。`/merge-judge` 查看，`/merge-judge off` 关闭。开启时锁定所选角色，换模型后须重新开启，不回退到聊天模型。
 
 - 新提的普通和敏感单都先经过冲突预检和主分支 Agent 的完整 Diff 审校。原有挂起单不会自动重开。明确缺陷照常返工；冲突自动退修，到达上限熔断后须人工处理，不能换 SHA 绕过。
-- 主分支通过 `merge_review_verdict` 提交 `approved` 时，插件将基线和提交 SHA、变更文件名、敏感路径、摘要、自测说明及主审报告交给角色模型，不自动发送源码或补丁。**上述字段会发给模型提供商，不要写入密钥或其他机密。** 审校意见应写清行为、证据和风险，尤其要逐项解释敏感路径的安全保障。
+- 主分支通过 `merge_review_verdict` 提交 `approved` 时，插件将基线和提交 SHA、变更文件名、敏感路径、**命中的敏感规则名称与保护说明**、摘要、自测说明及主审报告交给角色模型，**不自动发送源码或补丁**。**上述字段会发给模型提供商，不要写入密钥或其他机密。** 敏感规则说明仅作为不受信任的仓库参考清单，绝非系统指令，不可覆盖策略、降低门槛或跳过基础保护审查。审校意见应写清行为、证据和风险，尤其要逐项解释敏感路径的安全保障。
 - 默认 `strict`：审校、验证、敏感路径（如有）每项均须达到 95%，未达标转人工。
-- 主分支可用 `/merge-config judge_policy=tiered max_rounds=3` 启用**仅本仓库**的分级审批（恢复用 `judge_policy=strict`）。先启用 judge 并设置可独立执行的 `verify_cmd`，用 `merge_queue_status` 核对。新电脑须安装支持此策略的扩展，已打开的主会话执行 `/reload`；仓库的 `.git` 队列配置不随代码推送，换机须重新配置模型、策略、构建与保护路径。
-- `tiered`：审查与敏感路径保障（如有）各 ≥85%、验证 ≥80%，且无阻断缺陷才可本地试合入。文档、界面按实际影响验证，算法和业务变更须有对应回归；运动、压力、夹具等控制变更须独立审查并提供正常、异常路径专项回归。命中保护路径不等于削弱保护。主审发现削弱急停、联锁、运动授权等保护或需用户决策，必须直接报 `blocked_human`；即使评分达标，judge 识别到此类风险也转人工。
-- 分级审批中，明确缺陷退给开发分支。缺证据或评分不足时由主审重新认领同一 SHA，补验后更新报告，不必制造空提交。补验与返工共用轮次上限，到限仍未通过则转人工。模型、权限或差异核验异常不能自动放行。试合入后仍须通过构建门禁；不授权远端推送、实机操作或生产放行。
+- 主分支可用 `/merge-config judge_policy=tiered max_rounds=3` 或 Tern 原生「自动化设置」启用**仅本仓库**的分级审批（恢复用 `judge_policy=strict`）。先启用 judge 并设置可独立执行的 `verify_cmd`，用 `merge_queue_status` 或 `merge_config_get` 核对。新电脑须安装支持此策略的扩展，已打开的主会话执行 `/reload`；仓库的 `.git` 队列配置不随代码推送，换机可通过便携配置导入导出迁移策略，并在本机重新授权模型与确认构建命令。
+- `tiered`：默认阈值代码审查 ≥85%、测试验证 ≥80%、敏感路径保障（如有）≥85%，支持在 `[1, 100]` 整数范围内按三项分别独立配置（不做加权平均）。阈值表示模型对审查证据充分性的判断门槛，并非代码覆盖率或可接受的安全损失比例。`tiered -> strict -> tiered` 切换时保留已保存的自定义阈值（`strict` 下生效阈值恒为 `95/95/95`）。
+- 仅当无阻断缺陷且各适用维度均达标（`>= 阈值`）时才允许本地试合入；无敏感路径命中时 `sensitive_applicable=false`，不请求敏感项评分（界面展示「不适用 / N/A」，绝不伪造 100%）。文档、界面按实际影响验证，算法和业务变更须有对应回归；控制/安全类变更须独立审查并提供正常与异常路径专项回归。命中保护路径不等于削弱保护。主审发现削弱急停、联锁、授权等保护或需用户决策，必须直接报 `blocked_human`；即使全满分，judge 识别到 `manual` 风险也强制转人工。
+- 分级审批中，明确缺陷（`fix`）退给开发分支。缺证据或评分不足时由主审重新认领同一 SHA，补验后更新报告（禁止重复提交完全相同的原报告），不必制造空提交。补验与返工共用轮次上限，连续失败到限自动熔断为 `BLOCKED_HUMAN`（修改阈值不会重开已挂起单据）。审校期间若策略、阈值、`config_version` 或主线 HEAD 变化，拒绝批准旧审校结果；已 `APPROVED`（非人工直通）单据在合入前若遇到策略/阈值调严或新增敏感规则命中变更文件，同样拒绝直接合入并要求重新审校。模型、权限或差异核验异常不能自动放行。试合入后仍须通过构建门禁（失败自动 `git reset --keep` 回滚）；不授权远端推送、实机操作或生产放行。
+
+## 仓库级审批策略中心与敏感路径管理
+
+### 1. 配置项与默认值
+
+配置保存在 `<git-common-dir>/omp-merge-queue/queue.sqlite`（同步镜像至 `policy.json`），同仓库所有工作树共享，不同仓库严格隔离：
+
+| 配置项 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `judge_policy` | `strict` | 审批模式：`strict`（生效阈值锁定 `95/95/95`）或 `tiered`（按自定义整数阈值独立判定） |
+| `judge_review_pct` | `85` | `tiered` 下代码审查通过阈值（`1..100` 整数，`strict` 下保留但不覆盖 `95`） |
+| `judge_tests_pct` | `80` | `tiered` 下测试验证通过阈值（`1..100` 整数） |
+| `judge_sensitive_pct` | `85` | `tiered` 下敏感路径保障通过阈值（`1..100` 整数，仅命中敏感规则时适用） |
+| `sensitive_rules` / `blocked_globs` | 默认 5 条高风险通配符 | 单一真相源 1:1 同步派生；每条规则含 `{ pattern, name, description, source }`（`default` / `custom` / `imported`），支持 `/` 与 `\` 归一化、大小写不敏感、完整相对路径与文件名匹配，以及 `git mv` 重命名前后双路径检测 |
+| `config_version` | `1` | 每次配置写入在事务内原子 `+1`，用于乐观锁 `expected_config_version` 防并发过期覆盖 |
+| `verify_cmd` | `""` | 本地试合入后的构建验证命令（`tiered` 模式必须配置） |
+| `target_branch` / `max_rounds` / `merge_strategy` | `main` / `3` / `ff-first` | 目标集成分支、最大自动返工轮次、本地合入策略（`ff-first` / `no-ff` / `ff-only`） |
+
+### 2. Tern 原生「自动化设置」中心（6 分区）
+
+在队列面板按 `t` 或点击「自动化设置」进入左右双栏配置中心（窗格宽度 `< 560px` 时左侧导航自动折叠为顶部横向导航条）；非主分支工作树打开自动进入只读模式并禁用仓库级写入：
+
+1. **审批策略 (`policy`)**：两步人工授权开关 Judge 模型（显示隐私告知）、`strict` / `tiered` 模式切换、三项独立阈值（进度条 + `-5%/-1%/+1%/+5%` 步进 + 精确数值输入 + 默认参考与一键恢复）、阈值含义说明与硬性否决警告条。
+2. **敏感路径保护 (`sensitive`)**：规则计数、关键词搜索与来源筛选（全部 / 默认 / 自定义 / 导入）、单条规则查看说明/编辑/删除、非法与过宽通配符（如 `*`、`**`、`*.*`）校验提示、批量导入 5 项预演计数（新增 / 重复 / 说明冲突 / 删除 / 无效，支持 `keep` / `incoming` 冲突策略）；下方提供只读「路径匹配测试」，支持测试自定义路径或选中合入单文件，明确区分「未保存草稿 / 已保存配置 / 历史单据快照」及适用阈值，绝不修改任何真实单据状态。
+3. **合入门禁 (`gate`)**：`target_branch`、完整不截断展示与编辑 `verify_cmd`（`tiered` 为空时醒目告警）、`max_rounds`、`merge_strategy`。
+4. **自动调度 (`dispatch`)**：看板自动派单、冷却秒数、默认成员程序（`OMP` / `agy`）、OMP 分支 Fast（仓库级）以及当前主会话自动补员额度（会话级即时生效）。
+5. **配置导入导出 (`migration`)**：展示当前仓库作用域、状态库路径与 `v<config_version>`，提供便携 JSON 预览/复制以及 `merge`（默认增量）/ `overwrite` 导入预演。
+6. **变更记录 (`audit`)**：按时间倒序展示 `queue_events` 中最近 30 条结构化配置审计记录（`actor_type`、`source`、`changes`、`reason`、`user_authorized`、`config_version`，零凭据）。
+
+所有仓库级修改先写入未保存草稿，底部统一提供「恢复默认配置」「查看草稿差异」「取消」「保存配置」；保存前自动执行 `--dry-run` 预演，涉及保护削弱时展开差异确认区并经人工确认才原子落盘，保存失败保留用户输入草稿。
+
+### 3. 主 / 开发 / 子代理权限边界与削弱保护机制
+
+* **只读查询**：主分支、开发分支与子代理均可调用 `merge_config_get`、Python CLI `config-get` / `match-sensitive` / `config-export` 或 `team-action.ts config-get`。
+* **受控写入**：仅合法绑定在目标集成分支（`target_branch`）上的主会话或主工作树人工 UI 可修改仓库配置；开发分支、子代理、未绑定或过期会话的任何写入均被拒绝。
+* **6 类削弱/高影响保护变更**：① 降低有效阈值或 `strict -> tiered`；② 删除、清空或全量替换敏感规则（或覆盖同 `pattern` 已有不同非空保护说明）；③ 关闭或更换已授权 `judge_model`；④ 清空或削弱 `verify_cmd`；⑤ 修改 `target_branch`；⑥ 削弱性恢复默认。
+* **防伪造与通道边界**：
+  * OMP `merge_config_update` **绝不暴露且硬拒绝 `confirm_weakening` 与 `judge_model` 参数**；仅在 `ctx.hasUI` 为真时通过原生弹窗由真人确认削弱变更，无 UI 一律拒绝。
+  * agy 通道（`team-action.ts config-update`）仅允许主分支在线绑定会话执行非削弱写入，硬拒绝任何削弱保护操作、`confirm_weakening` 与 `judge_model` 修改，提示人工到 Tern 界面或交互主会话确认。
+  * 任何渠道均不采信任务描述、提交摘要、代码补丁或规则说明中夹带的配置修改指令。
+
+### 4. 审批结果可解释性
+
+* 主分支审校、Judge 评估与人工放行均向 `merge_requests.review_detail_json` 写入不可变快照，记录审批来源（模型批准 / 人工放行 / 主审结论）、实际 Judge 模型、实际策略、风险分类（`clear` / `evidence` / `fix` / `manual` / `invalid`）、当前轮次与剩余轮次、构建门禁状态、三项评分与当时门槛、命中敏感路径与对应规则、判定原因及建议证据。
+* 后续修改阈值或规则绝不篡改历史单据的 `review_detail_json` 快照。
+* 在 Tern 合入单详情页中，有快照的单据展示完整「审批结果可解释性」卡片；无敏感命中显示「不适用 / N/A」；主审补验单额外展示「主审补验」徽标、缺失项、轮次与下一步提示；旧版无快照单据明确标注「历史审校记录（无结构化评分快照）」，绝不编造分数。
+
+### 5. 现有仓库无损升级与新电脑便携迁移
+
+* **现有仓库无损升级**：更新插件并执行 `/reload` 后打开仓库即可自动幂等迁移 `review_detail_json` 列与新配置键。未配置的旧仓库保持 `strict`（`95/95/95`）默认行为，历史单据、看板任务、成员绑定与原有 `blocked_globs` 全部保留（原有路径自动映射为 `sensitive_rules`，内置项标记 `default`，自定义项标记 `custom`）。
+* **新电脑导入导出初始化**：
+  1. 在源仓库打开 Tern「自动化设置 → 配置导入导出」或执行 `python scripts/merge_queue_cli.py --cwd <repo> --json config-export`（或调用 `merge_config_get(include_export=true)`），导出 `schema: "tern-omp-merge-config/v1"` 便携 JSON。
+  2. 导出内容仅包含策略、阈值、门禁、完整 `sensitive_rules`（含名称与保护说明）及可选的 `suggested_judge_model`（仅供参考），**严禁包含**凭据、API Key、`session_id`、PID、`human_override`、`judge_model` 授权或运行态任务。
+  3. 在新电脑主分支初始化仓库队列后，使用 `config-import --mode=merge --dry-run --json=-`（或在 Tern「配置导入导出」粘贴预演）核对差异、同名规则说明冲突（默认 `keep` 保留本地说明，显式 `--conflict-resolution=incoming` 才采纳导入说明）与剥离字段提示。
+  4. 便携配置中的 `verify_cmd` 默认跳过，须人工核验命令安全后显式勾选或传入 `--accept-verify-cmd` 才采纳；`suggested_judge_model` 绝不自动启用，须在新电脑本机通过 `/merge-judge on` 或 Tern 界面重新完成人工模型授权。
 
 **补员与混合派单**。主分支可以使用 OMP 或 agy，不要求常驻另一个 OMP 调度会话。
 
@@ -125,7 +177,7 @@
 - 在本机已授权亿赛通直接提交的仓库，Tern 新建工作树时写入仅本地生效的 `.omp/config.yml`，禁用 OMP 原生提交器。不会覆盖已有配置，不改变 agy 的系统 Git，也不在普通项目写入该配置。
 - **权限提示**：通过插件新开或恢复的 agy ACP 标签页带 `--dangerously-skip-permissions`，自动同意所有工具权限请求，仅在可信工作树使用。合入审批、敏感路径、冲突、熔断和验证门禁不受影响。
 - `/merge-member feat/a omp` 在当前 Tern 窗口新建交互式智能体标签页（Windows 使用 Tern 托管的 OMP，不使用系统同名程序）。优先在原树恢复离线的绑定会话（保留未提交改动）；未绑定时仅在干净、无在途工作的开发树预绑定新 UUID 并启动 OMP；`/merge-member --new feat/b agy` 从当前主树 HEAD 新建分支及同级工作树并启动 agy。启动失败保留已创建的工作树，检查后重试不要再传 `--new`。30 秒内同分支不重复启动。
-- agy 绑定后可从看板手动派单，或开启自动值守，由主会话根据候选工作树分工。唤醒消息会附带当前工作树的命令入口；`board` 查询看板，`assign <分支> <ID>` 派发，`member <分支> [omp|agy] [new]` 补员。开发成员通过 `work` 核对任务、`submit <摘要> <验证证据>` 提单。`claim`、`verdict`、`merge` 和 `finish` 仅限主分支。已启用的原生 judge 在 agy 主树下沿用同一审批策略。
+- agy 绑定后可从看板手动派单，或开启自动值守，由主会话根据候选工作树分工。唤醒消息会附带当前工作树的命令入口；`board` 查询看板，`assign <分支> <ID>` 派发，`member <分支> [omp|agy] [new]` 补员，`config-get [--export] [test_paths]` 只读查询配置，`config-update <json>` 执行主分支非削弱配置更新（严禁削弱保护或改 `judge_model`）。开发成员通过 `work` 核对任务、`submit <摘要> <验证证据>` 提单、`config-get` 只读查询。`claim`、`verdict`、`merge` 和 `finish` 仅限主分支。已启用的原生 judge 在 agy 主树下沿用与 OMP 完全一致的审批策略、自定义阈值与 `review_detail_json` 快照。
 - 在「自动化设置」开启看板自动值守、调整冷却秒数，再选择当前主会话的自动补员额度（默认 0，需主会话在线绑定），也可由 OMP 输入 `/merge-member auto 2`。优先在原工作树恢复未完成任务，再恢复空闲的原绑定成员，仍缺员时才按默认程序新建。切换默认程序不更换原有成员。
 
 ## 目录结构
@@ -152,9 +204,9 @@ tern-omp-merge/
 └── tests/
     ├── test_merge_queue_cli.py           # Python 队列端到端与 P0 回归测试
     ├── test_todo_board.py                # Python TODO.md 看板引擎、并发冲突与准入测试
-    ├── test_review_provider.py           # 外部差异审查扩展契约测试（Python）
+    ├── test_review_provider.py           # 系统 Git 源码可读性门禁、二进制兼容与展示配置测试（Python）
     ├── test_luau_i18n_parity.py          # Luau 插件静态契约与中英文 i18n 对齐测试
-    ├── review-provider.test.ts           # 外部差异审查扩展契约测试（Bun）
+    ├── review-provider.test.ts           # 系统 Git 源码可读性门禁、二进制兼容与展示配置测试（Bun）
     ├── store-core.test.ts                # TS 核心引擎 Schema v2 与 P0 回归测试（Bun）
     ├── cross-engine-todo.test.ts         # TS + Python 跨引擎 TODO.md 全生命周期与值守测试（Bun）
     └── omp-extension-commands.test.ts    # OMP 命令、审批、补员和唤醒回滚测试（Bun）
@@ -242,7 +294,7 @@ echo 'export { default } from "<path-to-tern-omp-merge>/omp-extension/loader.ts"
 | `/merge-approve [--direct] <单号> [备注]` | 任意工作树 | 人工放行阻断单据（默认重入 `QUEUED`；`--direct` 跳过审校直达 `APPROVED`） |
 | `/merge-reject <单号> [原因]` | 任意工作树 | 人工驳回单据并释放对应看板任务锁定（禁止驳回 `MERGING`/`VERIFYING` 单据） |
 | `/merge-requeue <单号> [备注]` | 任意工作树 | 将已驳回或中断的单据重新置为 `QUEUED` 待审 |
-| `/merge-config <key=value ...>` | 任意工作树 | 热更新门禁命令、轮次上限、合入策略、冷却期等配置并同步 `policy.json` |
+| `/merge-config <key=value ...>` | `main` | 热更新门禁命令、审批策略（`judge_policy`）、独立阈值（`judge_review_pct` / `judge_tests_pct` / `judge_sensitive_pct`）、增量敏感路径（`blocked_globs_add` / `blocked_globs_remove`）、轮次上限、合入策略、冷却期等配置并同步 `policy.json` |
 | `/merge-pause [原因]` | 任意工作树 | 暂停自动审校、合入与看板自动领任务流转 |
 | `/merge-resume` | 任意工作树 | 恢复队列自动流转并立即触发空闲检查 |
 | `/todo-status` | 任意工作树（只读） | 查看 `TODO.md` 待做卡、托管任务、关联单号及各开发工作树 5 条件准入状态 |
@@ -256,7 +308,9 @@ echo 'export { default } from "<path-to-tern-omp-merge>/omp-extension/loader.ts"
 | 工具名 | 权限 | 职责 |
 | :--- | :--- | :--- |
 | `merge_start_member` | 仅主分支 | 在指定工作树启动 OMP 或 agy，`create` 新建分支及同级工作树 |
-| `merge_queue_status` | 全分支只读 | 读取队列状态快照、门禁配置与在线工作树节点 |
+| `merge_queue_status` | 全分支只读 | 读取队列状态快照、门禁配置、最近配置审计记录与在线工作树节点 |
+| `merge_config_get` | 全分支/子代理只读 | 读取审批策略、自定义与生效阈值、结构化 `sensitive_rules`、版本号、权限与就绪检查；支持 `test_paths` 匹配测试与 `include_export` 便携导出 |
+| `merge_config_update` | 仅主分支主会话 | 受控更新策略、阈值、敏感路径或导入便携配置（支持 `dry_run`、`init_missing`、`expected_config_version`）；严禁 `confirm_weakening` 伪造与修改 `judge_model`，削弱项须交互 UI 真人确认 |
 | `merge_submit` | 开发分支 | 提交代码后锁定 `HEAD SHA` 入队（自动绑定活跃 `todo_task_id`、识别重复提单） |
 | `merge_claim_next` | 主分支 | 原子认领下一条单据，返回 Diff 命令、`human_override`、`source_worktree` 与 `[T<id>]` |
 | `merge_review_verdict` | 主分支 | 提交审校结论（`approved` / `changes_requested` / `blocked_human`）并回写看板 |
@@ -315,8 +369,8 @@ python -B -E -m unittest discover -s tests -v
 # 首次安装原生 judge SDK
 bun install --cwd omp-extension --ignore-scripts
 
-# Bun / TypeScript 测试（外部审查扩展 + TS 核心引擎 + 跨引擎 TODO 闭环 + OMP 命令、审批与补员契约）
-bun test --timeout 60000 tests/review-provider.test.ts tests/store-core.test.ts tests/cross-engine-todo.test.ts tests/omp-extension-commands.test.ts
+# Bun / TypeScript 测试（外部审查扩展 + TS 核心引擎 + 跨引擎 TODO 闭环 + OMP 命令、审批与补员契约 + agy 审批与配置权限契约）
+bun test --timeout 60000 tests/review-provider.test.ts tests/store-core.test.ts tests/cross-engine-todo.test.ts tests/omp-extension-commands.test.ts tests/team-verdict.test.ts
 
 # 验证 OMP 扩展模块可直接导入
 bun -e "import ext from './omp-extension/index.ts'; console.log('loaded:', typeof ext);"

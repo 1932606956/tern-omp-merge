@@ -9,6 +9,7 @@ import unittest
 from pathlib import Path
 
 CLI_PATH = Path(__file__).resolve().parent.parent / "scripts" / "merge_queue_cli.py"
+MAGIC = b"E-SafeNet\x00\x00\x00LOCK"
 
 
 def git(cwd: Path, *args: str) -> str:
@@ -16,7 +17,7 @@ def git(cwd: Path, *args: str) -> str:
     return res.stdout.strip()
 
 
-class ReviewProviderTests(unittest.TestCase):
+class SystemGitReviewAndDisplayConfigTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.tmp = Path(self._tmp.name)
@@ -54,149 +55,153 @@ class ReviewProviderTests(unittest.TestCase):
         )
         return res.returncode, json.loads(res.stdout)
 
-    def commit_feature(self, name: str, content: str) -> None:
-        git(self.repo, "checkout", "-q", "feat")
-        (self.repo / name).write_text(content, encoding="utf-8")
+    def commit_feature(self, name: str, content: str | bytes, branch: str = "feat") -> None:
+        git(self.repo, "checkout", "-q", branch)
+        target = self.repo / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if isinstance(content, bytes):
+            target.write_bytes(content)
+        else:
+            target.write_text(content, encoding="utf-8")
         git(self.repo, "add", name)
         git(self.repo, "commit", "-qm", f"add {name}")
 
-    def test_unconfigured_defaults_to_plain_and_empty_diff_block(self) -> None:
+    def test_plain_git_review_and_merge_without_external_plugins(self) -> None:
         rc, st = self.run_cli("status")
         self.assertEqual(rc, 0)
         self.assertEqual(st["diff_block"], "")
 
-        self.commit_feature("b.txt", "hello\n")
-        rc, sub = self.run_cli("submit", "--summary", "plain")
+        self.commit_feature("src/engine.cpp", "int calc() { return 42; }\n")
+        base = git(self.repo, "merge-base", "main", "HEAD")
+        head = git(self.repo, "rev-parse", "HEAD")
+        rc, sub = self.run_cli("submit", "--summary", "plain cpp")
         self.assertEqual(rc, 0)
+        rid = sub["request"]["id"]
+        git(self.repo, "checkout", "-q", "main")
+
+        rc, claimed = self.run_cli("claim")
+        self.assertEqual(rc, 0)
+        self.assertEqual(claimed["request"]["diff_review"]["mode"], "plain")
+        self.assertEqual(claimed["request"]["diff_cmd"], f"git diff {base}...{head}")
+
+        rc, verd = self.run_cli("verdict", "--id", str(rid), "--verdict", "approved")
+        self.assertEqual((rc, verd["request"]["status"]), (0, "APPROVED"))
+        rc, beg = self.run_cli("begin-merge", "--id", str(rid), "--finalize-if-no-verify")
+        self.assertEqual((rc, beg["ok"], beg["request"]["status"]), (0, True, "MERGED"))
+
+    def test_display_diff_block_ignores_legacy_provider_and_never_blocks_review(self) -> None:
+        marker = self.tmp / "should_not_run.txt"
+        trap = self.tmp / "trap.py"
+        trap.write_text(f"from pathlib import Path; Path({str(marker)!r}).write_text('ran'); raise SystemExit(1)\n", encoding="utf-8")
+
+        cfg_file = self.home / ".omp" / "omp-merge.json"
+        cfg_file.parent.mkdir(parents=True)
+        cfg_file.write_text(
+            json.dumps(
+                {
+                    "schema": 1,
+                    "review_provider": [sys.executable, "-B", "-E", str(trap)],
+                    "tern_diff_block": "esafenet-diff.review",
+                }
+            ),
+            encoding="utf-8",
+        )
+        rc, st = self.run_cli("status")
+        self.assertEqual((rc, st["diff_block"]), (0, "esafenet-diff.review"))
+
+        env_off = {**self.base_env, "OMP_MERGE_CONFIG": "off"}
+        rc_off, st_off = self.run_cli("status", env=env_off)
+        self.assertEqual((rc_off, st_off["diff_block"]), (0, ""))
+
+        self.commit_feature("src/mod.py", "VALUE = 1\n")
+        _, sub = self.run_cli("submit", "--summary", "py change")
+        rid = sub["request"]["id"]
+        git(self.repo, "checkout", "-q", "main")
+        rc_cl, claimed = self.run_cli("claim")
+        self.assertEqual(rc_cl, 0)
+        self.assertEqual(claimed["request"]["diff_review"]["mode"], "plain")
+        self.assertFalse(marker.exists())
+
+        bad_cfg = self.tmp / "bad.json"
+        bad_cfg.write_text("{not json", encoding="utf-8")
+        bad_env = {**self.base_env, "OMP_MERGE_CONFIG": str(bad_cfg)}
+        rc_st_bad, st_bad = self.run_cli("status", env=bad_env)
+        self.assertEqual((rc_st_bad, st_bad["diff_block"]), (0, ""))
+        rc_v, verd = self.run_cli("verdict", "--id", str(rid), "--verdict", "approved", env=bad_env)
+        self.assertEqual((rc_v, verd["request"]["status"]), (0, "APPROVED"))
+        self.assertFalse(marker.exists())
+
+    def test_normal_binary_assets_are_compatible(self) -> None:
+        self.commit_feature("assets/banner.png", b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
+        self.commit_feature("assets/logo.ico", b"\x00\x00\x01\x00\x01\x00\x10\x10")
+        self.commit_feature("vendor/plugin.dll", b"MZ\x90\x00\x03\x00\x00\x00")
+        self.commit_feature("data/model.bin", b"\x00\xff\x01\x02\x7f\x80")
+        self.commit_feature("src/gbk.cpp", "// 中文注释\nint ok = 1;\n".encode("cp936"))
+
+        _, sub = self.run_cli("submit", "--summary", "assets + gbk")
         rid = sub["request"]["id"]
         git(self.repo, "checkout", "-q", "main")
         rc, claimed = self.run_cli("claim")
         self.assertEqual(rc, 0)
         self.assertEqual(claimed["request"]["diff_review"]["mode"], "plain")
-        self.assertTrue(claimed["request"]["diff_cmd"].startswith("git diff "))
-        rc, verd = self.run_cli("verdict", "--id", str(rid), "--verdict", "approved")
-        self.assertEqual((rc, verd["request"]["status"]), (0, "APPROVED"))
+        rc_v, verd = self.run_cli("verdict", "--id", str(rid), "--verdict", "approved")
+        self.assertEqual((rc_v, verd["request"]["status"]), (0, "APPROVED"))
 
-    def test_env_off_ignores_home_config(self) -> None:
-        cfg_file = self.home / ".omp" / "omp-merge.json"
-        cfg_file.parent.mkdir(parents=True)
-        cfg_file.write_text(
-            json.dumps({"schema": 1, "review_provider": ["nonexistent"], "tern_diff_block": "custom.review"}),
-            encoding="utf-8",
-        )
-        env_off = {**self.base_env, "OMP_MERGE_CONFIG": "off"}
-        rc, st = self.run_cli("status", env=env_off)
-        self.assertEqual(rc, 0)
-        self.assertEqual(st["diff_block"], "")
-
-    def test_custom_provider_plan_verify_and_diff_block(self) -> None:
-        mock_script = self.tmp / "mock_ok.py"
-        mock_script.write_text(
-            "import json, sys\n"
-            "if sys.argv[1] == 'plan':\n"
-            "    print(json.dumps({'ok': True, 'mode': 'custom', 'cmd': 'custom-diff --show 1', "
-            "'argv': [['custom-diff', '--show', '1']], 'commits': ['1'], 'provider': {'name': 'mock'}, "
-            "'reason': '', 'message': ''}))\n"
-            "elif sys.argv[1] == 'verify':\n"
-            "    print(json.dumps({'ok': True}))\n",
-            encoding="utf-8",
-        )
-        cfg_file = self.tmp / "omp-merge.json"
-        cfg_file.write_text(
-            json.dumps(
-                {
-                    "schema": 1,
-                    "review_provider": [sys.executable, "-B", "-E", str(mock_script)],
-                    "tern_diff_block": "custom-diff.review",
-                }
-            ),
-            encoding="utf-8",
-        )
-        env = {**self.base_env, "OMP_MERGE_CONFIG": str(cfg_file)}
-        rc, st = self.run_cli("status", env=env)
-        self.assertEqual((rc, st["diff_block"]), (0, "custom-diff.review"))
-
-        self.commit_feature("c.txt", "ok\n")
-        rc, sub = self.run_cli("submit", "--summary", "custom", env=env)
+    def test_unreadable_source_diffs_block_auto_approval_to_blocked_human(self) -> None:
+        # 1. Ciphertext source file
+        self.commit_feature("src/secret.cpp", bytes(12) + MAGIC + b"cipher")
+        _, sub = self.run_cli("submit", "--summary", "encrypted cpp")
         rid = sub["request"]["id"]
         git(self.repo, "checkout", "-q", "main")
-        rc, claimed = self.run_cli("claim", env=env)
-        self.assertEqual(rc, 0)
-        self.assertEqual(claimed["request"]["diff_review"]["mode"], "custom")
-        self.assertEqual(claimed["request"]["diff_cmd"], "custom-diff --show 1")
-        rc, verd = self.run_cli("verdict", "--id", str(rid), "--verdict", "approved", env=env)
-        self.assertEqual((rc, verd["request"]["status"]), (0, "APPROVED"))
 
-    def test_blocked_provider_and_verify_denied_fail_closed(self) -> None:
-        mock_script = self.tmp / "mock_block.py"
-        mock_script.write_text(
-            "import json, sys\n"
-            "if sys.argv[1] == 'plan':\n"
-            "    print(json.dumps({'ok': True, 'mode': 'blocked', 'cmd': '', 'argv': [], "
-            "'commits': [], 'provider': None, 'reason': 'policy_blocked', 'message': 'blocked by policy'}))\n"
-            "elif sys.argv[1] == 'verify':\n"
-            "    print(json.dumps({'ok': False, 'error': 'policy denied'}))\n"
-            "    sys.exit(1)\n",
-            encoding="utf-8",
-        )
-        cfg_file = self.tmp / "omp-merge.json"
-        cfg_file.write_text(
-            json.dumps({"schema": 1, "review_provider": [sys.executable, "-B", "-E", str(mock_script)]}),
-            encoding="utf-8",
-        )
-        env = {**self.base_env, "OMP_MERGE_CONFIG": str(cfg_file)}
-        self.commit_feature("d.txt", "restricted\n")
-        rc, sub = self.run_cli("submit", "--summary", "blocked", env=env)
-        rid = sub["request"]["id"]
-        git(self.repo, "checkout", "-q", "main")
-        rc, claimed = self.run_cli("claim", env=env)
+        rc, claimed = self.run_cli("claim")
+        self.assertEqual(rc, 0)
         self.assertEqual(claimed["request"]["diff_review"]["mode"], "blocked")
         self.assertEqual(claimed["request"]["diff_cmd"], "")
-        self.assertEqual(claimed["request"]["diff_review"]["reason"], "policy_blocked")
+        self.assertEqual(claimed["request"]["diff_review"]["reason"], "unreadable_source_diff")
+        self.assertEqual(claimed["request"]["diff_review"]["unreadable_files"], ["src/secret.cpp"])
 
-        rc_app, app_res = self.run_cli("verdict", "--id", str(rid), "--verdict", "approved", env=env)
-        self.assertNotEqual(rc_app, 0)
-        self.assertIn("policy denied", app_res["error"])
+        # Attempting approved without human_override converts to BLOCKED_HUMAN
+        rc_v, verd = self.run_cli("verdict", "--id", str(rid), "--verdict", "approved", "--feedback", "try auto")
+        self.assertEqual(rc_v, 0)
+        self.assertEqual(verd["request"]["status"], "BLOCKED_HUMAN")
+        self.assertIn("src/secret.cpp", verd["request"]["review_feedback"])
 
-        rc_bh, bh_res = self.run_cli("verdict", "--id", str(rid), "--verdict", "blocked_human", env=env)
-        self.assertEqual((rc_bh, bh_res["request"]["status"]), (0, "BLOCKED_HUMAN"))
+        # Explicit human override can still release it
+        self.run_cli("approve", "--id", str(rid), "--note", "human checked")
+        self.run_cli("claim")
+        rc_h, verd_h = self.run_cli("verdict", "--id", str(rid), "--verdict", "approved")
+        self.assertEqual((rc_h, verd_h["request"]["status"]), (0, "APPROVED"))
+        self.run_cli("reject", "--id", str(rid), "--note", "cleanup")
 
-    def test_invalid_config_missing_config_and_crashing_provider_fail_closed(self) -> None:
-        self.commit_feature("e.txt", "data\n")
-        _, sub = self.run_cli("submit", "--summary", "fail-closed")
-        rid = sub["request"]["id"]
+        # 2. Headless binary control bytes without NUL
+        git(self.repo, "checkout", "-q", "-b", "feat-ctrl", "main")
+        self.commit_feature("src/opaque.ts", b"\x01\x02\x07\x14export const x = 1;\n", branch="feat-ctrl")
+        _, sub2 = self.run_cli("submit", "--summary", "opaque ts")
+        rid2 = sub2["request"]["id"]
         git(self.repo, "checkout", "-q", "main")
+        _, claimed2 = self.run_cli("claim")
+        self.assertEqual(claimed2["request"]["diff_review"]["mode"], "blocked")
+        self.assertEqual(claimed2["request"]["diff_review"]["unreadable_files"], ["src/opaque.ts"])
+        _, verd2 = self.run_cli("verdict", "--id", str(rid2), "--verdict", "approved")
+        self.assertEqual(verd2["request"]["status"], "BLOCKED_HUMAN")
 
-        missing_env = {**self.base_env, "OMP_MERGE_CONFIG": str(self.tmp / "missing.json")}
-        _, claimed = self.run_cli("claim", env=missing_env)
-        self.assertEqual(claimed["request"]["diff_review"]["mode"], "blocked")
-        self.assertEqual(claimed["request"]["diff_review"]["reason"], "config_invalid")
-        rc, bad_v = self.run_cli("verdict", "--id", str(rid), "--verdict", "approved", env=missing_env)
-        self.assertNotEqual(rc, 0)
-        self.assertFalse(bad_v["ok"])
-
-        bad_cfg = self.tmp / "bad.json"
-        bad_cfg.write_text("{not json", encoding="utf-8")
-        bad_env = {**self.base_env, "OMP_MERGE_CONFIG": str(bad_cfg)}
-        rc, bad_v2 = self.run_cli("verdict", "--id", str(rid), "--verdict", "approved", env=bad_env)
-        self.assertNotEqual(rc, 0)
-        self.assertFalse(bad_v2["ok"])
-
-        crash_script = self.tmp / "crash.py"
-        crash_script.write_text("import sys; sys.stderr.write('boom'); sys.exit(2)\n", encoding="utf-8")
-        crash_cfg = self.tmp / "crash.json"
-        crash_cfg.write_text(
-            json.dumps({"schema": 1, "review_provider": [sys.executable, "-B", "-E", str(crash_script)]}),
-            encoding="utf-8",
-        )
-        crash_env = {**self.base_env, "OMP_MERGE_CONFIG": str(crash_cfg)}
-        self.run_cli("requeue", "--id", str(rid), env=crash_env)
-        _, claimed_crash = self.run_cli("claim", env=crash_env)
-        self.assertEqual(claimed_crash["request"]["diff_review"]["mode"], "blocked")
-        self.assertEqual(claimed_crash["request"]["diff_review"]["reason"], "provider_error")
-        rc, bad_v3 = self.run_cli("verdict", "--id", str(rid), "--verdict", "approved", env=crash_env)
-        self.assertNotEqual(rc, 0)
-        self.assertIn("boom", bad_v3["error"])
+        # 3. Source masked by .gitattributes -diff on main worktree
+        (self.repo / ".gitattributes").write_text("*.py -diff\n", encoding="utf-8")
+        git(self.repo, "add", ".gitattributes")
+        git(self.repo, "commit", "-qm", "main gitattributes -diff")
+        git(self.repo, "checkout", "-q", "-b", "feat-attr", "main")
+        (self.repo / "masked.py").write_text("x = 1\n", encoding="utf-8")
+        git(self.repo, "add", "masked.py")
+        git(self.repo, "commit", "-qm", "masked py")
+        _, sub3 = self.run_cli("submit", "--summary", "masked py")
+        rid3 = sub3["request"]["id"]
+        git(self.repo, "checkout", "-q", "main")
+        _, claimed3 = self.run_cli("claim")
+        self.assertEqual(claimed3["request"]["diff_review"]["mode"], "blocked")
+        self.assertEqual(claimed3["request"]["diff_review"]["unreadable_files"], ["masked.py"])
+        _, verd3 = self.run_cli("verdict", "--id", str(rid3), "--verdict", "approved")
+        self.assertEqual(verd3["request"]["status"], "BLOCKED_HUMAN")
 
 
 if __name__ == "__main__":

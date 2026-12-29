@@ -336,6 +336,10 @@ local function handle_prompt_op(cx: WindowCx, url: string)
 		payload.op = op
 		payload.cwd = cwd
 		payload.common_dir = parse_query_param(url, "common_dir")
+		local pane_num = tonumber(parse_query_param(url, "pane") or "")
+		if pane_num ~= nil then
+			payload.pane = pane_num
+		end
 		send_prompt_result(tcx, payload)
 	end
 
@@ -514,7 +518,7 @@ local function handle_prompt_op(cx: WindowCx, url: string)
 		end
 		cx:prompt({
 			placeholder = t("window.prompt_rework_ph", { branch = branch }),
-			icon = "alert",
+			icon = "warn",
 			action = t("window.prompt_rework_act"),
 		}):next(function(text: string?, _err: string?, tcx: WindowCx?)
 			if not tcx or text == nil then
@@ -542,6 +546,178 @@ local function handle_prompt_op(cx: WindowCx, url: string)
 				return
 			end
 			reply(tcx, if cooldown then { cooldown = trim(text) } else { verify_cmd = trim(text) })
+		end)
+	elseif op == "auto_threshold" then
+		local dim = parse_query_param(url, "dim") or ""
+		local name = parse_query_param(url, "name") or dim
+		if dim == "" then
+			return
+		end
+		cx:prompt({
+			value = parse_query_param(url, "current") or "",
+			placeholder = t("window.prompt_auto_thr_ph", { name = name }),
+			icon = "sliders",
+			action = t("window.prompt_auto_thr_act"),
+		}):next(function(text: string?, _err: string?, tcx: WindowCx?)
+			if not tcx or text == nil then
+				return
+			end
+			reply(tcx, { dim = dim, value = trim(text) })
+		end)
+	elseif op == "auto_glob_add" then
+		cx:prompt({
+			value = "",
+			placeholder = t("window.prompt_glob_add_ph"),
+			icon = "plus",
+			action = t("window.prompt_glob_add_act"),
+		}):next(function(text: string?, _err: string?, tcx: WindowCx?)
+			if not tcx or text == nil then
+				return
+			end
+			local g = trim(text)
+			if g == "" then
+				tcx:toast("warning", t("window.toast_empty_input"))
+				return
+			end
+			reply(tcx, { glob = g })
+		end)
+	elseif op == "auto_glob_edit" then
+		local idx = tonumber(parse_query_param(url, "index") or "")
+		if idx == nil then
+			return
+		end
+		cx:prompt({
+			value = parse_query_param(url, "current") or "",
+			placeholder = t("window.prompt_glob_edit_ph"),
+			icon = "sliders",
+			action = t("window.prompt_glob_edit_act"),
+		}):next(function(text: string?, _err: string?, tcx: WindowCx?)
+			if not tcx or text == nil then
+				return
+			end
+			local g = trim(text)
+			if g == "" then
+				tcx:toast("warning", t("window.toast_empty_input"))
+				return
+			end
+			reply(tcx, { index = idx, glob = g })
+		end)
+	elseif op == "auto_glob_batch" then
+		cx:prompt({
+			value = "",
+			placeholder = t("window.prompt_glob_batch_ph"),
+			icon = "list-checks",
+			action = t("window.prompt_glob_batch_act"),
+		}):next(function(text: string?, _err: string?, tcx: WindowCx?)
+			if not tcx or text == nil then
+				return
+			end
+			local raw = trim(text)
+			if raw == "" then
+				tcx:toast("warning", t("window.toast_empty_input"))
+				return
+			end
+			reply(tcx, { raw = raw })
+		end)
+	elseif op == "auto_sens_search" then
+		cx:prompt({
+			value = parse_query_param(url, "current") or "",
+			placeholder = t("window.prompt_sens_search_ph"),
+			icon = "sliders",
+			action = t("window.prompt_sens_search_act"),
+		}):next(function(text: string?, _err: string?, tcx: WindowCx?)
+			if not tcx or text == nil then
+				return
+			end
+			reply(tcx, { query = trim(text) })
+		end)
+	elseif op == "auto_sensitive_test" then
+		cx:prompt({
+			value = parse_query_param(url, "current") or "",
+			placeholder = t("window.prompt_sens_test_ph"),
+			icon = "file",
+			action = t("window.prompt_sens_test_act"),
+		}):next(function(text: string?, _err: string?, tcx: WindowCx?)
+			if not tcx or text == nil then
+				return
+			end
+			local raw = trim(text)
+			if raw == "" then
+				tcx:toast("warning", t("window.toast_empty_input"))
+				return
+			end
+			reply(tcx, { paths = raw })
+		end)
+	elseif op == "auto_verify_cmd" then
+		cx:prompt({
+			value = parse_query_param(url, "current") or "",
+			placeholder = t("window.prompt_config_verify_ph"),
+			icon = "terminal",
+			action = t("window.prompt_auto_thr_act"),
+		}):next(function(text: string?, _err: string?, tcx: WindowCx?)
+			if not tcx or text == nil then
+				return
+			end
+			reply(tcx, { verify_cmd = trim(text) })
+		end)
+	elseif op == "auto_target_branch" then
+		cx:prompt({
+			value = parse_query_param(url, "current") or "",
+			placeholder = t("window.prompt_target_branch_ph"),
+			icon = "branch",
+			action = t("window.prompt_auto_thr_act"),
+		}):next(function(text: string?, _err: string?, tcx: WindowCx?)
+			if not tcx or text == nil then
+				return
+			end
+			local br = trim(text)
+			if br == "" then
+				tcx:toast("warning", t("window.toast_empty_input"))
+				return
+			end
+			reply(tcx, { target_branch = br })
+		end)
+	elseif op == "auto_max_rounds" then
+		cx:prompt({
+			value = parse_query_param(url, "current") or "",
+			placeholder = t("window.prompt_max_rounds_ph"),
+			icon = "repeat",
+			action = t("window.prompt_auto_thr_act"),
+		}):next(function(text: string?, _err: string?, tcx: WindowCx?)
+			if not tcx or text == nil then
+				return
+			end
+			reply(tcx, { max_rounds = trim(text) })
+		end)
+	elseif op == "auto_cooldown" then
+		cx:prompt({
+			value = parse_query_param(url, "current") or "",
+			placeholder = t("queue.invalid_cooldown"),
+			icon = "sliders",
+			action = t("window.prompt_auto_thr_act"),
+		}):next(function(text: string?, _err: string?, tcx: WindowCx?)
+			if not tcx or text == nil then
+				return
+			end
+			reply(tcx, { cooldown = trim(text) })
+		end)
+	elseif op == "auto_import_json" then
+		local mode = parse_query_param(url, "mode") or "merge"
+		cx:prompt({
+			value = "",
+			placeholder = t("window.prompt_import_json_ph", { mode = mode }),
+			icon = "file",
+			action = t("window.prompt_import_json_act"),
+		}):next(function(text: string?, _err: string?, tcx: WindowCx?)
+			if not tcx or text == nil then
+				return
+			end
+			local raw = trim(text)
+			if raw == "" then
+				tcx:toast("warning", t("window.toast_empty_input"))
+				return
+			end
+			reply(tcx, { mode = mode, json_text = raw })
 		end)
 	end
 end

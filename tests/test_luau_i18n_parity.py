@@ -468,6 +468,123 @@ class TestLuauI18nParity(unittest.TestCase):
                     stack.pop()
             self.assertEqual(stack, [], f"{path.name}: unclosed delimiters {stack}")
 
+    def test_automation_config_center_and_review_explainability_contracts(self) -> None:
+        """Verify 6-section Tern config center, draft/weakening flow, explainability card, i18n disclosure, and zero project hardcoding."""
+        # 1. Six automation sections in host.luau
+        for sec in ('"policy"', '"sensitive"', '"gate"', '"dispatch"', '"migration"', '"audit"'):
+            self.assertIn(sec, self.host_code, f"host.luau missing automation section {sec}")
+
+        # 2. Draft save, cancel, reset, diff preview, weakening confirm, and read-only dev guard
+        for snippet in (
+            "auto_draft",
+            "auto_pending_confirm",
+            "auto_save",
+            "auto_cancel",
+            "auto_reset_defaults",
+            "auto_toggle_diff",
+            "is_in_main_worktree",
+            "auto_readonly_title",
+            "auto_readonly_short",
+            '"--patch-json=-"',
+            '"--expected-config-version="',
+            '"--confirm-weakening"',
+            '"--actor-type=operator_ui"',
+            '"--dry-run"',
+            '"--reset-defaults"',
+        ):
+            self.assertIn(snippet, self.host_code, f"host.luau missing automation contract snippet {snippet}")
+
+        # 3. Structured sensitive_rules management, filters, 5-count batch preview, broad-glob warning, and match test
+        for snippet in (
+            "is_overly_broad_glob",
+            "build_batch_preview",
+            "auto_sens_search",
+            "auto_sens_source=all",
+            "auto_sens_source=default",
+            "auto_sens_source=custom",
+            "auto_sens_source=imported",
+            "auto_batch_toggle_conflict",
+            "auto_confirm_toggle_conflict",
+            '"match-sensitive"',
+            '"--paths-json="',
+            '"--rules-json="',
+            "auto_sens_test_mode_draft",
+            "auto_sens_test_mode_saved",
+            "auto_sens_test_mode_snapshot",
+            "auto_sens_test_readonly_note",
+            "auto_gate_verify_tiered_warn",
+            '"config-export"',
+            '"config-import"',
+            "verify_cmd_pending",
+            "suggested_judge_model",
+            "auto_confirm_toggle_verify",
+        ):
+            self.assertIn(snippet, self.host_code, f"host.luau missing sensitive/migration snippet {snippet}")
+
+        # 4. MR explainability card, non-applicable sensitive handling, legacy no-snapshot banner, supplement guidance
+        for snippet in (
+            "req.review_detail",
+            "queue.rd_title",
+            "rd.sensitive_applicable ~= false",
+            "queue.rd_not_applicable",
+            "queue.auto_legacy_review_title",
+            "queue.auto_legacy_review_desc",
+            "queue.rd_supplement_badge",
+            "queue.rd_supplement_missing",
+            "queue.rd_supplement_next",
+        ):
+            self.assertIn(snippet, self.host_code, f"host.luau missing explainability snippet {snippet}")
+
+        # 5. All new prompt_op channels bridged in both host.luau and window.luau
+        new_ops = [
+            "auto_threshold",
+            "auto_glob_add",
+            "auto_glob_edit",
+            "auto_glob_batch",
+            "auto_sens_search",
+            "auto_sensitive_test",
+            "auto_verify_cmd",
+            "auto_target_branch",
+            "auto_max_rounds",
+            "auto_cooldown",
+            "auto_import_json",
+        ]
+        for op in new_ops:
+            self.assertIn(f'"{op}"', self.host_code, f"host.luau missing prompt_op '{op}'")
+            self.assertIn(f'"{op}"', self.window_code, f"window.luau missing prompt_op '{op}'")
+
+        # 6. Judge privacy disclosure in zh and en mentions sensitive rule names/descriptions & no source/patch
+        zh_disc = self.zh["queue.judge_disclosure"]
+        en_disc = self.en["queue.judge_disclosure"].lower()
+        self.assertIn("敏感规则", zh_disc)
+        self.assertIn("保护说明", zh_disc)
+        self.assertIn("不含源码", zh_disc)
+        self.assertIn("rule", en_disc)
+        self.assertIn("description", en_disc)
+        self.assertTrue("source" in en_disc and ("no " in en_disc or "not " in en_disc or "without" in en_disc))
+
+        # 7. Responsive CSS rules for 6-section settings & explainability card
+        for css_token in (
+            "omq-auto-shell",
+            "omq-auto-nav",
+            "omq-auto-footer",
+            "omq-auto-confirm",
+            "omq-review-score",
+            "@container omq (width < 560px)",
+        ):
+            self.assertIn(css_token, self.css_src, f"omp-merge.css missing {css_token}")
+
+        # 8. Generic plugin guardrail: zero project-specific hardcoding
+        for name, content in (
+            ("host.luau", self.host_src),
+            ("window.luau", self.window_src),
+            ("omp-merge.css", self.css_src),
+            ("locales/zh.toml", ZH_TOML.read_text(encoding="utf-8")),
+            ("locales/en.toml", EN_TOML.read_text(encoding="utf-8")),
+            ("README.md", self.readme_src),
+        ):
+            self.assertNotIn("rapidcam", content.lower(), f"Project-specific hardcoding found in {name}")
+
 
 if __name__ == "__main__":
     unittest.main()

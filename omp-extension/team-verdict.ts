@@ -3,7 +3,7 @@ import * as path from "node:path";
 import { judgeReport, resolveJudge } from "./judge";
 import {
 	getMeta, isPidAlive, resolveRepoPaths, reviewWithJudge, runGit, updateQueueConfig, worktreeKey,
-	type MergeRequestRecord, type QueueMeta, type RepoPaths,
+	type JudgeThresholds, type MergeRequestRecord, type QueueMeta, type RepoPaths,
 } from "./store";
 
 // A standalone Bun process has no ExtensionContext. Use only the operator's
@@ -38,9 +38,16 @@ async function withOperatorJudge<T>(expected: string | undefined, use: (
 	}
 }
 
-async function teamJudgeApproval(sessionId: string, expected: string, request: MergeRequestRecord, review: string, policy: QueueMeta["judge_policy"]) {
+async function teamJudgeApproval(
+	sessionId: string,
+	expected: string,
+	request: MergeRequestRecord,
+	review: string,
+	policy: QueueMeta["judge_policy"],
+	thresholds: JudgeThresholds,
+) {
 	return withOperatorJudge(expected, async (registry, { model }, recheck) => {
-		const decision = await judgeReport(registry, sessionId, model, request, review, policy);
+		const decision = await judgeReport(registry, sessionId, model, request, review, policy, undefined, thresholds);
 		if (decision.approved) await recheck();
 		return decision;
 	});
@@ -118,7 +125,7 @@ async function main() {
 		db.close();
 	}
 	const result = await reviewWithJudge(root.toplevel, request_id, verdict, feedback,
-		(model, request, policy) => teamJudgeApproval(session_id, model, request, feedback, policy), guard);
+		(model, request, policy, thresholds) => teamJudgeApproval(session_id, model, request, feedback, policy, thresholds), guard);
 	return { ok: true, request: result.request, devOmpPid: result.devOmpPid,
 		todoSyncWarning: result.todoSyncWarning ? "审校已落盘，请检查 TODO 看板同步。" : undefined };
 }

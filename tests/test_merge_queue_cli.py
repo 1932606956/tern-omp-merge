@@ -926,6 +926,25 @@ class MergeQueueCliTests(unittest.TestCase):
             bad_cfg = run_cli(self.main_wt, "config", f"--todo-file={bad_tf}", expect_ok=False)
             self.assertFalse(bad_cfg["ok"])
 
+        # Changing target_branch is a weakening/high-impact change requiring explicit confirmation
+        cfg_needs_confirm = run_cli(
+            self.main_wt,
+            "config",
+            "--todo-auto",
+            "on",
+            "--todo-cooldown",
+            "45",
+            "--todo-file",
+            "docs/BOARD.md",
+            "--stale-lock-ttl",
+            "600",
+            "--target-branch",
+            "feat/agent-b",
+            expect_ok=False,
+        )
+        self.assertFalse(cfg_needs_confirm["ok"])
+        self.assertEqual(cfg_needs_confirm.get("code"), "weakening_confirmation_required")
+
         cfg_ok = run_cli(
             self.main_wt,
             "config",
@@ -939,6 +958,7 @@ class MergeQueueCliTests(unittest.TestCase):
             "600",
             "--target-branch",
             "feat/agent-b",
+            "--confirm-weakening",
         )
         meta = cfg_ok["meta"]
         self.assertTrue(meta["todo_auto_dispatch"])
@@ -1092,6 +1112,488 @@ class MergeQueueCliTests(unittest.TestCase):
 
         # Clean up dirty files on main so tearDown stays tidy
         run_git(self.main_wt, "reset", "--hard", "HEAD")
+
+    def test_config_thresholds_legacy_upgrade_concurrency_permissions_and_isolation(self) -> None:
+        # 1) Legacy DB without judge_*_pct, sensitive_rules, review_detail_json upgrades losslessly
+        st = run_cli(self.main_wt, "init", "--verify-cmd", "echo ok")
+        db_path = Path(st["db_path"])
+        run_cli(self.main_wt, "heartbeat", "--join", "--pid", str(os.getpid()), "--session-id", "main-s")
+        (self.agent_a_wt / "legacy.txt").write_text("legacy\n", encoding="utf-8")
+        run_git(self.agent_a_wt, "add", "legacy.txt")
+        run_git(self.agent_a_wt, "commit", "-m", "legacy commit")
+        legacy_sub = run_cli(self.agent_a_wt, "submit", "--summary", "legacy mr")
+        req_id = legacy_sub["request"]["id"]
+
+        # Simulate pre-upgrade DB: remove new meta keys & set custom blocked_globs string array
+        conn = sqlite3.connect(db_path)
+        try:
+            with conn:
+                conn.execute(
+                    "DELETE FROM queue_meta WHERE key IN ('judge_review_pct','judge_tests_pct','judge_sensitive_pct','config_version','sensitive_rules','judge_policy')"
+                )
+                conn.execute(
+                    "INSERT OR REPLACE INTO queue_meta(key, value) VALUES ('blocked_globs', ?)",
+                    (json.dumps(["*security*", "custom/pay/**"]),),
+                )
+        finally:
+            conn.close()
+
+        upgraded = run_cli(self.main_wt, "status")
+        meta = upgraded["meta"]
+        self.assertEqual(meta["judge_policy"], "strict")
+        self.assertEqual(meta["effective_judge_thresholds"], {"review_pct": 95, "tests_pct": 95, "sensitive_pct": 95})
+        self.assertEqual(meta["judge_review_pct"], 85)
+        self.assertEqual(meta["judge_tests_pct"], 80)
+        self.assertEqual(meta["judge_sensitive_pct"], 85)
+        self.assertEqual(meta["config_version"], 1)
+        # Legacy MR and peer preserved, review_detail is None (never fabricated)
+        mr_row = next(r for r in upgraded["requests"] if r["id"] == req_id)
+        self.assertIsNone(mr_row["review_detail"])
+        self.assertTrue(any(p["session_id"] == "main-s" for p in upgraded["peers"]))
+        # Legacy blocked_globs mapped to structured sensitive_rules (default vs custom)
+        rules_by_pat = {r["pattern"]: r for r in meta["sensitive_rules"]}
+        self.assertEqual(rules_by_pat["*security*"]["source"], "default")
+        self.assertEqual(rules_by_pat["custom/pay/**"]["source"], "custom")
+        self.assertEqual(rules_by_pat["custom/pay/**"]["name"], "")
+        self.assertEqual(rules_by_pat["custom/pay/**"]["description"], "")
+
+        # 2) Strict mode rejects custom threshold changes without switching to tiered
+        strict_err = run_cli(self.main_wt, "config", "--judge-review-pct=90", expect_ok=False)
+        self.assertFalse(strict_err["ok"])
+        self.assertIn("strict", strict_err["error"])
+
+        # 3) Switching strict -> tiered requires weakening confirm; tiered defaults to 85/80/85
+        no_conf = run_cli(self.main_wt, "config", "--judge-policy=tiered", expect_ok=False)
+        self.assertFalse(no_conf["ok"])
+        self.assertEqual(no_conf.get("code"), "weakening_confirmation_required")
+
+        tiered_res = run_cli(
+            self.main_wt,
+            "config",
+            "--judge-policy=tiered",
+            "--confirm-weakening",
+            "--expected-config-version=1",
+            "--actor-type=operator_ui",
+            "--reason=enable tiered",
+        )
+        self.assertEqual(tiered_res["meta"]["judge_policy"], "tiered")
+        self.assertEqual(
+            tiered_res["meta"]["effective_judge_thresholds"],
+            {"review_pct": 85, "tests_pct": 80, "sensitive_pct": 85},
+        )
+        self.assertEqual(tiered_res["config_version"], 2)
+
+        # 4) Raising thresholds does not require weakening; lowering does; invalid values rejected cleanly
+        raised = run_cli(
+            self.main_wt,
+            "config",
+            "--judge-review-pct=90",
+            "--judge-tests-pct=88",
+            "--judge-sensitive-pct=92",
+            "--expected-config-version=2",
+        )
+        self.assertEqual(raised["config_version"], 3)
+        self.assertEqual(
+            raised["meta"]["effective_judge_thresholds"],
+            {"review_pct": 90, "tests_pct": 88, "sensitive_pct": 92},
+        )
+
+        for bad_val in ("0", "-5", "101", "85.5", "NaN", "", "abc"):
+            bad = run_cli(self.main_wt, "config", f"--judge-review-pct={bad_val}", expect_ok=False)
+            self.assertFalse(bad["ok"], f"should reject bad threshold {bad_val!r}")
+        # Original config remains unpolluted
+        after_bad = run_cli(self.main_wt, "config-get")
+        self.assertEqual(after_bad["meta"]["judge_review_pct"], 90)
+        self.assertEqual(after_bad["config_version"], 3)
+
+        # 5) tiered -> strict -> tiered preserves custom thresholds (90/88/92) while strict enforces 95/95/95
+        to_strict = run_cli(self.main_wt, "config", "--judge-policy=strict", "--expected-config-version=3")
+        self.assertEqual(
+            to_strict["meta"]["effective_judge_thresholds"],
+            {"review_pct": 95, "tests_pct": 95, "sensitive_pct": 95},
+        )
+        self.assertEqual(to_strict["meta"]["judge_review_pct"], 90)
+        back_tiered = run_cli(
+            self.main_wt,
+            "config",
+            "--judge-policy=tiered",
+            "--expected-config-version=4",
+            "--confirm-weakening",
+        )
+        self.assertEqual(
+            back_tiered["meta"]["effective_judge_thresholds"],
+            {"review_pct": 90, "tests_pct": 88, "sensitive_pct": 92},
+        )
+        self.assertEqual(back_tiered["config_version"], 5)
+
+        # 6) Stale expected_config_version rejected with config_version_conflict
+        stale = run_cli(self.main_wt, "config", "--max-rounds=4", "--expected-config-version=3", expect_ok=False)
+        self.assertFalse(stale["ok"])
+        self.assertEqual(stale.get("code"), "config_version_conflict")
+
+        # 7) Dev branch can read config-get & match-sensitive, but CANNOT modify config
+        dev_get = run_cli(self.agent_a_wt, "config-get")
+        self.assertTrue(dev_get["ok"])
+        self.assertFalse(dev_get["can_write"])
+        self.assertEqual(dev_get["meta"]["judge_review_pct"], 90)  # shared across worktrees
+        dev_write = run_cli(self.agent_a_wt, "config", "--max-rounds=4", expect_ok=False)
+        self.assertFalse(dev_write["ok"])
+
+        # 8) Structured audit events recorded in queue_events without credentials
+        st_after = run_cli(self.main_wt, "status")
+        self.assertGreaterEqual(len(st_after["config_events"]), 3)
+        latest_ev = st_after["config_events"][0]
+        self.assertEqual(latest_ev["action"], "config:update")
+        detail_obj = json.loads(latest_ev["detail"])
+        self.assertIn("actor_type", detail_obj)
+        self.assertIn("changes", detail_obj)
+        self.assertIn("config_version", detail_obj)
+        self.assertIn("user_authorized", detail_obj)
+
+        # 9) Separate repository is strictly isolated
+        other_repo = Path(self._tmp.name) / "isolated_other_repo"
+        other_repo.mkdir()
+        run_git(other_repo, "init", "-b", "main")
+        run_git(other_repo, "config", "user.name", "Test Engineer")
+        run_git(other_repo, "config", "user.email", "engineer@example.com")
+        (other_repo / "readme.txt").write_text("other\n", encoding="utf-8")
+        run_git(other_repo, "add", "readme.txt")
+        run_git(other_repo, "commit", "-m", "init other")
+        run_cli(other_repo, "init")
+        other_cfg = run_cli(other_repo, "config-get")
+        self.assertEqual(other_cfg["meta"]["judge_policy"], "strict")
+        self.assertEqual(other_cfg["meta"]["judge_review_pct"], 85)
+        self.assertEqual(other_cfg["config_version"], 1)
+
+    def test_sensitive_rules_conflicts_rename_matching_claim_guidance_and_pre_merge_recheck(self) -> None:
+        st = run_cli(self.main_wt, "init", "--verify-cmd", "echo ok")
+        policy_path = Path(st["db_path"]).parent / "policy.json"
+
+        # 1) Add structured sensitive rules with name & description; verify 1:1 sync with blocked_globs & policy.json
+        rules_add = [
+            {
+                "pattern": "core/payment/**",
+                "name": "Payment Kernel",
+                "description": "Verify idempotency and rollback on payment failure",
+                "source": "custom",
+            },
+            {
+                "pattern": "*billing*",
+                "name": "Billing Guard",
+                "description": "Verify ledger totals",
+                "source": "custom",
+            },
+        ]
+        add_res = run_cli(
+            self.main_wt,
+            "config",
+            f"--sensitive-rules-add={json.dumps(rules_add)}",
+        )
+        self.assertIn("core/payment/**", add_res["meta"]["blocked_globs"])
+        self.assertEqual(
+            [r["pattern"] for r in add_res["meta"]["sensitive_rules"]],
+            add_res["meta"]["blocked_globs"],
+        )
+        pol = json.loads(policy_path.read_text(encoding="utf-8"))
+        self.assertEqual([r["pattern"] for r in pol["sensitive_rules"]], pol["blocked_globs"])
+
+        # 2) Legacy blocked_globs_add preserves existing name/description; duplicate ignored; broad pattern warns
+        bga_res = run_cli(self.main_wt, "config", "--blocked-globs-add=core/payment/**,src/extra/*,*")
+        by_pat = {r["pattern"]: r for r in bga_res["meta"]["sensitive_rules"]}
+        self.assertEqual(by_pat["core/payment/**"]["name"], "Payment Kernel")
+        self.assertEqual(by_pat["core/payment/**"]["description"], "Verify idempotency and rollback on payment failure")
+        self.assertTrue(any("覆盖范围过大" in w for w in bga_res["warnings"]))
+
+        # Remove overly broad '*' requires weakening confirm
+        rm_fail = run_cli(self.main_wt, "config", "--blocked-globs-remove=*", expect_ok=False)
+        self.assertEqual(rm_fail.get("code"), "weakening_confirmation_required")
+        rm_ok = run_cli(self.main_wt, "config", "--blocked-globs-remove=*", "--confirm-weakening")
+        self.assertNotIn("*", rm_ok["meta"]["blocked_globs"])
+
+        # 3) Conflict on same pattern with different non-empty description does NOT silently overwrite
+        conflict_rule = [
+            {
+                "pattern": "core/payment/**",
+                "name": "Payment Override",
+                "description": "New description",
+                "source": "imported",
+            }
+        ]
+        keep_res = run_cli(self.main_wt, "config", f"--sensitive-rules-add={json.dumps(conflict_rule)}")
+        self.assertEqual(len(keep_res["conflicts"]), 1)
+        kept = next(r for r in keep_res["meta"]["sensitive_rules"] if r["pattern"] == "core/payment/**")
+        self.assertEqual(kept["name"], "Payment Kernel")
+        self.assertEqual(kept["description"], "Verify idempotency and rollback on payment failure")
+
+        # Explicit conflict_resolution=incoming triggers weakening confirmation before overwriting description
+        inc_dry = run_cli(
+            self.main_wt,
+            "config",
+            f"--sensitive-rules-add={json.dumps(conflict_rule)}",
+            "--conflict-resolution=incoming",
+            "--dry-run",
+        )
+        self.assertTrue(inc_dry["weakening"])
+        inc_ok = run_cli(
+            self.main_wt,
+            "config",
+            f"--sensitive-rules-add={json.dumps(conflict_rule)}",
+            "--conflict-resolution=incoming",
+            "--confirm-weakening",
+        )
+        updated_rule = next(r for r in inc_ok["meta"]["sensitive_rules"] if r["pattern"] == "core/payment/**")
+        self.assertEqual(updated_rule["name"], "Payment Override")
+
+        # 4) match-sensitive handles backslash, forward slash, leading ./, case-insensitivity, multi-rule hits
+        ms = run_cli(
+            self.main_wt,
+            "match-sensitive",
+            f"--paths-json={json.dumps([r'./CORE\Payment\Billing_Auth.ts', 'docs/readme.md'])}",
+        )
+        self.assertEqual(ms["hit_count"], 1)
+        m0 = ms["matches"][0]
+        self.assertEqual(m0["file"], "CORE/Payment/Billing_Auth.ts")
+        self.assertIn("core/payment/**", m0["rules"])
+        self.assertIn("*billing*", m0["rules"])
+        self.assertIn("*auth*", m0["rules"])
+        self.assertEqual(len(m0["rule_details"]), len(m0["rules"]))
+
+        # 5) File rename: moving a sensitive file to a neutral name STILL triggers sensitive hit on old path!
+        (self.main_wt / "core" / "payment").mkdir(parents=True, exist_ok=True)
+        (self.main_wt / "core" / "payment" / "ledger.cpp").write_text("int ledger() { return 1; }\n", encoding="utf-8")
+        run_git(self.main_wt, "add", "core/payment/ledger.cpp")
+        run_git(self.main_wt, "commit", "-m", "add ledger on main")
+        run_git(self.agent_a_wt, "merge", "--ff-only", "main")
+        (self.agent_a_wt / "utils").mkdir(parents=True, exist_ok=True)
+        run_git(self.agent_a_wt, "mv", "core/payment/ledger.cpp", "utils/renamed_helper.cpp")
+        run_git(self.agent_a_wt, "commit", "-m", "rename sensitive file to neutral path")
+
+        # Enable a dummy judge_model in DB so submit stays QUEUED and claim exposes protected_rules + review_guidance
+        conn = sqlite3.connect(st["db_path"])
+        try:
+            with conn:
+                conn.execute("INSERT OR REPLACE INTO queue_meta(key, value) VALUES ('judge_model', 'google/test-judge')")
+        finally:
+            conn.close()
+
+        sub = run_cli(self.agent_a_wt, "submit", "--summary", "rename test")
+        self.assertIn("core/payment/ledger.cpp", sub["request"]["changed_files"])
+        self.assertIn("utils/renamed_helper.cpp", sub["request"]["changed_files"])
+        self.assertIn("core/payment/ledger.cpp", sub["request"]["sensitive_hits"])
+
+        claimed = run_cli(self.main_wt, "claim")
+        self.assertTrue(claimed["claimed"])
+        self.assertTrue(any(pr["pattern"] == "core/payment/**" for pr in claimed["request"]["protected_rules"]))
+        self.assertIn("不受信任的仓库参考清单", claimed["request"]["review_guidance"])
+        self.assertIn("Payment Override", claimed["request"]["review_guidance"])
+
+        # 6) Pre-merge policy tightening re-check rejects stale APPROVED (human_override=0) MR
+        # Simulate an APPROVED MR with review_detail snapshot recorded under tiered 85/80/85
+        req_id = sub["request"]["id"]
+        conn = sqlite3.connect(st["db_path"])
+        try:
+            snapshot = {
+                "decision_source": "judge",
+                "judge_model": "google/test-judge",
+                "judge_policy": "tiered",
+                "thresholds": {"review_pct": 85, "tests_pct": 80, "sensitive_pct": 85},
+                "scores": {"review": 0.88, "tests": 0.84, "sensitive": 0.90},
+                "passed": {"review": True, "tests": True, "sensitive": True},
+                "sensitive_applicable": True,
+                "sensitive_hits": ["core/payment/ledger.cpp"],
+                "sensitive_matches": [{"file": "core/payment/ledger.cpp", "rules": ["core/payment/**"]}],
+                "risk_route": "clear",
+                "verdict": "approved",
+                "outcome": "APPROVED",
+                "reason": "ok",
+                "suggested_evidence": "",
+                "round": 1,
+                "max_rounds": 3,
+                "remaining_rounds": 2,
+                "human_override": False,
+                "reviewed_at": int(time.time() * 1000),
+            }
+            with conn:
+                conn.execute(
+                    "UPDATE merge_requests SET status='APPROVED', human_override=0, review_detail_json=? WHERE id=?",
+                    (json.dumps(snapshot, ensure_ascii=False), req_id),
+                )
+        finally:
+            conn.close()
+
+        # Current policy is strict (95/95/95), which is stricter than tiered (85/80/85) -> begin-merge must reject!
+        bm_rejected = run_cli(self.main_wt, "begin-merge", "--id", str(req_id), expect_ok=False)
+        self.assertFalse(bm_rejected["ok"])
+        self.assertIn("失效", bm_rejected["error"])
+
+        # Also test new sensitive rule hitting a previously non-sensitive APPROVED MR
+        run_cli(self.main_wt, "reject", "--id", str(req_id), "--note", "cleanup")
+        run_cli(self.main_wt, "config", "--judge-policy=tiered", "--confirm-weakening")
+        (self.agent_b_wt / "plain_mod.cpp").write_text("int plain() { return 42; }\n", encoding="utf-8")
+        run_git(self.agent_b_wt, "add", "plain_mod.cpp")
+        run_git(self.agent_b_wt, "commit", "-m", "plain change")
+        sub_b = run_cli(self.agent_b_wt, "submit", "--summary", "plain")
+        req_b_id = sub_b["request"]["id"]
+        conn = sqlite3.connect(st["db_path"])
+        try:
+            snap_b = {
+                "decision_source": "judge",
+                "judge_model": "google/test-judge",
+                "judge_policy": "tiered",
+                "thresholds": {"review_pct": 85, "tests_pct": 80, "sensitive_pct": 85},
+                "scores": {"review": 0.90, "tests": 0.90, "sensitive": None},
+                "passed": {"review": True, "tests": True, "sensitive": None},
+                "sensitive_applicable": False,
+                "sensitive_hits": [],
+                "sensitive_matches": [],
+                "risk_route": "clear",
+                "verdict": "approved",
+                "outcome": "APPROVED",
+                "reason": "ok",
+                "suggested_evidence": "",
+                "round": 1,
+                "max_rounds": 3,
+                "remaining_rounds": 2,
+                "human_override": False,
+                "reviewed_at": int(time.time() * 1000),
+            }
+            with conn:
+                conn.execute(
+                    "UPDATE merge_requests SET status='APPROVED', human_override=0, review_detail_json=? WHERE id=?",
+                    (json.dumps(snap_b, ensure_ascii=False), req_b_id),
+                )
+        finally:
+            conn.close()
+        # Add new sensitive rule matching plain_mod.cpp after approval -> begin-merge must reject!
+        run_cli(self.main_wt, "config", "--blocked-globs-add=*plain_mod*")
+        bm_b_rejected = run_cli(self.main_wt, "begin-merge", "--id", str(req_b_id), expect_ok=False)
+        self.assertFalse(bm_b_rejected["ok"])
+        self.assertIn("敏感路径", bm_b_rejected["error"])
+
+    def test_portable_config_export_and_import_security_boundaries(self) -> None:
+        st = run_cli(self.main_wt, "init", "--verify-cmd", "cmake --build build")
+        conn = sqlite3.connect(st["db_path"])
+        try:
+            with conn:
+                conn.execute("INSERT OR REPLACE INTO queue_meta(key, value) VALUES ('judge_model', 'google/gemini-decision-2')")
+        finally:
+            conn.close()
+        run_cli(self.main_wt, "heartbeat", "--join", "--pid", str(os.getpid()), "--session-id", "secret-session-uuid")
+        run_cli(
+            self.main_wt,
+            "config",
+            "--judge-policy=tiered",
+            "--judge-review-pct=88",
+            "--judge-tests-pct=82",
+            "--judge-sensitive-pct=90",
+            "--confirm-weakening",
+        )
+        run_cli(
+            self.main_wt,
+            "config",
+            f"--sensitive-rules-add={json.dumps([{'pattern': 'ops/deploy/**', 'name': 'Deploy', 'description': 'Require rollback plan', 'source': 'custom'}])}",
+        )
+
+        # 1) Export excludes judge_model, credentials, session_id, PID, human_override, runtime tasks
+        exp = run_cli(self.main_wt, "config-export")
+        self.assertEqual(exp["schema"], "tern-omp-merge-config/v1")
+        cfg = exp["config"]
+        self.assertEqual(cfg["judge_policy"], "tiered")
+        self.assertEqual(cfg["judge_review_pct"], 88)
+        self.assertEqual(cfg["judge_tests_pct"], 82)
+        self.assertEqual(cfg["judge_sensitive_pct"], 90)
+        self.assertEqual(exp.get("suggested_judge_model"), "google/gemini-decision-2")
+        self.assertEqual(exp["export"].get("suggested_judge_model"), "google/gemini-decision-2")
+        self.assertNotIn("judge_model", cfg)
+        self.assertNotIn("session_id", cfg)
+        self.assertNotIn("pid", cfg)
+        self.assertNotIn("human_override", cfg)
+        exp_text = json.dumps(exp["export"])
+        self.assertNotIn("secret-session-uuid", exp_text)
+
+        # 2) Import into a clean target repo
+        target_repo = Path(self._tmp.name) / "target_import_repo"
+        target_repo.mkdir()
+        run_git(target_repo, "init", "-b", "main")
+        run_git(target_repo, "config", "user.name", "Test Engineer")
+        run_git(target_repo, "config", "user.email", "engineer@example.com")
+        (target_repo / "a.txt").write_text("a\n", encoding="utf-8")
+        run_git(target_repo, "add", "a.txt")
+        run_git(target_repo, "commit", "-m", "init")
+        run_cli(target_repo, "init")
+        run_cli(
+            target_repo,
+            "config",
+            f"--sensitive-rules-add={json.dumps([{'pattern': 'ops/deploy/**', 'name': 'Local Deploy', 'description': 'Local guard', 'source': 'custom'}, {'pattern': 'local/keep/**', 'name': 'Local Keep', 'description': '', 'source': 'custom'}])}",
+        )
+
+        # Incompatible schema rejected
+        bad_schema = run_cli(
+            target_repo,
+            "config-import",
+            f"--json={json.dumps({'schema': 'tern-omp-merge-config/v99', 'config': {'max_rounds': 4}})}",
+            "--dry-run",
+            expect_ok=False,
+        )
+        self.assertFalse(bad_schema["ok"])
+        self.assertIn("schema", bad_schema["error"].lower())
+
+        # Inject forbidden fields into payload to verify stripping
+        poisoned = json.loads(json.dumps(exp["export"]))
+        poisoned["config"]["api_key"] = "sk-should-be-stripped"
+        poisoned["config"]["judge_model"] = "evil/auto-model"
+        poisoned["config"]["session_id"] = "fake-sess"
+        poisoned["config"]["pid"] = 99999
+        poisoned["config"]["human_override"] = True
+
+        # Dry-run merge: strips forbidden fields, defers verify_cmd, flags conflict on ops/deploy/**, shows suggested_judge_model
+        dry = run_cli(
+            target_repo,
+            "config-import",
+            f"--json={json.dumps(poisoned)}",
+            "--mode=merge",
+            "--dry-run",
+        )
+        self.assertTrue(dry["ok"])
+        self.assertEqual(dry["verify_cmd_pending"], "cmake --build build")
+        self.assertTrue(dry["has_verify_cmd_pending"])
+        self.assertEqual(dry["suggested_judge_model"], "google/gemini-decision-2")
+        self.assertTrue(dry["weakening"])  # strict -> tiered
+        self.assertEqual(len(dry["conflicts"]), 1)
+        self.assertIn("api_key", dry["stripped_fields"])
+        self.assertIn("judge_model", dry["stripped_fields"])
+
+        # Apply merge without --accept-verify-cmd: keeps local verify_cmd (empty), keeps local rule & description, never enables judge_model
+        applied = run_cli(
+            target_repo,
+            "config-import",
+            f"--json={json.dumps(poisoned)}",
+            "--mode=merge",
+            "--confirm-weakening",
+        )
+        t_meta = applied["meta"]
+        self.assertEqual(t_meta["verify_cmd"], "")
+        self.assertEqual(t_meta["judge_model"], "")
+        self.assertEqual(t_meta["judge_policy"], "tiered")
+        self.assertEqual(t_meta["judge_review_pct"], 88)
+        self.assertIn("local/keep/**", t_meta["blocked_globs"])
+        dep_rule = next(r for r in t_meta["sensitive_rules"] if r["pattern"] == "ops/deploy/**")
+        self.assertEqual(dep_rule["name"], "Local Deploy")
+
+        # Apply again with --accept-verify-cmd and --conflict-resolution=incoming: adopts verify_cmd and incoming description
+        applied2 = run_cli(
+            target_repo,
+            "config-import",
+            f"--json={json.dumps(poisoned)}",
+            "--mode=merge",
+            "--accept-verify-cmd",
+            "--conflict-resolution=incoming",
+            "--confirm-weakening",
+        )
+        self.assertEqual(applied2["meta"]["verify_cmd"], "cmake --build build")
+        self.assertEqual(applied2["meta"]["judge_model"], "")
+        dep_rule2 = next(r for r in applied2["meta"]["sensitive_rules"] if r["pattern"] == "ops/deploy/**")
+        self.assertEqual(dep_rule2["name"], "Deploy")
 
 
 if __name__ == "__main__":
