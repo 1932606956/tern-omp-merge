@@ -1,161 +1,365 @@
-import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
-import * as path from "node:path";
-import {
-	applyConfigImport, bindingFor, claimNextRequest, executeLocalMerge, finalizeVerification,
-	getConfigInspection, getMeta, issueReworkOrder, openDb, planAndUpdateConfig, planConfigImport,
-	resolveRepoPaths, runGit, submitMergeRequest, todoAdd, todoAssign, todoStatus, worktreeKey,
-	type ConfigImportMode, type QueueConfigPatch,
-} from "./store";
-import { acpSession } from "./team";
-import { launchMember } from "./members";
+import { executeAgyAction, parsePositiveInt, type AgyActionRequest, type AgyCoreDeps } from "./agy-core";
 
-function positive(value?: string) {
-	if (!value || !/^[1-9]\d*$/.test(value) || !Number.isSafeInteger(Number(value))) throw new Error("需要正整数编号。");
-	return Number(value);
-}
-
-function parseTestPathsArg(raw?: string): string[] | undefined {
-	if (!raw || !raw.trim() || raw === "--export") return undefined;
-	const trimmed = raw.trim();
-	if (trimmed.startsWith("[")) {
-		const parsed = JSON.parse(trimmed);
-		if (!Array.isArray(parsed) || !parsed.every(x => typeof x === "string")) {
-			throw new Error("test_paths 必须为字符串 JSON 数组。");
-		}
-		return parsed;
-	}
-	return trimmed.split(",").map(s => s.trim()).filter(Boolean);
-}
-
-function parseJsonArg(raw?: string): Record<string, unknown> {
-	const text = raw === "-" ? fs.readFileSync(0, "utf8") : (raw ?? "");
-	if (!text.trim()) throw new Error("config-update 需要传入 JSON 补丁对象（或传 - 从标准输入读取）。");
+function parseJsonObject(raw: string, label: string): Record<string, unknown> {
+	const cleaned = raw.replace(/^\uFEFF/, "").trim();
+	if (!cleaned) throw new Error(`${label} 需要传入非空 JSON 对象。`);
 	let parsed: unknown;
 	try {
-		parsed = JSON.parse(text.replace(/^\uFEFF/, ""));
+		parsed = JSON.parse(cleaned);
 	} catch {
-		throw new Error("config-update 参数不是合法的 JSON 对象。");
+		throw new Error(`${label} 参数不是合法的 JSON 对象。`);
 	}
 	if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-		throw new Error("config-update 参数必须是 JSON 对象。");
+		throw new Error(`${label} 参数必须是 JSON 对象。`);
 	}
 	return parsed as Record<string, unknown>;
 }
 
-function act([op, a, b, c]: string[]) {
-	const paths = resolveRepoPaths(process.cwd());
-	if (!paths) throw new Error("需要已初始化的 Git 工作树。");
-	const cwd = paths.toplevel;
-	const key = worktreeKey(cwd);
-	const db = openDb(paths.dbPath);
-	try {
-		const owner = bindingFor(db, key);
-		const branch = runGit(cwd, ["symbolic-ref", "--short", "HEAD"]).stdout.trim();
-		const meta = getMeta(db);
-		if (!owner?.session_id.startsWith("agy:") || !owner.omp_pid || !owner.tern_pane || owner.tern_pane !== Number(process.env.TERN_PANE) ||
-			owner.branch !== branch || Date.now() - owner.updated_at > 20_000 || acpSession(owner.omp_pid)?.sid !== owner.session_id) {
-			throw new Error("必须从当前工作树绑定的在线 Tern agy 会话执行。");
-		}
-		const pid = owner.omp_pid;
-		const sid = owner.session_id;
-		if (op === "config-get") {
-			const includeExport = a === "--export" || b === "--export" || c === "--export";
-			const testPaths = parseTestPathsArg(a === "--export" ? b : a);
-			return getConfigInspection(cwd, { sessionId: sid, pid, agentKind: "main", testPaths, includeExport });
-		}
-		if (branch !== meta.target_branch) {
-			if (op === "config-update") {
-				throw new Error("开发分支仅支持只读查询 config-get，禁止修改仓库配置。");
-			}
-			if (op === "work") return {
-				task: db.query("SELECT id,title,body,status,assigned_worktree FROM todo_tasks WHERE assigned_branch=? AND status IN ('ASSIGNED','IN_PROGRESS','IN_REVIEW','BLOCKED')").get(branch),
-				request: db.query("SELECT id,head_sha,source_worktree,review_feedback,verify_log FROM merge_requests WHERE source_branch=? AND status='CHANGES_REQUESTED'").get(branch),
-			};
-			if (op === "submit" && a && b) return submitMergeRequest(cwd, a, b);
-			throw new Error("开发成员仅支持 work、submit <摘要> <测试证据>、config-get。");
-		}
-		if (op === "config-update") {
-			const raw = parseJsonArg(a);
-			if ("judge_model" in raw) {
-				throw new Error("agy 通道严禁修改 judge_model，请由人工在 Tern 自动化设置界面或 OMP /merge-judge 授权。");
-			}
-			if ("confirm_weakening" in raw || "confirmWeakening" in raw) {
-				throw new Error("agy 通道严禁传入 confirm_weakening 绕过人工确认，削弱保护操作必须由人工在 Tern 界面确认。");
-			}
-			const dryRun = raw.dry_run === true;
-			const reason = typeof raw.reason === "string" ? raw.reason : undefined;
-			if (raw.import_payload !== undefined) {
-				const mode: ConfigImportMode = raw.import_mode === "overwrite" ? "overwrite" : "merge";
-				const acceptVerifyCmd = raw.accept_verify_cmd === true;
-				const conflictResolution = raw.conflict_resolution === "incoming" ? "incoming" : "keep";
-				if (dryRun) {
-					return planConfigImport(cwd, raw.import_payload, mode, acceptVerifyCmd, conflictResolution);
-				}
-				return applyConfigImport(cwd, raw.import_payload, {
-					mode,
-					acceptVerifyCmd,
-					conflictResolution,
-					confirmWeakening: false,
-					expectedConfigVersion: typeof raw.expected_config_version === "number" ? raw.expected_config_version : undefined,
-					actor: "agy:main",
-					actorType: "main_agent",
-					source: "agy-cli",
-					reason,
-					userAuthorized: false,
-					sessionId: sid,
-					pid,
-					agentKind: "main",
-					allowWeakening: false,
-				});
-			}
-			const { dry_run: _dry, reason: _reason, ...rest } = raw;
-			return planAndUpdateConfig(cwd, rest as QueueConfigPatch, {
-				sessionId: sid,
-				pid,
-				agentKind: "main",
-				channel: "agy-cli",
-				actor: "agy:main",
-				actorType: "main_agent",
-				reason,
-				userAuthorized: false,
-				dryRun,
-				confirmWeakening: false,
-				allowJudgeModel: false,
-				allowWeakening: false,
-			});
-		}
-		if (op === "board") return todoStatus(cwd);
-		if (meta.paused && op !== "finish") throw new Error("队列已暂停。");
-		if (op === "assign" && a) return todoAssign(cwd, { branch: a, id: positive(b) });
-		if (op === "card" && a && c) return todoAssign(cwd, { branch: a, cardLine: positive(b), cardFingerprint: c });
-		if (op === "add" && a) return todoAdd(cwd, a, b);
-		if (op === "member" && a && (!b || b === "omp" || b === "agy") && (!c || c === "new")) {
-			return launchMember(cwd, sid, { branch: a, agent: b || undefined, create: c === "new" }, pid);
-		}
-		if (op === "rework" && a && b) return issueReworkOrder(cwd, a, b);
-		if (op === "claim") return claimNextRequest(cwd, false, pid);
-		if (op === "verdict" && b && c) {
-			const out = spawnSync(process.execPath, ["--no-env-file", "--no-install", path.join(import.meta.dir, "team-verdict.ts")], {
-				windowsHide: true, encoding: "utf8", cwd: import.meta.dir, timeout: 65_000,
-				input: JSON.stringify({ cwd, session_id: sid, pid, request_id: positive(a), verdict: b, feedback: c }),
-			});
-			if (!out.stdout) throw new Error("审校未完成，请检查模型及门禁状态。");
-			const result = JSON.parse(out.stdout);
-			if (out.status !== 0 || !result.ok) throw new Error(result.error || "审校未通过。");
-			return result;
-		}
-		if (op === "merge") return executeLocalMerge(cwd, positive(a), pid);
-		if (op === "finish" && (b === "0" || b === "1") && c) {
-			if (!db.query("SELECT 1 FROM merge_requests WHERE id=? AND claimed_by_pid=? AND status='VERIFYING'").get(positive(a), pid)) throw new Error("门禁验证归属已变化。");
-			return finalizeVerification(cwd, positive(a), b === "1", c);
-		}
-		throw new Error("主分支命令：board / add / assign / card / member / claim / verdict / merge / finish / rework / config-get / config-update。");
-	} finally { db.close(); }
+function readStdinText(): string {
+	return fs.readFileSync(0, "utf8");
 }
 
-try { console.log(JSON.stringify(act(process.argv.slice(2)))); }
-catch (err) {
-	console.log(JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) }));
-	process.exitCode = 1;
+function parseJsonStdinRequest(stdinText: string): AgyActionRequest {
+	const payload = parseJsonObject(stdinText, "--json-stdin");
+	if (typeof payload.op !== "string" || !payload.op.trim()) {
+		throw new Error("--json-stdin 必须包含非空字符串字段 op。");
+	}
+	if (payload.args !== undefined && (!payload.args || typeof payload.args !== "object" || Array.isArray(payload.args))) {
+		throw new Error("--json-stdin 的 args 字段必须为 JSON 对象。");
+	}
+	if (payload.cwd !== undefined && typeof payload.cwd !== "string") {
+		throw new Error("--json-stdin 的 cwd 字段必须为字符串。");
+	}
+	return {
+		op: payload.op.trim(),
+		args: (payload.args as Record<string, unknown> | undefined) ?? {},
+		cwd: payload.cwd as string | undefined,
+		channel: "cli",
+	};
+}
+
+export function parseCliRequest(argv: string[], stdinText?: () => string): AgyActionRequest {
+	const readStdin = stdinText ?? readStdinText;
+	if (argv[0] === "--json-stdin") {
+		return parseJsonStdinRequest(readStdin());
+	}
+
+	const [op, a, b, c, d] = argv;
+	if (!op) {
+		throw new Error(
+			"用法：team-action.ts --json-stdin 或 team-action.ts <status|board|work|config-get|submit|init|pause|add|assign|card|sync|unbind|member|budget|claim|verdict|merge|finish|rework|config-update> [参数...]",
+		);
+	}
+
+	if (op === "status" || op === "board" || op === "work") {
+		return { op, args: {}, channel: "cli" };
+	}
+
+	if (op === "config-get") {
+		const rest = argv.slice(1);
+		const includeExport = rest.includes("--export");
+		const nonFlags = rest.filter(tok => tok !== "--export");
+		return {
+			op,
+			args: {
+				include_export: includeExport,
+				...(nonFlags[0] ? { test_paths: nonFlags[0] } : {}),
+			},
+			channel: "cli",
+		};
+	}
+
+	if (op === "config-update") {
+		const raw = a === "-" ? readStdin() : (a ?? "");
+		return {
+			op,
+			args: parseJsonObject(raw, "config-update"),
+			channel: "cli",
+		};
+	}
+
+	if (op === "init") {
+		const rest = argv.slice(1);
+		let targetBranch: string | undefined;
+		const positional: string[] = [];
+		for (let i = 0; i < rest.length; i++) {
+			const tok = rest[i]!;
+			if (tok.startsWith("--target-branch=")) {
+				targetBranch = tok.slice("--target-branch=".length);
+			} else if (tok === "--target-branch" && i + 1 < rest.length) {
+				targetBranch = rest[++i];
+			} else {
+				positional.push(tok);
+			}
+		}
+		return {
+			op,
+			args: {
+				...(positional.length > 0 ? { verify_cmd: positional.join(" ") } : {}),
+				...(targetBranch ? { target_branch: targetBranch } : {}),
+			},
+			channel: "cli",
+		};
+	}
+
+	if (op === "pause") {
+		return {
+			op,
+			args: { reason: argv.slice(1).join(" ").trim() },
+			channel: "cli",
+		};
+	}
+
+	if (op === "submit") {
+		if (!a || !a.trim()) {
+			throw new Error("用法: submit <变更摘要> [自测证据]");
+		}
+		return {
+			op,
+			args: {
+				summary: a,
+				test_notes: b ?? "",
+			},
+			channel: "cli",
+		};
+	}
+
+	if (op === "add") {
+		const rest = argv.slice(1);
+		let branch: string | undefined;
+		let assign: boolean | undefined;
+		const positional: string[] = [];
+		for (let i = 0; i < rest.length; i++) {
+			const tok = rest[i]!;
+			if (tok.startsWith("--branch=")) {
+				branch = tok.slice("--branch=".length);
+			} else if (tok === "--branch" && i + 1 < rest.length) {
+				branch = rest[++i];
+			} else if (tok === "--assign") {
+				assign = true;
+			} else if (tok === "--no-assign") {
+				assign = false;
+			} else {
+				positional.push(tok);
+			}
+		}
+		if (!positional[0]) {
+			throw new Error("用法: add <任务标题> [补充说明] [--branch <分支>] [--assign|--no-assign]");
+		}
+		return {
+			op,
+			args: {
+				title: positional[0],
+				...(positional[1] !== undefined ? { body: positional[1] } : {}),
+				...(branch !== undefined ? { branch } : {}),
+				...(assign !== undefined ? { assign } : {}),
+			},
+			channel: "cli",
+		};
+	}
+
+	if (op === "assign") {
+		if (!a || !b) {
+			throw new Error("用法: assign <分支> <任务ID> [补充说明]");
+		}
+		return {
+			op,
+			args: {
+				branch: a,
+				task_id: parsePositiveInt(b, "任务编号"),
+				...(c !== undefined ? { note: argv.slice(3).join(" ") } : {}),
+			},
+			channel: "cli",
+		};
+	}
+
+	if (op === "card") {
+		if (!a || !b || !c) {
+			throw new Error("用法: card <分支> <行号> <指纹> [补充说明]");
+		}
+		return {
+			op,
+			args: {
+				branch: a,
+				card_line: parsePositiveInt(b, "手填卡行号"),
+				card_fingerprint: c,
+				...(d !== undefined ? { note: argv.slice(4).join(" ") } : {}),
+			},
+			channel: "cli",
+		};
+	}
+
+	if (op === "sync") {
+		const rest = argv.slice(1);
+		const initBoard = !rest.includes("--no-init");
+		return {
+			op,
+			args: { init_board: initBoard },
+			channel: "cli",
+		};
+	}
+
+	if (op === "unbind") {
+		const rest = argv.slice(1);
+		let requeue = false;
+		const positional: string[] = [];
+		for (const tok of rest) {
+			if (tok === "--requeue" || tok === "--requeue-board") requeue = true;
+			else positional.push(tok);
+		}
+		if (!positional[0]) {
+			throw new Error("用法: unbind <任务ID> [--requeue] [说明]");
+		}
+		return {
+			op,
+			args: {
+				task_id: parsePositiveInt(positional[0], "任务编号"),
+				requeue_board: requeue,
+				...(positional.length > 1 ? { note: positional.slice(1).join(" ") } : {}),
+			},
+			channel: "cli",
+		};
+	}
+
+	if (op === "budget") {
+		return {
+			op,
+			args: a !== undefined ? { count: a } : {},
+			channel: "cli",
+		};
+	}
+
+	if (op === "member") {
+		if (a === "auto") {
+			return {
+				op: "budget",
+				args: b !== undefined ? { count: b } : {},
+				channel: "cli",
+			};
+		}
+		const rest = argv.slice(1);
+		let task: string | undefined;
+		let create = false;
+		let agent: string | undefined;
+		const positional: string[] = [];
+		for (let i = 0; i < rest.length; i++) {
+			const tok = rest[i]!;
+			if (tok === "--new" || tok === "new") {
+				create = true;
+			} else if (tok.startsWith("--task=")) {
+				task = tok.slice("--task=".length);
+			} else if (tok === "--task" && i + 1 < rest.length) {
+				task = rest[++i];
+			} else {
+				positional.push(tok);
+			}
+		}
+		const branch = positional[0];
+		if (!branch) {
+			throw new Error("用法: member <分支> [omp|agy] [new] [--task <首条任务>] 或 member auto <0-8>");
+		}
+		if (positional[1] !== undefined) {
+			if (positional[1] !== "omp" && positional[1] !== "agy") {
+				throw new Error("member 的程序类型仅支持 omp 或 agy。");
+			}
+			agent = positional[1];
+		}
+		if (positional.length > 2) {
+			throw new Error("member 参数过多。用法: member <分支> [omp|agy] [new] [--task <首条任务>]");
+		}
+		return {
+			op,
+			args: {
+				branch,
+				...(agent ? { agent } : {}),
+				create,
+				...(task !== undefined ? { task } : {}),
+			},
+			channel: "cli",
+		};
+	}
+
+	if (op === "rework") {
+		if (!a || !b) {
+			throw new Error("用法: rework <分支> <返工要求>");
+		}
+		return {
+			op,
+			args: {
+				source_branch: a,
+				feedback: argv.slice(2).join(" "),
+			},
+			channel: "cli",
+		};
+	}
+
+	if (op === "claim") {
+		const force = argv.slice(1).includes("--force");
+		return {
+			op,
+			args: { force },
+			channel: "cli",
+		};
+	}
+
+	if (op === "verdict") {
+		if (!a || !b || !c) {
+			throw new Error("用法: verdict <单号> <approved|changes_requested|blocked_human> <审校意见>");
+		}
+		return {
+			op,
+			args: {
+				request_id: parsePositiveInt(a, "合入单号"),
+				verdict: b,
+				feedback: argv.slice(3).join(" "),
+			},
+			channel: "cli",
+		};
+	}
+
+	if (op === "merge") {
+		if (!a) {
+			throw new Error("用法: merge <单号>");
+		}
+		return {
+			op,
+			args: {
+				request_id: parsePositiveInt(a, "合入单号"),
+			},
+			channel: "cli",
+		};
+	}
+
+	if (op === "finish") {
+		if (!a || (b !== "0" && b !== "1") || !c) {
+			throw new Error("用法: finish <单号> <1|0> <验证日志>");
+		}
+		return {
+			op,
+			args: {
+				request_id: parsePositiveInt(a, "合入单号"),
+				passed: b === "1",
+				log: argv.slice(3).join(" "),
+			},
+			channel: "cli",
+		};
+	}
+
+	// Pass unknown or forbidden ops through executeAgyAction so unified errors apply.
+	return { op, args: {}, channel: "cli" };
+}
+
+export function runTeamActionCli(argv: string[], deps: AgyCoreDeps = {}, stdinText?: () => string): unknown {
+	const req = parseCliRequest(argv, stdinText);
+	return executeAgyAction(req, deps);
+}
+
+if (import.meta.main) {
+	try {
+		console.log(JSON.stringify(runTeamActionCli(process.argv.slice(2))));
+	} catch (err) {
+		console.log(JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) }));
+		process.exitCode = 1;
+	}
 }

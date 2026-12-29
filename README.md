@@ -193,14 +193,28 @@ tern-omp-merge/
 │   └── en.toml                           # 英文界面文案
 ├── scripts/
 │   ├── merge_queue_cli.py                # Python 3 标准库 SQLite WAL 队列引擎（Schema v2）
-│   └── todo_board.py                     # Python 3 单一 TODO.md 看板解析/无损写回与工作树准入引擎
+│   ├── todo_board.py                     # Python 3 单一 TODO.md 看板解析/无损写回与工作树准入引擎
+│   ├── agy_session.py                    # 本地 Tern agy ACP 进程与会话 ID 解析
+│   └── install_agy_plugin.ps1            # Windows PowerShell 一键安装/更新/卸载全局 AGY 原生插件
+├── agy-plugin/
+│   ├── plugin.json                       # AGY 原生插件清单（tern-omp-merge）
+│   ├── mcp_config.json                   # AGY Stdio MCP 服务配置（指向 omp-extension/mcp-server.ts）
+│   ├── rules/AGENTS.md                   # 极简懒触发规则与安全红线约束
+│   └── skills/
+│       ├── tern-merge-queue/SKILL.md     # AGY 合入队列工作流与人工裁决引导手册
+│       └── tern-todo-board/SKILL.md      # AGY 主分支 TODO.md 看板操作手册
 ├── omp-extension/
 │   ├── package.json                      # OMP 扩展包描述
 │   ├── store.ts                          # bun:sqlite 状态机、P0 加固、Python 看板桥接与优先级值守引擎
 │   ├── index.ts                          # OMP 生命周期钩子、斜杠命令与 LLM 工具注册
 │   ├── loader.ts                         # 全局转发入口，支持跨目录热加载
 │   ├── judge.ts                          # 原生 judge 角色审批
-│   └── members.ts                        # 开发工作树与 Tern 成员启动
+│   ├── members.ts                        # 开发工作树与 Tern 成员启动
+│   ├── team.ts                           # Tern 混合 OMP / agy 调度宿主进程
+│   ├── agy-core.ts                       # AGY 单一真相源鉴权与命令分发薄内核
+│   ├── team-action.ts                    # AGY CLI / --json-stdin 入口（复用 agy-core.ts）
+│   ├── team-verdict.ts                   # AGY 独立原生 judge 审校入口
+│   └── mcp-server.ts                     # 零依赖 Bun Stdio MCP Server（暴露 16 工具 + 7 Prompts）
 └── tests/
     ├── test_merge_queue_cli.py           # Python 队列端到端与 P0 回归测试
     ├── test_todo_board.py                # Python TODO.md 看板引擎、并发冲突与准入测试
@@ -209,7 +223,9 @@ tern-omp-merge/
     ├── review-provider.test.ts           # 系统 Git 源码可读性门禁、二进制兼容与展示配置测试（Bun）
     ├── store-core.test.ts                # TS 核心引擎 Schema v2 与 P0 回归测试（Bun）
     ├── cross-engine-todo.test.ts         # TS + Python 跨引擎 TODO.md 全生命周期与值守测试（Bun）
-    └── omp-extension-commands.test.ts    # OMP 命令、审批、补员和唤醒回滚测试（Bun）
+    ├── omp-extension-commands.test.ts    # OMP 命令、审批、补员和唤醒回滚测试（Bun）
+    ├── team-verdict.test.ts              # agy 审批、agy-core 内核与 team-action 权限契约测试（Bun）
+    └── mcp-server.test.ts                # AGY Stdio MCP Server 与插件安装端到端测试（Bun）
 ```
 
 ## 安装与接入
@@ -251,6 +267,31 @@ echo 'export { default } from "<path-to-tern-omp-merge>/omp-extension/loader.ts"
 ```
 
 从旧版升级时，将全局 `omp-merge.ts` 的转发目标从 `index.ts` 改为 `loader.ts`，再在已打开的 OMP 实例中执行 `/reload`。直接跨目录转发到 `index.ts` 时，即使提示已重载，仍可能在运行旧代码。
+
+### 3. 全局安装 AGY（Antigravity）原生插件（跨 Worktree 自动生效）
+
+本仓库内置标准 AGY 插件包 `agy-plugin/`（含 `plugin.json`、零依赖 Bun Stdio MCP Server `omp-extension/mcp-server.ts`、极简懒触发规则 `rules/AGENTS.md` 与 `tern-merge-queue` / `tern-todo-board` Skills），与 OMP 共享同一套 `store.ts` / `todo_board.py` / `team-verdict.ts` 单一真相源，且在未初始化队列的普通仓库零数据库创建、零后台轮询。
+
+**Windows PowerShell 一键安装到全局插件目录（`~/.gemini/config/plugins/tern-omp-merge`）：**
+
+```powershell
+# 预演安装（不写入磁盘）
+powershell -NoProfile -ExecutionPolicy Bypass -File "<path-to-tern-omp-merge>\scripts\install_agy_plugin.ps1" -DryRun
+
+# 安装或幂等更新
+powershell -NoProfile -ExecutionPolicy Bypass -File "<path-to-tern-omp-merge>\scripts\install_agy_plugin.ps1"
+
+# 卸载
+powershell -NoProfile -ExecutionPolicy Bypass -File "<path-to-tern-omp-merge>\scripts\install_agy_plugin.ps1" -Uninstall
+```
+
+安装后重启或新开 `agy` 会话，可运行 `/mcp` 确认 `tern-omp-merge` 已连接。
+
+**AGY 能力与安全边界说明：**
+* **原生暴露 16 个强类型 MCP 工具 + 7 个 MCP Prompts**：与 OMP 的 15 个 LLM 工具（`merge_queue_status`、`merge_config_get`、`merge_config_update`、`merge_start_member`、`merge_submit`、`merge_claim_next`、`merge_review_verdict`、`merge_execute_local`、`merge_finalize_verify`、`merge_issue_rework`、`todo_list_board`、`todo_create_and_assign`、`todo_assign_existing`、`todo_sync_board`、`todo_unbind`）1:1 对齐，并额外提供开发分支任务/返工只读查询 `merge_my_work`。
+* **只读解耦，写入 Fail-Closed**：`merge_queue_status`、`merge_config_get`、`todo_list_board`、`merge_my_work` 在任意分支、未绑定甚至未初始化仓库均可直接只读调用；所有写操作严格校验当前位于已绑定的在线 Tern ACP 标签页（`tern acp --typed=agy`，校验 `TERN_PANE`、20 秒内心跳及 ACP 会话身份）。若在已绑定 Tern ACP 窗格内因语言服务未透传 `TERN_PANE` 导致 MCP 写工具拒绝，可按报错中的 `fallback_command` 通过终端执行 `team-action.ts --json-stdin` 回退。
+* **人工独占治理边界（与 OMP 一致）**：`approve`（`human_override`）、`reject`、`requeue`、`judge` 模型授权、恢复暂停队列及 6 类削弱保护配置（`confirm_weakening`）**绝不暴露给 AGY MCP 工具**；需削弱配置时可先调用 `merge_config_update(dry_run=true)` 预演差异，再由人工按 `Ctrl+Alt+Shift+Q` 在 Tern 原生界面亲自确认。
+* **离线旧绑定切换为 `agy · ACP`**：若主分支或开发工作树之前绑定过旧 OMP 会话且已离线，工作树页（`4`）默认保护旧绑定不自动抢占；可按 `s` 恢复原会话后解绑，或在确认无在途单据/任务时通过工作树详情区的「强制解绑离线会话」（人工二次确认）释放旧绑定，再按 `b` 或「一键绑定在线实例」绑定在线的 `tern acp --typed=agy` 会话。
 
 ## 标准多分支协作流程
 
@@ -369,8 +410,8 @@ python -B -E -m unittest discover -s tests -v
 # 首次安装原生 judge SDK
 bun install --cwd omp-extension --ignore-scripts
 
-# Bun / TypeScript 测试（外部审查扩展 + TS 核心引擎 + 跨引擎 TODO 闭环 + OMP 命令、审批与补员契约 + agy 审批与配置权限契约）
-bun test --timeout 60000 tests/review-provider.test.ts tests/store-core.test.ts tests/cross-engine-todo.test.ts tests/omp-extension-commands.test.ts tests/team-verdict.test.ts
+# Bun / TypeScript 测试（外部审查扩展 + TS 核心引擎 + 跨引擎 TODO 闭环 + OMP 命令、审批与补员契约 + agy 审批/内核/MCP 与插件安装契约）
+bun test --timeout 60000 tests/review-provider.test.ts tests/store-core.test.ts tests/cross-engine-todo.test.ts tests/omp-extension-commands.test.ts tests/team-verdict.test.ts tests/mcp-server.test.ts
 
 # 验证 OMP 扩展模块可直接导入
 bun -e "import ext from './omp-extension/index.ts'; console.log('loaded:', typeof ext);"

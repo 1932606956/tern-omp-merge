@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "tern-omp-merge": {
+      "command": "bun",
+      "args": [
+        "--no-env-file",
+        "-e",
+        "import path from 'node:path'; import { pathToFileURL } from 'node:url'; const root = process.env.PLUGIN_ROOT; if (!root) throw new Error('PLUGIN_ROOT is not set; run scripts/install_agy_plugin.ps1'); const mod = await import(pathToFileURL(path.resolve(root, '../omp-extension/mcp-server.ts')).href); mod.startMcpStdioServer();"
+      ]
+    }
+  }
+}
