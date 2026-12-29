@@ -406,7 +406,8 @@ function evaluateAgyAccess(
 		};
 	}
 
-	if (now() - owner.updated_at > HEARTBEAT_MAX_AGE_MS) {
+	const heartbeatAge = now() - owner.updated_at;
+	if (heartbeatAge < 0 || heartbeatAge > HEARTBEAT_MAX_AGE_MS) {
 		return {
 			initialized: true,
 			paths,
@@ -420,7 +421,10 @@ function evaluateAgyAccess(
 				can_weaken: false,
 				bound: false,
 				role,
-				reason: "当前工作树 agy 会话心跳已超时（超过 20 秒未刷新），请确认 Tern ACP 标签页在线并等待心跳同步。",
+				reason:
+					heartbeatAge < 0
+						? "当前工作树 agy 会话心跳时间戳异常（晚于当前系统时间），拒绝写操作。"
+						: "当前工作树 agy 会话心跳已超时（超过 20 秒未刷新），请确认 Tern ACP 标签页在线并等待心跳同步。",
 			},
 		};
 	}
@@ -847,6 +851,25 @@ export function executeAgyAction(req: AgyActionRequest, deps: AgyCoreDeps = {}):
 		return claimNextRequest(cwd, force, pid);
 	}
 
+	if (op === "verdict") {
+		const reqId = parsePositiveInt(args.request_id ?? args.id, "合入单号");
+		const verdict = args.verdict;
+		if (verdict !== "approved" && verdict !== "changes_requested" && verdict !== "blocked_human") {
+			throw new Error("verdict 仅支持 approved、changes_requested 或 blocked_human。");
+		}
+		const feedback = typeof args.feedback === "string" ? args.feedback : "";
+		if (!feedback.trim()) {
+			throw new Error("verdict 需要提供非空审校意见 feedback。");
+		}
+		const runner = deps.runVerdict ?? defaultRunVerdict;
+		return runner({ cwd, session_id: sid, pid, request_id: reqId, verdict, feedback });
+	}
+
+	if (op === "merge") {
+		const reqId = parsePositiveInt(args.request_id ?? args.id, "合入单号");
+		return executeLocalMerge(cwd, reqId, pid);
+	}
+
 	if (access.paused) {
 		throw new Error("队列已暂停。");
 	}
@@ -968,25 +991,6 @@ export function executeAgyAction(req: AgyActionRequest, deps: AgyCoreDeps = {}):
 			throw new Error("rework 需要提供 source_branch 与非空 feedback。");
 		}
 		return issueReworkOrder(cwd, branch, feedback);
-	}
-
-	if (op === "verdict") {
-		const reqId = parsePositiveInt(args.request_id ?? args.id, "合入单号");
-		const verdict = args.verdict;
-		if (verdict !== "approved" && verdict !== "changes_requested" && verdict !== "blocked_human") {
-			throw new Error("verdict 仅支持 approved、changes_requested 或 blocked_human。");
-		}
-		const feedback = typeof args.feedback === "string" ? args.feedback : "";
-		if (!feedback.trim()) {
-			throw new Error("verdict 需要提供非空审校意见 feedback。");
-		}
-		const runner = deps.runVerdict ?? defaultRunVerdict;
-		return runner({ cwd, session_id: sid, pid, request_id: reqId, verdict, feedback });
-	}
-
-	if (op === "merge") {
-		const reqId = parsePositiveInt(args.request_id ?? args.id, "合入单号");
-		return executeLocalMerge(cwd, reqId, pid);
 	}
 
 	throw new Error(

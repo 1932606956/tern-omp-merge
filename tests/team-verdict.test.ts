@@ -396,11 +396,17 @@ test("team-action.ts decouples read-only ops (status/board/config-get/work), sup
 			executeAgyAction({ op: "sync", cwd: main, args: { init_board: true } }, { ...mainDeps, env: { TERN_PANE: "999" } }),
 		).toThrow(/窗格/);
 
-		// Expired heartbeat (>20s) rejected
+		// Expired heartbeat (>20s) and future-dated heartbeat (<0) both rejected
 		expect(() =>
 			executeAgyAction(
 				{ op: "sync", cwd: main, args: { init_board: true } },
 				{ ...mainDeps, now: () => Date.now() + 25_000 },
+			),
+		).toThrow(/心跳/);
+		expect(() =>
+			executeAgyAction(
+				{ op: "sync", cwd: main, args: { init_board: true } },
+				{ ...mainDeps, now: () => Date.now() - 5_000 },
 			),
 		).toThrow(/心跳/);
 
@@ -464,14 +470,56 @@ test("team-action.ts decouples read-only ops (status/board/config-get/work), sup
 		expect(submitted.request.status).toBe("QUEUED");
 		expect(submitted.request.test_notes).toBe("");
 
-		// Pause blocks normal claim, but claim --force is allowed when explicit
+		// Pause blocks normal claim & dispatch ops, while claim --force -> verdict -> merge -> finish completes end-to-end
 		const paused = executeAgyAction({ op: "pause", cwd: main, args: { reason: "maintenance" } }, mainDeps);
 		expect(paused.paused).toBe(true);
 		expect(() => executeAgyAction({ op: "claim", cwd: main, args: {} }, mainDeps)).toThrow(/暂停/);
+		expect(() => executeAgyAction({ op: "add", cwd: main, args: { title: "blocked while paused" } }, mainDeps)).toThrow(/暂停/);
+		expect(() => executeAgyAction({ op: "rework", cwd: main, args: { source_branch: "feat/core-dev", feedback: "blocked" } }, mainDeps)).toThrow(/暂停/);
 
-		const forcedClaim = executeAgyAction({ op: "claim", cwd: main, args: { force: true } }, mainDeps);
-		expect(forcedClaim.claimed).toBe(true);
-		expect(forcedClaim.request.status).toBe("REVIEWING");
+		const forcedClaim1 = executeAgyAction({ op: "claim", cwd: main, args: { force: true } }, mainDeps);
+		expect(forcedClaim1.claimed).toBe(true);
+		expect(forcedClaim1.request.status).toBe("REVIEWING");
+		const pausedReqId = forcedClaim1.request.id;
+
+		// Paused verdict: changes_requested releases REVIEWING cleanly instead of stranding the lock
+		const pausedRework = executeAgyAction(
+			{ op: "verdict", cwd: main, args: { request_id: pausedReqId, verdict: "changes_requested", feedback: "add second line" } },
+			mainDeps,
+		);
+		expect(pausedRework.ok).toBe(true);
+		expect(pausedRework.request.status).toBe("CHANGES_REQUESTED");
+
+		// Dev submits fix commit; main completes paused claim(force=true) -> verdict(approved) -> merge -> finish(passed=true)
+		writeFileSync(path.join(dev, "a.ts"), "export const a = 2;\n");
+		git(dev, "add", "a.ts");
+		git(dev, "commit", "-qm", "feat: a v2");
+		publishAgy(dev, devSid, { pid: process.pid, pane: 78 }, "idle", false);
+		publishAgy(main, mainSid, { pid: process.pid, pane: 77 }, "idle", false);
+
+		const resubmitted = executeAgyAction({ op: "submit", cwd: dev, args: { summary: "feat a v2", test_notes: "checked" } }, devDeps);
+		expect(resubmitted.request.status).toBe("QUEUED");
+
+		const forcedClaim2 = executeAgyAction({ op: "claim", cwd: main, args: { force: true } }, mainDeps);
+		expect(forcedClaim2.claimed).toBe(true);
+		expect(forcedClaim2.request.status).toBe("REVIEWING");
+
+		const pausedApprove = executeAgyAction(
+			{ op: "verdict", cwd: main, args: { request_id: forcedClaim2.request.id, verdict: "approved", feedback: "reviewed v2 clean" } },
+			mainDeps,
+		);
+		expect(pausedApprove.ok).toBe(true);
+		expect(pausedApprove.request.status).toBe("APPROVED");
+
+		const pausedMerge = executeAgyAction({ op: "merge", cwd: main, args: { request_id: forcedClaim2.request.id } }, mainDeps);
+		expect(pausedMerge.ok).toBe(true);
+		expect(pausedMerge.request.status).toBe("VERIFYING");
+
+		const pausedFinish = executeAgyAction(
+			{ op: "finish", cwd: main, args: { request_id: forcedClaim2.request.id, passed: true, log: "echo ok passed" } },
+			mainDeps,
+		);
+		expect(pausedFinish.request.status).toBe("MERGED");
 
 		// Manual card dispatch parsing & positional compatibility check
 		const todoPath = path.join(main, "TODO.md");
