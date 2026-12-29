@@ -798,6 +798,7 @@ def get_meta(conn: sqlite3.Connection) -> dict[str, Any]:
         "max_rounds": _parse_int_meta(raw.get("max_rounds"), 3, 1),
         "blocked_globs": blocked,
         "judge_model": raw.get("judge_model", ""),
+        "judge_policy": "tiered" if raw.get("judge_policy") == "tiered" else "strict",
         "member_agent": "agy" if raw.get("member_agent") == "agy" else "omp",
         "member_fast": raw["member_fast"] if raw.get("member_fast") in ("on", "off") else "",
         "merge_strategy": raw.get("merge_strategy", "ff-first"),
@@ -830,6 +831,7 @@ def sync_policy_file(policy_path: str, meta: dict[str, Any]) -> None:
         "merge_strategy": meta["merge_strategy"],
         "blocked_globs": meta["blocked_globs"],
         "judge_model": meta["judge_model"],
+        "judge_policy": meta["judge_policy"],
         "member_agent": meta["member_agent"],
         "member_fast": meta["member_fast"],
         "todo_auto_dispatch": meta["todo_auto_dispatch"],
@@ -1106,6 +1108,7 @@ def cmd_status(args: argparse.Namespace) -> dict[str, Any]:
             "pause_reason": "",
             "target_branch": "main",
             "verify_cmd": "",
+            "judge_policy": "strict",
             "max_rounds": 3,
             "blocked_globs": DEFAULT_BLOCKED_GLOBS,
             "merge_strategy": "ff-first",
@@ -1780,7 +1783,7 @@ def cmd_verdict(args: argparse.Namespace) -> dict[str, Any]:
         if verdict == "approved":
             current = get_meta(conn)
             if not row["human_override"]:
-                if current["judge_model"]:
+                if current["judge_model"] or current["judge_policy"] == "tiered":
                     raise RuntimeError("已开启 judge 审批，请使用主分支 OMP 的 merge_review_verdict。")
                 if match_sensitive_files(json.loads(row["changed_files_json"]), current["blocked_globs"]):
                     raise RuntimeError("敏感变更未经授权，禁止批准。")
@@ -1857,6 +1860,8 @@ def cmd_begin_merge(args: argparse.Namespace) -> dict[str, Any]:
             raise RuntimeError("目标分支已变化，请重新核对。")
         if conn.execute(BUSY_SQL).fetchone():
             raise RuntimeError("已有单据正在审校、合入或验证。")
+        if meta["judge_policy"] == "tiered" and not meta["verify_cmd"].strip():
+            raise RuntimeError("分级审批必须配置合入验证命令。")
         assert_board_untouched(files, meta["todo_file"])
         changed = conn.execute(
             "UPDATE merge_requests SET status = 'MERGING', pre_merge_main_sha = ?, claimed_by_pid = ?, updated_at = ? "
@@ -2321,6 +2326,9 @@ def cmd_config(args: argparse.Namespace) -> dict[str, Any]:
             updates["verify_cmd"] = args.verify_cmd.strip()
         if args.max_rounds is not None:
             updates["max_rounds"] = str(max(1, int(args.max_rounds)))
+        if args.judge_policy is not None:
+            assert_main_branch(paths["toplevel"], get_meta(conn), "设置 judge 审批策略")
+            updates["judge_policy"] = args.judge_policy
         if args.member_agent is not None:
             assert_main_branch(paths["toplevel"], get_meta(conn), "设置补员程序")
             updates["member_agent"] = args.member_agent
@@ -2766,6 +2774,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_cfg.add_argument("--target-branch", default=None)
     sp_cfg.add_argument("--verify-cmd", default=None)
     sp_cfg.add_argument("--max-rounds", type=int, default=None)
+    sp_cfg.add_argument("--judge-policy", choices=("strict", "tiered"), help="仅主分支：严格或分级审批")
     sp_cfg.add_argument("--blocked-globs", default=None)
     sp_cfg.add_argument("--member-agent", choices=["omp", "agy"], help="新成员默认程序（agy 跳过工具审批）")
     sp_cfg.add_argument("--member-fast", choices=["on", "off"], help="已绑定的 OMP 开发分支会话 Fast 设置")

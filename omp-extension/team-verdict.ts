@@ -38,9 +38,9 @@ async function withOperatorJudge<T>(expected: string | undefined, use: (
 	}
 }
 
-async function teamJudgeApproval(sessionId: string, expected: string, request: MergeRequestRecord, review: string) {
+async function teamJudgeApproval(sessionId: string, expected: string, request: MergeRequestRecord, review: string, policy: QueueMeta["judge_policy"]) {
 	return withOperatorJudge(expected, async (registry, { model }, recheck) => {
-		const decision = await judgeReport(registry, sessionId, model, request, review);
+		const decision = await judgeReport(registry, sessionId, model, request, review, policy);
 		if (decision.approved) await recheck();
 		return decision;
 	});
@@ -118,7 +118,7 @@ async function main() {
 		db.close();
 	}
 	const result = await reviewWithJudge(root.toplevel, request_id, verdict, feedback,
-		(model, request) => teamJudgeApproval(session_id, model, request, feedback), guard);
+		(model, request, policy) => teamJudgeApproval(session_id, model, request, feedback, policy), guard);
 	return { ok: true, request: result.request, devOmpPid: result.devOmpPid,
 		todoSyncWarning: result.todoSyncWarning ? "审校已落盘，请检查 TODO 看板同步。" : undefined };
 }

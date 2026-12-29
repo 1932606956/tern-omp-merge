@@ -28,15 +28,17 @@ test("agy verdict uses the native operator judge and refuses an expired binding 
 		git(dev, "add", "security.ts");
 		git(dev, "commit", "-qm", "new behavior");
 		const { paths } = initQueue(main);
-		updateQueueConfig(main, { judge_model: role });
+		updateQueueConfig(main, { judge_model: role, judge_policy: "tiered", verify_cmd: "echo verify" });
 		const { request } = submitMergeRequest(dev, "tested", "unit passed");
 		expect(claimNextRequest(main).request?.status).toBe("REVIEWING");
 		const db = openDb(paths.dbPath);
 		let calls = 0;
 		const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
-			const { questions } = await req.json() as { questions: Record<string, unknown> };
+			const { questions } = await req.json() as { questions: Record<string, { type: string }> };
 			if (++calls === 1) db.query("UPDATE peers SET updated_at=0 WHERE role='main'").run();
-			return Response.json({ answers: Object.fromEntries(Object.keys(questions).map(k => [k, { type: "noul", noul: 0.99 }])) });
+			return Response.json({ answers: Object.fromEntries(Object.entries(questions).map(([k, q], i) => [k, q.type === "choice"
+				? { type: "choice", choice: "clear", probabilities: { clear: 1 }, confidence: 1 }
+				: { type: "noul", noul: [0.923, 0.869, 0.99][i] }])) });
 		} });
 		try {
 			// Real SDK, isolated operator profile, loopback-only endpoint. Never inherit provider credentials.

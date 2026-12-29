@@ -46,6 +46,9 @@ export interface RepoPaths {
 	policyPath: string;
 }
 
+export type JudgePolicy = "strict" | "tiered";
+export type JudgeDecision = { approved: boolean; reason: string; followup?: "changes_requested" | "supplement" };
+
 export interface QueueMeta {
 	schema_version: string;
 	paused: boolean;
@@ -55,6 +58,7 @@ export interface QueueMeta {
 	max_rounds: number;
 	blocked_globs: string[];
 	judge_model: string;
+	judge_policy: JudgePolicy;
 	member_agent: "omp" | "agy";
 	member_fast: "on" | "off" | "";
 	merge_strategy: "ff-first" | "no-ff" | "ff-only";
@@ -72,6 +76,7 @@ export interface QueueConfigPatch {
 	max_rounds?: number;
 	blocked_globs?: string[];
 	judge_model?: string;
+	judge_policy?: JudgePolicy;
 	member_agent?: "omp" | "agy";
 	member_fast?: "on" | "off";
 	merge_strategy?: "ff-first" | "no-ff" | "ff-only";
@@ -107,6 +112,7 @@ export interface MergeRequestRecord {
 	todo_task_id: number | null;
 	diff_cmd: string;
 	diff_review?: ReviewPlan;
+	review_guidance?: string;
 	created_at: number;
 	updated_at: number;
 }
@@ -657,6 +663,7 @@ function syncPolicyFile(policyPath: string, meta: QueueMeta): void {
 				merge_strategy: meta.merge_strategy,
 				blocked_globs: meta.blocked_globs,
 				judge_model: meta.judge_model,
+				judge_policy: meta.judge_policy,
 				member_agent: meta.member_agent,
 				member_fast: meta.member_fast,
 				todo_auto_dispatch: meta.todo_auto_dispatch,
@@ -913,6 +920,7 @@ export function getMeta(db: Database): QueueMeta {
 		max_rounds: parseIntMeta(raw.max_rounds, 3, 1),
 		blocked_globs: blocked,
 		judge_model: raw.judge_model ?? "",
+		judge_policy: raw.judge_policy === "tiered" ? "tiered" : "strict",
 		member_agent: raw.member_agent === "agy" ? "agy" : "omp",
 		member_fast: raw.member_fast === "on" || raw.member_fast === "off" ? raw.member_fast : "",
 		merge_strategy: strat === "no-ff" || strat === "ff-only" ? strat : "ff-first",
@@ -1305,6 +1313,11 @@ export function updateQueueConfig(cwd: string, patch: QueueConfigPatch, expected
 				assertMainBranch(paths.toplevel, getMeta(db), "设置补员程序");
 				if (patch.member_agent !== "omp" && patch.member_agent !== "agy") throw new Error("member_agent 仅支持 omp / agy。");
 				updates.member_agent = patch.member_agent;
+			}
+			if (patch.judge_policy !== undefined) {
+				assertMainBranch(paths.toplevel, getMeta(db), "设置 judge 审批策略");
+				if (patch.judge_policy !== "strict" && patch.judge_policy !== "tiered") throw new Error("judge_policy 仅支持 strict / tiered。");
+				updates.judge_policy = patch.judge_policy;
 			}
 			if (patch.judge_model !== undefined) {
 				const current = getMeta(db);
@@ -2283,6 +2296,11 @@ export function claimNextRequest(cwd: string, force = false, ownerPid = process.
 		const plan = buildReviewPlan(paths.toplevel, req.base_sha, req.head_sha, req.changed_files);
 		req.diff_cmd = plan.cmd;
 		req.diff_review = plan;
+		if (out.meta?.judge_policy === "tiered" && out.meta.judge_model && !req.human_override) {
+			req.review_guidance = "只审本地合入，禁止自动推送或操作实机。主审独立核对完整差异及调用方，列出通过的检查和未解决问题。" +
+				"文档、界面按实际影响验证；算法和业务变更给出相关回归；运动、压力、夹具及保护路径逐项说明保护是否保留，提供专项及异常路径回归。" +
+				"削弱急停、联锁、运动授权等保护或需用户决策必须 blocked_human；可修缺陷 changes_requested。缺证据先对锁定 SHA 补验，禁止照抄原报告重投。";
+		}
 	}
 	const todoSyncWarning = tryFlushTodoBoardNonFatal(paths.toplevel);
 	if (todoSyncWarning) out.todoSyncWarning = todoSyncWarning;
@@ -2322,12 +2340,12 @@ function requireReadableReview(cwd: string, row: MergeRequestRecord): void {
 
 type ReviewVerdict = "approved" | "changes_requested" | "blocked_human";
 type ReviewGuard = (db: Database, paths: RepoPaths, meta: QueueMeta) => void;
-type JudgeReceipt = { model: string; request: MergeRequestRecord; mainHead: string; policyTime: number };
+type JudgeReceipt = { model: string; policy: JudgePolicy; request: MergeRequestRecord; mainHead: string; policyTime: number };
 
 // The agent still reviews the complete diff. The judge classifies its report, not the code.
 // Never await a network call with a queue transaction open.
 export async function reviewWithJudge(cwd: string, requestId: number, verdict: ReviewVerdict, feedback: string,
-	decide: (model: string, request: MergeRequestRecord) => Promise<{ approved: boolean; reason: string }>, sessionId?: string | ReviewGuard) {
+	decide: (model: string, request: MergeRequestRecord, policy: JudgePolicy) => Promise<JudgeDecision>, sessionId?: string | ReviewGuard) {
 	const guard = typeof sessionId === "function" ? sessionId : undefined;
 	if (verdict !== "approved") return commitVerdict(cwd, requestId, verdict, feedback, undefined, guard);
 	const paths = resolveRepoPaths(cwd);
@@ -2337,34 +2355,38 @@ export async function reviewWithJudge(cwd: string, requestId: number, verdict: R
 	try {
 		const meta = getMeta(db);
 		guard?.(db, paths, meta);
-		if (meta.judge_model) {
+		if (meta.judge_model || meta.judge_policy === "tiered") {
 			const { headSha } = assertMainBranch(paths.toplevel, meta, "请求 judge 审批");
 			const row = db.query("SELECT * FROM merge_requests WHERE id = ?").get(requestId) as any;
 			if (!row || row.status !== "REVIEWING" || row.target_branch !== meta.target_branch) throw new Error("单据尚未认领或已变化。");
 			if (!row.human_override) {
+				if (meta.judge_policy === "tiered" && (!meta.judge_model || !meta.verify_cmd.trim())) {
+					return commitVerdict(cwd, requestId, "blocked_human", "分级审批缺少 judge 或合入验证命令，未放行。", undefined, guard);
+				}
 				if (meta.paused || row.round > row.max_rounds || row.conflict_status !== "clean") {
 					return commitVerdict(cwd, requestId, "blocked_human", "暂停、熔断或冲突单据不可自动批准。", undefined, guard);
 				}
 				const request = mapRequestRow(row);
 				request.sensitive_hits = matchSensitiveFiles(request.changed_files, meta.blocked_globs);
-				receipt = { model: meta.judge_model, request, mainHead: headSha, policyTime: meta.updated_at };
+				receipt = { model: meta.judge_model, policy: meta.judge_policy, request, mainHead: headSha, policyTime: meta.updated_at };
 			}
 		}
 	} finally {
 		db.close();
 	}
 	if (!receipt) return commitVerdict(cwd, requestId, verdict, feedback, undefined, guard);
-	let decision: { approved: boolean; reason: string };
+	let decision: JudgeDecision;
 	try {
 		const plan = buildReviewPlan(paths.toplevel, receipt.request.base_sha, receipt.request.head_sha, receipt.request.changed_files);
-		decision = plan.mode === "blocked" ? { approved: false, reason: "差异审查不可用" } : await decide(receipt.model, receipt.request);
+		decision = plan.mode === "blocked" ? { approved: false, reason: "差异审查不可用" } : await decide(receipt.model, receipt.request, receipt.policy);
 	} catch {
 		// Provider exceptions can contain credentials and request payloads.
 		decision = { approved: false, reason: "模型不可用、调用失败或超时" };
 	}
 	if (typeof sessionId === "string") assertBoundSession(cwd, sessionId);
-	const note = `[judge ${receipt.model} · ${decision.reason}] ${feedback}`;
-	return commitVerdict(cwd, requestId, decision.approved ? "approved" : "blocked_human", note, receipt, guard);
+	const note = `[judge ${receipt.model} · ${decision.reason}] ${feedback.trim()}`;
+	const result = decision.approved ? "approved" : decision.followup ?? "blocked_human";
+	return commitVerdict(cwd, requestId, result, note, receipt, guard);
 }
 
 export function recordVerdict(cwd: string, requestId: number, verdict: ReviewVerdict, feedback: string) {
@@ -2374,7 +2396,7 @@ export function recordVerdict(cwd: string, requestId: number, verdict: ReviewVer
 function commitVerdict(
 	cwd: string,
 	requestId: number,
-	verdict: ReviewVerdict,
+	verdict: ReviewVerdict | "supplement",
 	feedback: string,
 	judge?: JudgeReceipt,
 	guard?: ReviewGuard,
@@ -2418,7 +2440,7 @@ function commitVerdict(
 					row.round !== original.round || row.claimed_by_pid !== original.claimed_by_pid || row.target_branch !== original.target_branch) {
 					throw new Error("judge 等待期间单据已变化，未写入旧结论。");
 				}
-				if (policy.paused || policy.updated_at !== judge.policyTime || policy.judge_model !== judge.model ||
+				if (policy.paused || policy.updated_at !== judge.policyTime || policy.judge_model !== judge.model || policy.judge_policy !== judge.policy ||
 					policy.target_branch !== original.target_branch || !mainStillMatches) {
 					verdict = "blocked_human";
 					feedback = `审批期间队列配置或主树基线变化，未放行。${feedback}`;
@@ -2427,28 +2449,30 @@ function commitVerdict(
 			let fb = feedback.trim();
 			let nextSt: MergeStatus;
 			if (verdict === "approved") {
-				if (!row.human_override && !judge && (policy.judge_model || matchSensitiveFiles(JSON.parse(row.changed_files_json), policy.blocked_globs).length)) {
+				if (!row.human_override && !judge && (policy.judge_model || policy.judge_policy === "tiered" || matchSensitiveFiles(JSON.parse(row.changed_files_json), policy.blocked_globs).length)) {
 					throw new Error("未经 judge 审批或人工授权，禁止批准。");
 				}
 				if (candidate?.base_sha !== row.base_sha || candidate?.head_sha !== row.head_sha) throw new Error("审查范围已变化，请重新认领。");
 				nextSt = "APPROVED";
 			} else if (verdict === "blocked_human") nextSt = "BLOCKED_HUMAN";
-			else {
-				if (Number(row.round) >= Number(row.max_rounds)) {
-					nextSt = "BLOCKED_HUMAN";
-					fb = `[已达最大打回轮次 ${row.round}/${row.max_rounds}，转人工介入] ${fb}`.trim();
-				} else {
-					nextSt = "CHANGES_REQUESTED";
-				}
-			}
+			else if (Number(row.round) >= Number(row.max_rounds)) {
+				nextSt = "BLOCKED_HUMAN";
+				fb = `[已达最大打回轮次 ${row.round}/${row.max_rounds}，转人工介入] ${fb}`.trim();
+			} else if (verdict === "supplement") {
+				// Missing evidence is main's job. Keep the same SHA, release the lease, and share the rework budget.
+				nextSt = "QUEUED";
+				enqueueWake(db, "main", row.target_branch, requestId, "review_ready", `单据 #${requestId} 请主审补验后重审，禁止重复送审原报告。`);
+			} else nextSt = "CHANGES_REQUESTED";
 
-			db.query("UPDATE merge_requests SET status = ?, review_feedback = ?, claimed_by_pid = NULL, updated_at = ? WHERE id = ?").run(
+			const round = Number(row.round) + (nextSt === "QUEUED" ? 1 : 0);
+			db.query("UPDATE merge_requests SET status = ?, review_feedback = ?, round = ?, claimed_by_pid = NULL, updated_at = ? WHERE id = ?").run(
 				nextSt,
 				fb,
+				round,
 				Date.now(),
 				requestId,
 			);
-			syncTodoTaskOnMrChange(db, requestId, nextSt, Number(row.round ?? 1), fb);
+			syncTodoTaskOnMrChange(db, requestId, nextSt, round, fb);
 			logEvent(db, requestId, judge ? "judge" : "main", `verdict:${verdict}`, row.status, nextSt, fb.slice(0, 240));
 
 			let devPid: number | null = null;
@@ -2511,6 +2535,7 @@ export function executeLocalMerge(cwd: string, requestId: number, ownerPid = pro
 				meta = getMeta(db);
 				if (meta.target_branch !== branch) throw new Error("目标分支已变化，请重新核对。");
 				if (db.query(BUSY_SQL).get()) throw new Error("已有单据正在审校、合入或验证。");
+				if (meta.judge_policy === "tiered" && !meta.verify_cmd.trim()) throw new Error("分级审批必须配置合入验证命令。");
 				assertBoardUntouched(files, meta.todo_file);
 				const changed = db.query(
 					"UPDATE merge_requests SET status = 'MERGING', pre_merge_main_sha = ?, claimed_by_pid = ?, updated_at = ? " +

@@ -121,7 +121,7 @@ function parseConfigArgs(raw: string): QueueConfigPatch {
 	const tokens = tokenizeArgs(raw.trim());
 	if (tokens.length === 0) {
 		throw new Error(
-			"用法: /merge-config <key=value ...>（支持 verify_cmd、max_rounds、merge_strategy、member_agent、member_fast、target_branch、blocked_globs、todo_auto_dispatch、todo_cooldown_sec、todo_file、stale_lock_ttl_sec；含空格的值请用引号包裹）",
+			"用法: /merge-config <key=value ...>（支持 verify_cmd、judge_policy、max_rounds、merge_strategy、member_agent、member_fast、target_branch、blocked_globs、todo_auto_dispatch、todo_cooldown_sec、todo_file、stale_lock_ttl_sec；含空格的值请用引号包裹）",
 		);
 	}
 	const patch: QueueConfigPatch = {};
@@ -138,6 +138,10 @@ function parseConfigArgs(raw: string): QueueConfigPatch {
 				break;
 			case "verify_cmd":
 				patch.verify_cmd = val;
+				break;
+			case "judge_policy":
+				if (val !== "strict" && val !== "tiered") throw new Error("judge_policy 仅支持 strict / tiered。");
+				patch.judge_policy = val;
 				break;
 			case "max_rounds": {
 				const n = parsePositiveIntId(val);
@@ -206,7 +210,7 @@ function formatSummaryMarkdown(snap: ReturnType<typeof getQueueSummary>): string
 		`- **门禁验证命令**: ${m.verify_cmd ? `\`${m.verify_cmd}\`` : "未配置（仅审校与本地合入）"}`,
 		`- **新成员程序**: ${m.member_agent === "agy" ? "agy（Tern ACP，跳过工具审批）" : "OMP"}`,
 		`- **OMP 分支 Fast**: ${m.member_fast || "跟随会话"}`,
-		`- **judge 审批**: ${m.judge_model ? `已开启（含敏感路径）：${m.judge_model}` : "关闭"}`,
+		`- **judge 审批**: ${m.judge_model ? `已开启（含敏感路径）：${m.judge_model}` : "关闭"} · ${m.judge_policy === "tiered" ? "tiered（审查/保护 ≥85%，验证 ≥80%，缺证据补验）" : "strict（每项 ≥95%）"}`,
 		`- **最大自动打回轮次**: ${m.max_rounds} · **策略**: \`${m.merge_strategy}\` · **保护路径**: \`${m.blocked_globs.join(", ")}\``,
 		`- **看板联动 (\`${m.todo_file}\`)**: ${m.todo_auto_dispatch ? `▶ 自动值守已开启 (冷却 ${m.todo_cooldown_sec}s)` : `⏸ 自动值守已关闭 (冷却 ${m.todo_cooldown_sec}s)`}`,
 	];
@@ -800,7 +804,7 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 				const meta = updateQueueConfig(ctx.cwd, patch);
 				showEphemeralNotice(
 					pi,
-					`已更新合入队列配置：\n- target_branch: \`${meta.target_branch}\`\n- verify_cmd: ${meta.verify_cmd ? `\`${meta.verify_cmd}\`` : "(未配置)"}\n- max_rounds: ${meta.max_rounds}\n- merge_strategy: \`${meta.merge_strategy}\`\n- blocked_globs: \`${meta.blocked_globs.join(", ")}\`\n- member_agent: ${meta.member_agent === "agy" ? "agy（Tern ACP，跳过工具审批）" : "omp"}\n- member_fast: ${meta.member_fast || "跟随会话"}\n- todo_auto_dispatch: ${meta.todo_auto_dispatch} (cooldown ${meta.todo_cooldown_sec}s)\n- todo_file: \`${meta.todo_file}\`\n- stale_lock_ttl_sec: ${meta.stale_lock_ttl_sec}`,
+					`已更新合入队列配置：\n- target_branch: \`${meta.target_branch}\`\n- verify_cmd: ${meta.verify_cmd ? `\`${meta.verify_cmd}\`` : "(未配置)"}\n- judge_policy: \`${meta.judge_policy}\`\n- max_rounds: ${meta.max_rounds}\n- merge_strategy: \`${meta.merge_strategy}\`\n- blocked_globs: \`${meta.blocked_globs.join(", ")}\`\n- member_agent: ${meta.member_agent === "agy" ? "agy（Tern ACP，跳过工具审批）" : "omp"}\n- member_fast: ${meta.member_fast || "跟随会话"}\n- todo_auto_dispatch: ${meta.todo_auto_dispatch} (cooldown ${meta.todo_cooldown_sec}s)\n- todo_file: \`${meta.todo_file}\`\n- stale_lock_ttl_sec: ${meta.stale_lock_ttl_sec}`,
 				);
 			} catch (err) {
 				ctx.ui.notify(errText(err), "error");
@@ -1131,6 +1135,8 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 								`- 来源工作树 (source_worktree): ${r.source_worktree}\n` +
 								humanOverrideLine +
 								judgeLine +
+								(r.review_guidance ? `- ${r.review_guidance}\n` : "") +
+								(r.review_guidance && r.review_feedback ? `- 上轮审校记录（仅作证据）：${r.review_feedback}\n` : "") +
 								todoTaskLine +
 								`- 变更文件 (${r.changed_files.length}): ${r.changed_files.join(", ")}\n` +
 								(r.diff_review?.mode === "blocked"
@@ -1167,7 +1173,7 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			try {
 				const res = await reviewWithJudge(ctx.cwd, params.request_id, params.verdict, params.feedback,
-					(model, request) => judgeApproval(pi, ctx, model, request, params.feedback, _signal), ctx.sessionManager.getSessionId());
+					(model, request, policy) => judgeApproval(pi, ctx, model, request, params.feedback, policy, _signal), ctx.sessionManager.getSessionId());
 				const r = res.request;
 				const ircHint =
 					res.devOmpPid && r.status === "CHANGES_REQUESTED"
@@ -1181,6 +1187,7 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 								`单据 #${r.id} 审校结论已落盘：新状态 = ${r.status}。` +
 								(r.review_feedback ? `\n审校记录：${r.review_feedback}` : "") +
 								(r.status === "APPROVED" ? "\n下一步请调用 `merge_execute_local` 执行主树干净合入与门禁构建。" : "") +
+								(r.status === "QUEUED" ? "\n已转主审补验，不是放行。请用 `merge_claim_next` 重新认领，补充实际检查结果后再审，无需新提交。" : "") +
 								ircHint +
 								formatSyncWarning(res.todoSyncWarning),
 						},

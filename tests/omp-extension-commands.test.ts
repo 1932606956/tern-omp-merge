@@ -413,6 +413,101 @@ describe("OMP extension commands and tools contracts", () => {
 		} finally { server.stop(true); }
 	});
 
+	function tieredHarness() {
+		const h = createHarness("google/gemini-decision-2");
+		const { ctx } = h.makeCtx(mainDir);
+		let route = "clear", calls = 0;
+		let scores: number[] = [];
+		const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
+			const { questions } = await req.json() as { questions: Record<string, { type: string }> };
+			calls++;
+			const answers = Object.fromEntries(Object.entries(questions).map(([k, q], i) => [k, q.type === "choice"
+				? { type: "choice", choice: route, probabilities: { [route]: 1 }, confidence: 1 }
+				: { type: "noul", noul: scores[i] }]));
+			return Response.json({ answers });
+		} });
+		ctx.modelRegistry = {
+			getAvailable: () => [{ provider: "google", id: "gemini-decision-2", api: "google-decisions", baseUrl: `http://127.0.0.1:${server.port}`, input: ["text"] }],
+			resolver: () => "test-only", resolveModelHeaders: async () => ({}),
+		};
+		const tool = (name: string, args: object) => h.tools.get(name)!.execute("review", args, undefined, undefined, ctx);
+		return {
+			h, ctx, tool, calls: () => calls, close: () => server.stop(true),
+			async review(id: number, evidence: string, decision: string, values: number[]) {
+				route = decision;
+				scores = values;
+				const claim = await tool("merge_claim_next", {});
+				expect(claim.details.request).toMatchObject({ id, status: "REVIEWING" });
+				const result = await tool("merge_review_verdict", { request_id: id, verdict: "approved", feedback: evidence });
+				return result.details.request;
+			},
+		};
+	}
+
+	test("tiered judge supplements on the same SHA and requires both thresholds plus protected evidence and a build", async () => {
+		const t = tieredHarness();
+		try {
+			expect(() => runMergeCli(devADir, ["config", "--judge-policy", "tiered"])).toThrow("审批策略");
+			expect(() => updateQueueConfig(devADir, { judge_policy: "tiered" })).toThrow("审批策略");
+			await t.h.commands.get("merge-judge")!.handler("on", t.ctx);
+			await t.h.commands.get("merge-config")!.handler("judge_policy=tiered", t.ctx);
+			expect(runMergeCli(mainDir, ["config", "--max-rounds", "3"]).meta.judge_policy).toBe("tiered");
+			const head = commitFile(devADir, "interlock.ts", "export const safe = true;", "add guard");
+			const id = submitMergeRequest(devADir, "guard", "regression passed").request.id;
+			const first = await t.review(id, "inspected stop", "clear", [0.849, 0.80, 0.85]);
+			expect(first).toMatchObject({ status: "QUEUED", round: 2, head_sha: head, claimed_by_pid: null, human_override: false });
+			expect(pollWakeAndPendingWork(mainDir, t.ctx.sessionManager.getSessionId()).kind).toBe("merge");
+			const second = await t.review(id, "checked stop and release", "clear", [0.85, 0.799, 0.85]);
+			expect(second).toMatchObject({ status: "QUEUED", round: 3, head_sha: head });
+			const pass = await t.review(id, "stop, release, fault injection passed", "clear", [0.85, 0.80, 0.85]);
+			expect(pass).toMatchObject({ status: "APPROVED", round: 3, human_override: false });
+			updateQueueConfig(mainDir, { verify_cmd: "" });
+			expect(() => runMergeCli(mainDir, ["begin-merge", "--id", String(id)])).toThrow("验证命令");
+			expect((await t.tool("merge_execute_local", { request_id: id })).isError).toBe(true);
+			expect(git(mainDir, "rev-parse", "HEAD")).not.toBe(head);
+			updateQueueConfig(mainDir, { verify_cmd: "echo verify" });
+			expect((await t.tool("merge_execute_local", { request_id: id })).details.request.status).toBe("VERIFYING");
+		} finally { t.close(); }
+	});
+
+	test("tiered judge vetoes high scores for unsafe changes even off-path and routes real defects to the developer", async () => {
+		const t = tieredHarness();
+		try {
+			updateQueueConfig(mainDir, { judge_model: "google/gemini-decision-2", judge_policy: "tiered" });
+			commitFile(devADir, "business.ts", "export const run = true;", "change run");
+			const a = submitMergeRequest(devADir, "run", "unit passed").request.id;
+			const veto = await t.review(a, "interlock removed", "manual", [1, 1]);
+			expect(veto).toMatchObject({ status: "BLOCKED_HUMAN", round: 1, human_override: false });
+			commitFile(devBDir, "auth.ts", "let valid = false;", "login");
+			const b = submitMergeRequest(devBDir, "login", "unit passed").request.id;
+			expect((await t.review(b, "negative test failed", "fix", [1, 1, 1])).status).toBe("CHANGES_REQUESTED");
+			commitFile(devBDir, "auth.ts", "let valid = true;", "fix login");
+			const c = submitMergeRequest(devBDir, "fix", "regression passed").request.id;
+			const evidence = await t.review(c, "authorization checked", "clear", [1, 1, 0.849]);
+			expect(evidence).toMatchObject({ status: "QUEUED", round: 3 });
+			const limit = await t.review(c, "authorization checked", "clear", [1, 1, 1]);
+			expect(limit).toMatchObject({ status: "BLOCKED_HUMAN", round: 3 });
+			expect(t.calls()).toBe(3);
+		} finally { t.close(); }
+	});
+
+	test("tiered judge does not silently accept missing evidence, malformed classifications or a disabled judge", async () => {
+		const t = tieredHarness();
+		try {
+			updateQueueConfig(mainDir, { judge_model: "google/gemini-decision-2" });
+			runMergeCli(mainDir, ["config", "--judge-policy", "tiered"]);
+			commitFile(devADir, "doc.md", "steps", "instructions");
+			const a = submitMergeRequest(devADir, "document", "checked instructions").request.id;
+			expect((await t.review(a, "reviewed", "evidence", [1, 1])).status).toBe("QUEUED");
+			expect((await t.review(a, "links verified", "invalid", [1, 1])).status).toBe("BLOCKED_HUMAN");
+			updateQueueConfig(mainDir, { judge_model: "" });
+			commitFile(devBDir, "guide.md", "help", "guide");
+			const b = submitMergeRequest(devBDir, "guide", "checked").request.id;
+			expect((await t.review(b, "reviewed", "clear", [1, 1])).status).toBe("BLOCKED_HUMAN");
+			expect(t.calls()).toBe(2);
+		} finally { t.close(); }
+	});
+
 	test("judge outage, changed policy and stale request cannot grant approval", async () => {
 		const h = createHarness();
 		const main = h.makeCtx(mainDir);
