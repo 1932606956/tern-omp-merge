@@ -1595,6 +1595,174 @@ class MergeQueueCliTests(unittest.TestCase):
         dep_rule2 = next(r for r in applied2["meta"]["sensitive_rules"] if r["pattern"] == "ops/deploy/**")
         self.assertEqual(dep_rule2["name"], "Deploy")
 
+    def test_panel_membership_force_offline_main_and_dev(self) -> None:
+        st = run_cli(self.main_wt, "init", "--verify-cmd", "echo verify")
+        main_sid = "11111111-1111-4111-8111-111111111111"
+        dev_sid = "22222222-2222-4222-8222-222222222222"
+        agy_sid = "agy:33333333-3333-4333-8333-333333333333"
+
+        # 1) Bind main OMP online: --force-offline must refuse while online
+        run_cli(self.main_wt, "heartbeat", "--join", "--pid", str(os.getpid()), "--session-id", main_sid, "--pane", "10")
+        online_deny = run_cli(
+            self.main_wt,
+            "panel-membership",
+            "--action=leave",
+            "--force-offline",
+            f"--session-id={main_sid}",
+            "--branch=main",
+            f"--worktree-path={self.main_wt}",
+            expect_ok=False,
+        )
+        self.assertFalse(online_deny["ok"])
+        self.assertIn("仍在线", online_deny["error"])
+
+        # --force-offline only supports leave
+        join_deny = run_cli(
+            self.main_wt,
+            "panel-membership",
+            "--action=join",
+            "--force-offline",
+            f"--session-id={main_sid}",
+            "--branch=main",
+            f"--worktree-path={self.main_wt}",
+            expect_ok=False,
+        )
+        self.assertFalse(join_deny["ok"])
+
+        # 2) Mark main offline, but put an active REVIEWING MR on main -> must refuse force-offline
+        run_cli(self.main_wt, "heartbeat", "--state=offline", "--pid", str(os.getpid()), "--session-id", main_sid)
+        (self.agent_a_wt / "f1.txt").write_text("hello\n", encoding="utf-8")
+        run_git(self.agent_a_wt, "add", "f1.txt")
+        run_git(self.agent_a_wt, "commit", "-m", "agent a change")
+        sub = run_cli(self.agent_a_wt, "submit", "--summary", "feat a")
+        req_id = sub["request"]["id"]
+        run_cli(self.main_wt, "claim")
+
+        busy_deny = run_cli(
+            self.main_wt,
+            "panel-membership",
+            "--action=leave",
+            "--force-offline",
+            f"--session-id={main_sid}",
+            "--branch=main",
+            f"--worktree-path={self.main_wt}",
+            expect_ok=False,
+        )
+        self.assertFalse(busy_deny["ok"])
+        self.assertIn("主分支", busy_deny["error"])
+
+        # 3) Reject the busy MR -> now force-offline succeeds on main without --pane
+        run_cli(self.main_wt, "reject", "--id", str(req_id), "--note", "clear busy")
+        # Also insert a team_runtime row to verify cleanup
+        conn = sqlite3.connect(st["db_path"])
+        try:
+            with conn:
+                conn.execute(
+                    "INSERT OR REPLACE INTO team_runtime(worktree_key,session_id,pid,pane,budget) VALUES(?,?,?,?,?)",
+                    (str(self.main_wt).replace("\\", "/").lower(), main_sid, 999999, 10, 2),
+                )
+        finally:
+            conn.close()
+
+        forced_main = run_cli(
+            self.main_wt,
+            "panel-membership",
+            "--action=leave",
+            "--force-offline",
+            f"--session-id={main_sid}",
+            "--branch=main",
+            f"--worktree-path={self.main_wt}",
+        )
+        self.assertTrue(forced_main["ok"])
+        self.assertTrue(forced_main["force_offline"])
+
+        after_st = run_cli(self.main_wt, "status", "--readonly")
+        main_peer = next(p for p in after_st["peers"] if p["branch"] == "main")
+        self.assertIsNone(main_peer["session_id"])
+        self.assertFalse(main_peer["online"])
+
+        # Verify audit event & team_runtime cleanup
+        conn = sqlite3.connect(st["db_path"])
+        try:
+            self.assertIsNone(
+                conn.execute(
+                    "SELECT 1 FROM session_bindings WHERE session_id=?",
+                    (main_sid,),
+                ).fetchone()
+            )
+            self.assertIsNone(
+                conn.execute(
+                    "SELECT 1 FROM team_runtime WHERE session_id=?",
+                    (main_sid,),
+                ).fetchone()
+            )
+            ev_row = conn.execute(
+                "SELECT actor, action, detail FROM queue_events WHERE action='leave' ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            self.assertIsNotNone(ev_row)
+            self.assertEqual(ev_row[0], "human")
+            detail = json.loads(ev_row[2])
+            self.assertTrue(detail["force_offline"])
+            self.assertEqual(detail["actor_type"], "human")
+            self.assertEqual(detail["session_id"], main_sid)
+        finally:
+            conn.close()
+
+        # 4) Dev branch offline binding blocked by active MR, succeeds after MR rejected
+        run_cli(self.agent_a_wt, "heartbeat", "--join", "--pid", str(os.getpid()), "--session-id", dev_sid, "--pane", "11")
+        run_cli(self.agent_a_wt, "heartbeat", "--state=offline", "--pid", str(os.getpid()), "--session-id", dev_sid)
+        (self.agent_a_wt / "f2.txt").write_text("world\n", encoding="utf-8")
+        run_git(self.agent_a_wt, "add", "f2.txt")
+        run_git(self.agent_a_wt, "commit", "-m", "agent a change 2")
+        sub2 = run_cli(self.agent_a_wt, "submit", "--summary", "feat a 2")
+        dev_blocked = run_cli(
+            self.agent_a_wt,
+            "panel-membership",
+            "--action=leave",
+            "--force-offline",
+            f"--session-id={dev_sid}",
+            "--branch=feat/agent-a",
+            f"--worktree-path={self.agent_a_wt}",
+            expect_ok=False,
+        )
+        self.assertFalse(dev_blocked["ok"])
+        self.assertIn("在途", dev_blocked["error"])
+
+        run_cli(self.main_wt, "reject", "--id", str(sub2["request"]["id"]), "--note", "clear dev mr")
+        forced_dev = run_cli(
+            self.agent_a_wt,
+            "panel-membership",
+            "--action=leave",
+            "--force-offline",
+            f"--session-id={dev_sid}",
+            "--branch=feat/agent-a",
+            f"--worktree-path={self.agent_a_wt}",
+        )
+        self.assertTrue(forced_dev["ok"])
+
+        # 5) Offline agy: binding on main can also be force-unbound via CLI
+        conn = sqlite3.connect(st["db_path"])
+        try:
+            with conn:
+                wkey = str(self.main_wt).replace("\\", "/").lower()
+                conn.execute("INSERT INTO session_bindings(worktree_key, session_id) VALUES (?, ?)", (wkey, agy_sid))
+                conn.execute(
+                    "UPDATE peers SET session_id=?, omp_pid=NULL, agent_state='offline', tern_pane=NULL, updated_at=0 WHERE worktree_key=?",
+                    (agy_sid, wkey),
+                )
+        finally:
+            conn.close()
+        forced_agy = run_cli(
+            self.main_wt,
+            "panel-membership",
+            "--action=leave",
+            "--force-offline",
+            f"--session-id={agy_sid}",
+            "--branch=main",
+            f"--worktree-path={self.main_wt}",
+        )
+        self.assertTrue(forced_agy["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

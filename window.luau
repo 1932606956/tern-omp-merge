@@ -511,6 +511,44 @@ local function handle_prompt_op(cx: WindowCx, url: string)
 				note = trim(text),
 			})
 		end)
+	elseif op == "force_leave_peer" then
+		local branch = parse_query_param(url, "branch") or ""
+		local session_id = parse_query_param(url, "session_id") or ""
+		local worktree_path = parse_query_param(url, "worktree_path") or ""
+		local agent = parse_query_param(url, "agent") or "omp"
+		if branch == "" or session_id == "" or worktree_path == "" then
+			return
+		end
+		local agent_label = if agent == "agy" then "agy · ACP" else "OMP"
+		local session_short = if #session_id > 16 then (string.sub(session_id, 1, 16) .. "...") else session_id
+		cx:pick({
+			items = {
+				{
+					label = t("window.pick_force_unbind_confirm"),
+					detail = t("window.pick_force_unbind_confirm_desc", { agent = agent_label, session = session_short }),
+					icon = "warn",
+					confirm = true,
+				},
+				{
+					label = t("window.pick_force_unbind_cancel"),
+					detail = t("window.pick_force_unbind_cancel_desc"),
+					icon = "x",
+					confirm = false,
+				},
+			},
+			placeholder = t("window.pick_force_unbind_ph", { branch = branch }),
+			icon = "warn",
+			action = t("window.pick_force_unbind_act"),
+		}):next(function(chosen: any, _err: string?, tcx: WindowCx?)
+			if not tcx or type(chosen) ~= "table" or chosen.confirm ~= true then
+				return
+			end
+			reply(tcx, {
+				branch = branch,
+				session_id = session_id,
+				worktree_path = worktree_path,
+			})
+		end)
 	elseif op == "rework_peer" then
 		local branch = parse_query_param(url, "branch") or ""
 		if branch == "" then
@@ -769,9 +807,9 @@ end
 
 local function team_agent(a: any): any
 	if not a or a.state == "exited" or not a.pid or not a.cwd or a.cwd == "" then return nil end
-	local omp = if a.omp_session_file then string.match(a.omp_session_file, "([%x%-]+)%.jsonl$") else nil
+	local omp = if type(a.omp_session_file) == "string" then string.match(a.omp_session_file, "([%x%-]+)%.jsonl$") else nil
 	if not omp then
-		local line = string.lower(a.command or (a.running and a.running.line) or "")
+		local line = if type(a.command) == "string" then string.lower(a.command) else ""
 		if not (string.find(line, "acp", 1, true) and string.find(line, "agy", 1, true)) then return nil end
 	end
 	return {pane = a.pane, pty = a.pid, cwd = a.cwd, state = a.state, omp = omp}

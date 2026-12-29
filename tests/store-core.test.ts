@@ -11,6 +11,7 @@ import {
 	PORTABLE_CONFIG_SCHEMA,
 	SCHEMA_VERSION,
 	applyConfigImport,
+	bindingFor,
 	claimNextRequest,
 	classifyConfigWeakening,
 	computeChangedFiles,
@@ -24,11 +25,13 @@ import {
 	initQueue,
 	joinSession,
 	issueReworkOrder,
+	leaveSession,
 	matchSensitiveDetails,
 	openDb,
 	planAndUpdateConfig,
 	planConfigImport,
 	pollWakeAndPendingWork,
+	publishAgy,
 	reconcileStaleLocks,
 	recordVerdict,
 	resolveRepoPaths,
@@ -43,7 +46,9 @@ import {
 	todoUnbind,
 	updateHeartbeat,
 	updateQueueConfig,
+	worktreeKey,
 } from "../omp-extension/store";
+import { acpSession, probeAgySession } from "../omp-extension/team";
 
 let tmp: string;
 let mainDir: string;
@@ -1213,5 +1218,161 @@ describe("store.ts P0 state machine hardening", () => {
 				sensitive_rules: base.sensitive_rules.slice(1),
 			}).length,
 		).toBeGreaterThan(0);
+	});
+
+	test("leaveSession forceOffline unbinds offline main/dev bindings safely while preserving anti-preemption and active-work guards", () => {
+		const { paths } = initQueue(mainDir, "echo verify", "main");
+		const oldMainOmp = "11111111-1111-4111-8111-111111111111";
+		const newMainAgy = "agy:22222222-2222-4222-8222-222222222222";
+		const devOmp = "33333333-3333-4333-8333-333333333333";
+
+		// 1) Online main OMP refuses forceOffline
+		joinSession(mainDir, oldMainOmp);
+		expect(() => leaveSession(mainDir, oldMainOmp, undefined, undefined, true)).toThrow(/仍在线/);
+
+		// 2) Mark main OMP offline: publishAgy/joinSession MUST NOT auto-preempt offline binding
+		updateHeartbeat(mainDir, "offline", oldMainOmp);
+		expect(() => publishAgy(mainDir, newMainAgy, { pid: process.pid, pane: 42 }, "idle", true)).toThrow(/已有绑定|抢占/);
+
+		// 3) Main busy with REVIEWING MR refuses forceOffline
+		commitFile(devADir, "work.ts", "export const w = 1;\n", "dev work");
+		const sub = submitMergeRequest(devADir, "dev work", "ok").request;
+		claimNextRequest(mainDir);
+		expect(() => leaveSession(mainDir, oldMainOmp, undefined, undefined, true)).toThrow(/主分支/);
+
+		// Clear REVIEWING MR -> forceOffline succeeds on main & writes human audit record
+		humanGateOverride(mainDir, sub.id, "reject", "clear");
+		const dbCheck = openDb(paths.dbPath, false);
+		try {
+			dbCheck
+				.query("INSERT OR REPLACE INTO team_runtime(worktree_key,session_id,pid,pane,budget) VALUES(?,?,?,?,?)")
+				.run(worktreeKey(mainDir), oldMainOmp, 999999, 12, 3);
+		} finally {
+			dbCheck.close();
+		}
+
+		leaveSession(mainDir, oldMainOmp, undefined, undefined, true);
+		const dbAfter = openDb(paths.dbPath, false);
+		try {
+			expect(bindingFor(dbAfter, worktreeKey(mainDir))).toBeNull();
+			expect(dbAfter.query("SELECT 1 FROM team_runtime WHERE worktree_key=?").get(worktreeKey(mainDir))).toBeNull();
+			const ev = dbAfter
+				.query("SELECT actor, action, detail FROM queue_events WHERE action='leave' ORDER BY id DESC LIMIT 1")
+				.get() as { actor: string; action: string; detail: string } | null;
+			expect(ev?.actor).toBe("human");
+			const parsed = JSON.parse(ev!.detail);
+			expect(parsed.force_offline).toBe(true);
+			expect(parsed.actor_type).toBe("human");
+			expect(parsed.session_id).toBe(oldMainOmp);
+		} finally {
+			dbAfter.close();
+		}
+
+		// Immediately bind new agy ACP session to main after force-unbind
+		const boundAgy = publishAgy(mainDir, newMainAgy, { pid: process.pid, pane: 42 }, "idle", true);
+		expect(boundAgy.bound).toBe(true);
+		expect(boundAgy.role).toBe("main");
+
+		// Fresh online agy refuses forceOffline
+		expect(() => leaveSession(mainDir, newMainAgy, undefined, undefined, true)).toThrow(/仍在线/);
+
+		// Stale (>20s expired) agy heartbeat can be force-unbound
+		const dbStale = openDb(paths.dbPath, false);
+		try {
+			dbStale.query("UPDATE peers SET updated_at=? WHERE worktree_key=?").run(Date.now() - 60_000, worktreeKey(mainDir));
+		} finally {
+			dbStale.close();
+		}
+		leaveSession(mainDir, newMainAgy, undefined, undefined, true);
+		expect(getQueueSummary(mainDir).peers.find(p => p.branch === "main")?.session_id).toBeNull();
+
+		// Dev worktree offline binding blocked by active todo task, succeeds after unbind
+		joinSession(devADir, devOmp);
+		const added = todoAdd(mainDir, "dev task", "", "feat/a", true);
+		updateHeartbeat(devADir, "offline", devOmp);
+		expect(() => leaveSession(devADir, devOmp, undefined, undefined, true)).toThrow(/在途/);
+		todoUnbind(mainDir, added.task.id, false, "cleanup");
+		leaveSession(devADir, devOmp, undefined, undefined, true);
+		expect(getQueueSummary(mainDir).peers.find(p => p.branch === "feat/a")?.session_id).toBeNull();
+	});
+
+	test("team.ts exposes agy probe diagnostics on list, keeps acpSession compatible, and handles offline agy force leave", async () => {
+		const { paths } = initQueue(mainDir, "echo verify", "main");
+		const offlineAgy = "agy:44444444-4444-4444-8444-444444444444";
+
+		// acpSession backward compatibility + probeAgySession diagnostic text
+		expect(acpSession(99999999)).toBeNull();
+		const probe = probeAgySession(99999999);
+		expect(probe.ok).toBe(false);
+		if (!probe.ok) {
+			expect(probe.error.length).toBeGreaterThan(0);
+		}
+
+		// Seed an offline agy binding on main
+		const db = openDb(paths.dbPath, false);
+		try {
+			db.query("INSERT INTO session_bindings(worktree_key, session_id) VALUES(?, ?)").run(worktreeKey(mainDir), offlineAgy);
+			db.query(
+				"INSERT OR REPLACE INTO peers(worktree_key, worktree_path, branch, role, omp_pid, session_id, tern_pane, agent_state, head_sha, dirty, updated_at) " +
+					"VALUES(?,?,?,'main',NULL,?,NULL,'offline','',0,0)",
+			).run(worktreeKey(mainDir), paths.toplevel, "main", offlineAgy);
+		} finally {
+			db.close();
+		}
+
+		const teamScript = path.resolve(import.meta.dir, "../omp-extension/team.ts");
+		const lines = [
+			JSON.stringify({ id: 1, op: "tick", agents: [{ pane: 99, pty: 99999999, cwd: mainDir, state: "idle" }] }),
+			JSON.stringify({ id: 2, op: "list" }),
+			JSON.stringify({
+				id: 3,
+				op: "leave",
+				force_offline: true,
+				sid: offlineAgy,
+				dir: paths.toplevel,
+				branch: "main",
+				common: paths.commonDir,
+			}),
+		].join("\n") + "\n";
+
+		const proc = Bun.spawn([process.execPath, "--no-env-file", "--no-install", teamScript], {
+			cwd: path.dirname(teamScript),
+			windowsHide: true,
+			stdin: new Blob([lines]),
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		const [stdout, stderr, exitCode] = await Promise.all([
+			new Response(proc.stdout).text(),
+			new Response(proc.stderr).text(),
+			proc.exited,
+		]);
+		expect(exitCode).toBe(0);
+		expect(stderr.trim()).toBe("");
+		const replies = stdout
+			.trim()
+			.split(/\r?\n/)
+			.map(l => JSON.parse(l));
+		expect(replies.length).toBe(3);
+
+		const listReply = replies.find(r => r.id === 2);
+		expect(listReply.ok).toBe(true);
+		expect(listReply.agents).toEqual([]);
+		expect(Array.isArray(listReply.diagnostics)).toBe(true);
+		expect(listReply.diagnostics.length).toBe(1);
+		expect(listReply.diagnostics[0].pane).toBe(99);
+		expect(listReply.diagnostics[0].worktree_key).toBe(worktreeKey(mainDir));
+		expect(typeof listReply.diagnostics[0].error).toBe("string");
+		expect(listReply.diagnostics[0].error.length).toBeGreaterThan(0);
+
+		const leaveReply = replies.find(r => r.id === 3);
+		expect(leaveReply.ok).toBe(true);
+
+		const dbCheck = openDb(paths.dbPath, false);
+		try {
+			expect(bindingFor(dbCheck, worktreeKey(mainDir))).toBeNull();
+		} finally {
+			dbCheck.close();
+		}
 	});
 });

@@ -2153,7 +2153,8 @@ def cmd_heartbeat(args: argparse.Namespace) -> dict[str, Any]:
 
 def _member_target(args: argparse.Namespace) -> tuple[dict[str, Any], dict[str, Any]]:
     paths = resolve_repo_paths(args.cwd)
-    session_id = args.session_id.removeprefix("agy:") if getattr(args, "cmd", "") == "reserve-resume" else args.session_id
+    allow_agy = getattr(args, "cmd", "") == "reserve-resume" or bool(getattr(args, "force_offline", False))
+    session_id = args.session_id.removeprefix("agy:") if allow_agy else args.session_id
     try:
         canonical = str(UUID(session_id))
     except ValueError:
@@ -2176,11 +2177,76 @@ def _member_target(args: argparse.Namespace) -> tuple[dict[str, Any], dict[str, 
 
 
 def cmd_panel_membership(args: argparse.Namespace) -> dict[str, Any]:
-    """Only the selected running OMP can acknowledge and change its membership."""
+    """Only the selected running OMP can acknowledge and change its membership,
+    unless human operator explicitly requests --force-offline on an offline binding."""
+    force_offline = bool(getattr(args, "force_offline", False))
+    if force_offline and args.action != "leave":
+        raise RuntimeError("--force-offline 仅支持 leave 操作。")
     paths, wt = _member_target(args)
-    if args.pane <= 0:
+    if not force_offline and (args.pane is None or args.pane <= 0):
         raise RuntimeError("无效的 Tern 窗格。")
     conn = open_db(paths["db_path"])
+    if force_offline:
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            owner = _bound_peer(conn, wt["key"])
+            if not owner or owner["bound_session"] != args.session_id:
+                raise RuntimeError("该工作树未绑定此会话，请刷新面板。")
+            is_agy = args.session_id.startswith("agy:")
+            pid = owner["omp_pid"]
+            updated_at = int(owner["updated_at"] or 0)
+            is_online = bool(
+                is_pid_alive(pid)
+                and (not is_agy or (0 <= now_ms() - updated_at <= 20_000))
+            )
+            if is_online:
+                raise RuntimeError("原绑定会话仍在线，请使用正常「解除绑定」退出团队。")
+            meta = get_meta(conn)
+            bound_branch = owner["branch"] or wt["branch"]
+            is_main = bound_branch == meta["target_branch"] or wt["branch"] == meta["target_branch"]
+            if is_main and conn.execute(BUSY_SQL).fetchone():
+                raise RuntimeError("主分支存在审校/合入/验证中的单据，暂不能强制解绑离线会话。请先完成或人工处理该单据。")
+            active_tasks = conn.execute(
+                "SELECT assigned_worktree FROM todo_tasks WHERE status IN ('ASSIGNED','IN_PROGRESS','IN_REVIEW','BLOCKED')"
+            ).fetchall()
+            active_mrs = conn.execute(
+                "SELECT source_worktree FROM merge_requests WHERE status NOT IN ('REJECTED','MERGED','SUPERSEDED')"
+            ).fetchall()
+            if (any(worktree_key(r["assigned_worktree"]) == wt["key"] for r in active_tasks if r["assigned_worktree"])
+                    or any(worktree_key(r["source_worktree"]) == wt["key"] for r in active_mrs if r["source_worktree"])):
+                raise RuntimeError("存在在途任务或合入单，暂不能强制解绑离线会话。请先处理或解绑在途任务/单据。")
+            conn.execute("DELETE FROM team_runtime WHERE worktree_key=?", (wt["key"],))
+            conn.execute("DELETE FROM panel_membership WHERE worktree_key=?", (wt["key"],))
+            conn.execute(
+                "DELETE FROM session_bindings WHERE worktree_key=? AND session_id=?",
+                (wt["key"], args.session_id),
+            )
+            conn.execute(
+                "UPDATE peers SET session_id=NULL, omp_pid=NULL, agent_state='offline', tern_pane=NULL, updated_at=? WHERE worktree_key=?",
+                (now_ms(), wt["key"]),
+            )
+            audit_detail = json.dumps(
+                {
+                    "actor_type": "human",
+                    "force_offline": True,
+                    "branch": bound_branch,
+                    "session_id": args.session_id,
+                    "worktree_path": wt["path"],
+                },
+                ensure_ascii=False,
+            )
+            log_event(conn, None, "human", "leave", None, None, audit_detail)
+            conn.execute("COMMIT")
+            return {
+                "ok": True,
+                "session_id": args.session_id,
+                "action": "leave",
+                "force_offline": True,
+                "branch": wt["branch"],
+                "worktree_path": wt["path"],
+            }
+        finally:
+            conn.close()
     rid = uuid4().hex
     try:
         conn.execute("BEGIN IMMEDIATE")
@@ -4766,9 +4832,10 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common_flags(sp_member)
     sp_member.add_argument("--action", choices=("join", "leave"), required=True)
     sp_member.add_argument("--session-id", required=True)
-    sp_member.add_argument("--pane", type=int, required=True)
+    sp_member.add_argument("--pane", type=int, default=None)
     sp_member.add_argument("--branch", required=True)
     sp_member.add_argument("--worktree-path", required=True)
+    sp_member.add_argument("--force-offline", action="store_true", help="人工确认强制解绑已离线会话（仅限 --action=leave）")
 
     sp_resume_member = sub.add_parser("reserve-resume", help="为已绑定的离线 OMP 会话预约一次人工恢复")
     _add_common_flags(sp_resume_member)

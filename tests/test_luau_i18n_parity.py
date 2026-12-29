@@ -537,6 +537,7 @@ class TestLuauI18nParity(unittest.TestCase):
 
         # 5. All new prompt_op channels bridged in both host.luau and window.luau
         new_ops = [
+            "force_leave_peer",
             "auto_threshold",
             "auto_glob_add",
             "auto_glob_edit",
@@ -552,6 +553,20 @@ class TestLuauI18nParity(unittest.TestCase):
         for op in new_ops:
             self.assertIn(f'"{op}"', self.host_code, f"host.luau missing prompt_op '{op}'")
             self.assertIn(f'"{op}"', self.window_code, f"window.luau missing prompt_op '{op}'")
+
+        # 5b. Offline force-unbind & agy probe diagnostics contracts in host.luau / window.luau
+        for snippet in (
+            "can_force_unbind_offline",
+            "trigger_force_unbind_offline",
+            '"--force-offline"',
+            "force_offline = true",
+            "diagnostics_by_tree",
+            "queue.agy_diag_prefix",
+            "queue.btn_force_unbind_offline",
+            "queue.toast_force_left",
+        ):
+            self.assertIn(snippet, self.host_code, f"host.luau missing offline-unbind/diag snippet {snippet}")
+        self.assertNotIn("a.running", self.window_code, "window.luau team_agent must not assume a.running on AgentBlock")
 
         # 6. Judge privacy disclosure in zh and en mentions sensitive rule names/descriptions & no source/patch
         zh_disc = self.zh["queue.judge_disclosure"]

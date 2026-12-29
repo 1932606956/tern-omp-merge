@@ -3587,18 +3587,67 @@ export function joinSession(cwd: string, sessionId: string, state: "idle" | "wor
 	return publishHeartbeat(cwd, state, sessionId, true, request);
 }
 
-export function leaveSession(cwd: string, sessionId: string, request?: PanelMembership, endpoint?: { pid: number; pane: number }) {
+export function leaveSession(
+	cwd: string,
+	sessionId: string,
+	request?: PanelMembership,
+	endpoint?: { pid: number; pane: number },
+	forceOffline = false,
+) {
 	const paths = resolveRepoPaths(cwd);
 	if (!paths) throw new Error("需要 Git 工作树。");
 	const key = worktreeKey(paths.toplevel);
-	const branch = request ? branchHead(paths.toplevel).branch : undefined;
+	const currentBranch = request || forceOffline ? branchHead(paths.toplevel).branch : undefined;
 	const db = openDb(paths.dbPath);
 	try {
 		withImmediateTx(db, () => {
 			const owner = bindingFor(db, key);
+			if (forceOffline) {
+				if (request || endpoint) throw new Error("强制离线解绑不支持同时传入在线确认参数。");
+				if (!owner || owner.session_id !== sessionId) throw new Error("该工作树未绑定此会话，请刷新面板。");
+				const isAgy = sessionId.startsWith("agy:");
+				const isOnline = Boolean(
+					owner.omp_pid &&
+						isPidAlive(owner.omp_pid) &&
+						(!isAgy || (Date.now() - owner.updated_at >= 0 && Date.now() - owner.updated_at <= 20_000)),
+				);
+				if (isOnline) throw new Error("原绑定会话仍在线，请使用正常「解除绑定」退出团队。");
+				const meta = getMeta(db);
+				const boundBranch = owner.branch || currentBranch || "";
+				const isMain = boundBranch === meta.target_branch || currentBranch === meta.target_branch;
+				if (isMain && db.query(BUSY_SQL).get()) {
+					throw new Error("主分支存在审校/合入/验证中的单据，暂不能强制解绑离线会话。请先完成或人工处理该单据。");
+				}
+				const active = db.query("SELECT assigned_worktree FROM todo_tasks WHERE status IN ('ASSIGNED','IN_PROGRESS','IN_REVIEW','BLOCKED')").all() as Array<{ assigned_worktree: string }>;
+				const requests = db.query("SELECT source_worktree FROM merge_requests WHERE status NOT IN ('REJECTED','MERGED','SUPERSEDED')").all() as Array<{ source_worktree: string }>;
+				if (active.some(t => t.assigned_worktree && worktreeKey(t.assigned_worktree) === key) ||
+					requests.some(r => r.source_worktree && worktreeKey(r.source_worktree) === key)) {
+					throw new Error("存在在途任务或合入单，暂不能强制解绑离线会话。请先处理或解绑在途任务/单据。");
+				}
+				db.query("DELETE FROM team_runtime WHERE worktree_key=?").run(key);
+				db.query("DELETE FROM panel_membership WHERE worktree_key=?").run(key);
+				db.query("DELETE FROM session_bindings WHERE worktree_key=? AND session_id=?").run(key, sessionId);
+				db.query("UPDATE peers SET session_id=NULL, omp_pid=NULL, agent_state='offline', tern_pane=NULL, updated_at=? WHERE worktree_key=?").run(Date.now(), key);
+				logEvent(
+					db,
+					null,
+					"human",
+					"leave",
+					null,
+					null,
+					JSON.stringify({
+						actor_type: "human",
+						force_offline: true,
+						branch: boundBranch,
+						session_id: sessionId,
+						worktree_path: paths.toplevel,
+					}),
+				);
+				return;
+			}
 			if (request) {
-				if (request.action !== "leave" || !branch || branch !== owner?.branch) throw new Error("绑定或分支已变化，请刷新面板。");
-				acknowledgeMembership(db, key, sessionId, branch, request);
+				if (request.action !== "leave" || !currentBranch || currentBranch !== owner?.branch) throw new Error("绑定或分支已变化，请刷新面板。");
+				acknowledgeMembership(db, key, sessionId, currentBranch, request);
 			}
 			if (!owner || owner.session_id !== sessionId || owner.omp_pid !== (endpoint?.pid ?? process.pid) || (endpoint && (owner.tern_pane !== endpoint.pane || owner.agent_state !== "idle"))) throw new Error("只能退出当前实例自己的绑定。");
 			const active = db.query("SELECT assigned_worktree FROM todo_tasks WHERE status IN ('ASSIGNED','IN_PROGRESS','IN_REVIEW','BLOCKED')").all() as Array<{ assigned_worktree: string }>;

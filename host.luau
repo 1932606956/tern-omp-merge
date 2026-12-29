@@ -309,13 +309,16 @@ type SensitiveTestResult = {
 }
 
 type MemberChoice = { pane: string, session: string, title: string }
+type MemberDiag = { pane: string, error: string }
 type MembersByTree = { [string]: { MemberChoice } }
+type MembersDiagByTree = { [string]: { MemberDiag } }
 type MemberPicker = {
 	key: string,
 	branch: string,
 	common: string,
 	owner: string?,
 	choices: { MemberChoice }?,
+	diagnostics: { MemberDiag }?,
 }
 
 type QueueBlockState = {
@@ -913,6 +916,10 @@ end
 local function can_resume_peer(snap: QueueSnapshot, peer: PeerItem): boolean
 	return peer.session_id ~= nil and string.match((string.gsub(peer.session_id, "^agy:", "")), UUID) ~= nil
 		and peer.online == false and peer.omp_pid == nil and peer.agent_state == "offline" and current_worktree(snap, peer)
+end
+
+local function can_force_unbind_offline(snap: QueueSnapshot, peer: PeerItem): boolean
+	return peer.session_id ~= nil and peer.online == false and current_worktree(snap, peer)
 end
 
 local function can_manage_member(snap: QueueSnapshot, peer: PeerItem): boolean
@@ -2901,6 +2908,69 @@ local function handle_prompt_result(ev: HostMessage, cx: EffectCx, data: { [stri
 			return
 		end
 
+		if op == "force_leave_peer" then
+			local branch = tostring(data.branch or "")
+			local session_id = tostring(data.session_id or "")
+			local worktree_path = tostring(data.worktree_path or "")
+			if branch == "" or session_id == "" or worktree_path == "" then
+				pcall(function()
+					ev:reply({ ok = false, error = "missing force_leave_peer target" })
+				end)
+				return
+			end
+			local function finish_force_unbind(ok: boolean, err: string?)
+				if not ok then
+					local msg = if type(err) == "string" and err ~= "" then err else t("queue.toast_op_failed")
+					cx:toast("error", t("queue.toast_op_failed"), msg)
+					pcall(function()
+						ev:reply({ ok = false, error = msg, toasted = true })
+					end)
+					return
+				end
+				local pane_id = tonumber(data.pane)
+				if pane_id ~= nil then
+					local bstate = running_blocks[pane_id]
+					if bstate then
+						bstate.member_picker = nil
+						bstate.bind_report = nil
+					end
+				end
+				cx:toast("success", t("queue.toast_force_left"), branch)
+				refresh_dir(cwd, function(new_snap, _)
+					pcall(function()
+						ev:reply({
+							ok = true,
+							chip = make_chip_payload(new_snap),
+						})
+					end)
+				end, nil)
+			end
+			if string.sub(session_id, 1, 4) == "agy:" then
+				team_call({
+					op = "leave",
+					force_offline = true,
+					sid = session_id,
+					dir = worktree_path,
+					branch = branch,
+					common = snap.common_dir,
+				}, function(reply)
+					finish_force_unbind(reply.ok == true, reply.error)
+				end)
+			else
+				run_write_cli(snap, worktree_path, {
+					"panel-membership",
+					"--action=leave",
+					"--force-offline",
+					"--session-id=" .. session_id,
+					"--branch=" .. branch,
+					"--worktree-path=" .. worktree_path,
+				}, function(ok, _, err)
+					finish_force_unbind(ok, err)
+				end)
+			end
+			return
+		end
+
 		local cli_args: { string } = {}
 		local ok_toast = ""
 
@@ -3909,9 +3979,11 @@ local function build_peer_detail(state: QueueBlockState, snap: QueueSnapshot): N
 	local peer_acts: { Node } = {}
 	local sections: { Node } = {}
 	local can_manage = can_manage_member(snap, sel_peer)
+	local can_resume = can_resume_peer(snap, sel_peer)
+	local can_force_unbind = can_force_unbind_offline(snap, sel_peer)
 	local key = sel_peer.worktree_key
 	local show_more = state.more_peer_key == key
-	local focus_first = sel_peer.online or not (can_manage or can_resume_peer(snap, sel_peer))
+	local focus_first = sel_peer.online or not (can_manage or can_resume or can_force_unbind)
 	if picker then
 		table.insert(peer_acts, ui.button(t("queue.btn_cancel_member"), {
 			keys = { "b" }, size = "sm", busy = state.busy_op, actions = { click = "manage_member=" .. key },
@@ -3926,10 +3998,18 @@ local function build_peer_detail(state: QueueBlockState, snap: QueueSnapshot): N
 		if focus_first then
 			table.insert(peer_acts, focus_button())
 		elseif sel_peer.session_id then
-			table.insert(peer_acts, ui.button(t("queue.btn_resume_peer"), {
-				keys = { "s" }, size = "sm", variant = "primary", busy = resuming[key],
-				actions = { click = "resume_peer=" .. sel_peer.session_id },
-			}))
+			if can_resume then
+				table.insert(peer_acts, ui.button(t("queue.btn_resume_peer"), {
+					keys = { "s" }, size = "sm", variant = "primary", busy = resuming[key],
+					actions = { click = "resume_peer=" .. sel_peer.session_id },
+				}))
+			end
+			if can_force_unbind then
+				table.insert(peer_acts, ui.button(t("queue.btn_force_unbind_offline"), {
+					keys = { "b" }, size = "sm", variant = "danger", busy = state.busy_op,
+					actions = { click = "force_unbind_peer=" .. key },
+				}))
+			end
 		else
 			table.insert(peer_acts, ui.button(t("queue.btn_bind_peer"), {
 				keys = { "b" }, size = "sm", variant = "primary", busy = state.busy_op,
@@ -4003,7 +4083,17 @@ local function build_peer_detail(state: QueueBlockState, snap: QueueSnapshot): N
 		if not choices or #choices == 0 then
 			table.insert(sections, ui.node("text", { spans = {
 				ui.span(if choices then t("queue.no_omp_choice") else t("queue.finding_omp"), "muted"),
-			} }))
+			}, wrap = "word" }))
+			if choices and picker.diagnostics and #picker.diagnostics > 0 then
+				local diag_rows: { Node } = {}
+				for _, d in picker.diagnostics do
+					table.insert(diag_rows, ui.node("text", {
+						spans = { ui.span(t("queue.agy_diag_prefix", { pane = d.pane, reason = d.error }), "warning") },
+						wrap = "word",
+					}))
+				end
+				table.insert(sections, ui.node("col", { key = "member-diags", gap = "xs" }, diag_rows))
+			end
 		else
 			local rows: { Node } = {}
 			for _, c in choices do
@@ -5060,6 +5150,9 @@ local function build_dock(state: QueueBlockState): Node
 			local peer = find_peer(state.snap, state.selected_peer_key)
 			if peer and not resuming[peer.worktree_key] and can_resume_peer(state.snap, peer) then
 				hint("s", t("queue.btn_resume_peer"), 8)
+			end
+			if peer and can_force_unbind_offline(state.snap, peer) then
+				hint("b", t("queue.btn_force_unbind_offline"), 7)
 			elseif peer and can_manage_member(state.snap, peer) then
 				local picker = state.member_picker
 				hint("b", if picker and picker_matches(picker, state.snap, peer) then t("queue.btn_cancel_member")
@@ -5212,7 +5305,43 @@ local function members_by_tree(snap: QueueSnapshot, panes: { any }): MembersByTr
 	return groups
 end
 
-local function inspect_members(cx: BlockCx, snap: QueueSnapshot, cb: (MembersByTree?, string?) -> ())
+local function diagnostics_by_tree(snap: QueueSnapshot, raw_diags: any): MembersDiagByTree
+	local groups: MembersDiagByTree = {}
+	if type(raw_diags) ~= "table" then
+		return groups
+	end
+	local roots: { [string]: string } = {}
+	local known_keys: { [string]: boolean } = {}
+	for _, wt in (snap.worktrees or {}) do
+		roots[norm_key(wt.path)] = wt.key
+		known_keys[wt.key] = true
+	end
+	for _, d in raw_diags do
+		if type(d) ~= "table" or type(d.error) ~= "string" or d.error == "" then
+			continue
+		end
+		local key: string? = if type(d.worktree_key) == "string" and known_keys[d.worktree_key] then d.worktree_key else nil
+		if not key and type(d.cwd) == "string" then
+			local cwd = norm_key(d.cwd)
+			key = roots[cwd]
+			while not key do
+				local parent = string.match(cwd, "^(.*)/[^/]+$")
+				if not parent then break end
+				cwd = if parent == "" then "/" else parent
+				key = roots[cwd]
+			end
+		end
+		if key then
+			local list = groups[key] or {}
+			local pane_txt = if type(d.pane) == "number" then string.format("%.0f", d.pane) else tostring(d.pane or "?")
+			table.insert(list, { pane = pane_txt, error = d.error })
+			groups[key] = list
+		end
+	end
+	return groups
+end
+
+local function inspect_members(cx: BlockCx, snap: QueueSnapshot, cb: (MembersByTree?, string?, MembersDiagByTree?) -> ())
 	-- inspect exposes daemon-wide clients but only one window's panes. Start with
 	-- Tern's default key (also used by headless sessions), then visit each live
 	-- window once. Never decide a session is unique from a partial scan.
@@ -5227,7 +5356,7 @@ local function inspect_members(cx: BlockCx, snap: QueueSnapshot, cb: (MembersByT
 				local ok, data = pcall(tern.json.decode, result.stdout or "")
 				if result.status ~= 0 or not ok or type(data) ~= "table" or type(data.panes) ~= "table"
 					or type(data.clients) ~= "table" then
-					cb(nil, if result.stderr and result.stderr ~= "" then result.stderr else t("queue.inspect_failed"))
+					cb(nil, if result.stderr and result.stderr ~= "" then result.stderr else t("queue.inspect_failed"), nil)
 					return
 				end
 				if index == 1 then
@@ -5248,16 +5377,16 @@ local function inspect_members(cx: BlockCx, snap: QueueSnapshot, cb: (MembersByT
 					inspect(index + 1)
 				else
 					team_call({op="list"}, function(reply)
-						if not reply.ok then cb(nil, reply.error) return end
-						for _, a in reply.agents do
+						if not reply.ok then cb(nil, reply.error, nil) return end
+						for _, a in (reply.agents or {}) do
 							if not panes[a.pane] then panes[a.pane] = a end
 						end
-						cb(members_by_tree(snap, panes), nil)
+						cb(members_by_tree(snap, panes), nil, diagnostics_by_tree(snap, reply.diagnostics))
 					end)
 				end
 			end)
 		end)
-		if not started then cb(nil, tostring(reason)) end
+		if not started then cb(nil, tostring(reason), nil) end
 	end
 	inspect(1)
 end
@@ -5275,13 +5404,39 @@ local function request_membership(snap: QueueSnapshot, cwd: string, peer: PeerIt
 	}, cb)
 end
 
-local function manage_member(state: QueueBlockState, clicked_key: string?): boolean
+local function trigger_force_unbind_offline(state: QueueBlockState, clicked_key: string?, win: any?): boolean
 	local snap, cx = state.snap, state.cx
 	if not snap or state.tab ~= "peers" or state.busy_op or running_blocks[cx.pane] ~= state then
 		return false
 	end
 	local peer = find_peer(snap, state.selected_peer_key)
-	if not peer or not can_manage_member(snap, peer) or (clicked_key and clicked_key ~= peer.worktree_key) then
+	if not peer or not peer.session_id or not can_force_unbind_offline(snap, peer)
+		or (clicked_key and clicked_key ~= peer.worktree_key) then
+		return false
+	end
+	open_href(cx, build_prompt_op_href(state, "force_leave_peer", {
+		cwd = state.cwd,
+		branch = peer.branch,
+		session_id = peer.session_id,
+		worktree_path = peer.worktree_path,
+		agent = peer.agent or "omp",
+	}), win)
+	return true
+end
+
+local function manage_member(state: QueueBlockState, clicked_key: string?, win: any?): boolean
+	local snap, cx = state.snap, state.cx
+	if not snap or state.tab ~= "peers" or state.busy_op or running_blocks[cx.pane] ~= state then
+		return false
+	end
+	local peer = find_peer(snap, state.selected_peer_key)
+	if not peer or (clicked_key and clicked_key ~= peer.worktree_key) then
+		return false
+	end
+	if can_force_unbind_offline(snap, peer) then
+		return trigger_force_unbind_offline(state, clicked_key, win)
+	end
+	if not can_manage_member(snap, peer) then
 		return false
 	end
 	if state.member_picker and picker_matches(state.member_picker, snap, peer) then
@@ -5291,7 +5446,7 @@ local function manage_member(state: QueueBlockState, clicked_key: string?): bool
 	local picker: MemberPicker = { key = peer.worktree_key, branch = peer.branch, common = snap.common_dir or "", owner = peer.session_id }
 	state.member_picker = picker
 	state.more_peer_key = nil
-	inspect_members(cx, snap, function(groups, err)
+	inspect_members(cx, snap, function(groups, err, diags)
 		if running_blocks[cx.pane] ~= state or state.member_picker ~= picker then return end
 		if groups then
 			local choices = groups[peer.worktree_key] or {}
@@ -5305,6 +5460,7 @@ local function manage_member(state: QueueBlockState, clicked_key: string?): bool
 				end
 			end
 			picker.choices = choices
+			picker.diagnostics = if diags then diags[peer.worktree_key] else nil
 		else
 			state.member_picker = nil
 			cx:toast("error", t("queue.toast_op_failed"), err)
@@ -6196,7 +6352,9 @@ tern.block.define("queue", {
 		elseif act == "peer_more" and state.tab == "peers" and val == state.selected_peer_key then
 			state.more_peer_key = if state.more_peer_key then nil else state.selected_peer_key
 		elseif act == "manage_member" and type(val) == "string" then
-			manage_member(state, val)
+			manage_member(state, val, ev.window)
+		elseif act == "force_unbind_peer" and type(val) == "string" then
+			trigger_force_unbind_offline(state, val, ev.window)
 		elseif act == "select_member" and type(val) == "string" then
 			select_member(state, val)
 		elseif act == "resume_peer" and type(val) == "string" then

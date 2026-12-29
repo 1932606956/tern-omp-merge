@@ -10,20 +10,44 @@ import {
 import { launchMember } from "./members";
 
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
-export function acpSession(pty: number) {
+type AcpSessionInfo = { sid: string; pid: number; log: string; size: number };
+type AcpProbeResult = { ok: true; session: AcpSessionInfo } | { ok: false; error: string };
+
+export function probeAgySession(pty: number): AcpProbeResult {
 	const res = spawnSync(resolvePythonBin(), ["-B", "-E", path.join(import.meta.dir, "../scripts/agy_session.py"), "--pid", String(pty)],
 		{ windowsHide: true, encoding: "utf8", cwd: import.meta.dir, timeout: 3000 });
-	if (res.status !== 0) return null;
-	const { session_id, pid, log, size } = JSON.parse(res.stdout);
-	return typeof session_id === "string" && session_id.startsWith("agy:") && uuid.test(session_id.slice(4)) && isPidAlive(pid)
-		? { sid: session_id as string, pid: pid as number, log: log as string, size: size as number } : null;
+	if (res.error) {
+		return { ok: false, error: res.error.message || "agy_session execution failed" };
+	}
+	if (res.status !== 0) {
+		const raw = (res.stderr || res.stdout || "").trim().replace(/^agy_session:\s*/i, "");
+		return { ok: false, error: raw || `agy_session exited with status ${res.status ?? "unknown"}` };
+	}
+	let parsed: any;
+	try {
+		parsed = JSON.parse(res.stdout);
+	} catch {
+		return { ok: false, error: "Invalid JSON from agy_session" };
+	}
+	const { session_id, pid, log, size } = parsed ?? {};
+	if (typeof session_id === "string" && session_id.startsWith("agy:") && uuid.test(session_id.slice(4)) && isPidAlive(pid)) {
+		return { ok: true, session: { sid: session_id, pid, log: String(log ?? ""), size: Number(size ?? 0) } };
+	}
+	return { ok: false, error: "ACP session identity is invalid or exited" };
+}
+
+export function acpSession(pty: number) {
+	const probe = probeAgySession(pty);
+	return probe.ok ? probe.session : null;
 }
 
 type WindowAgent = { pane: number; pty: number; cwd: string; state: string; omp?: string };
 type Peer = WindowAgent & { sid: string; pid: number; paths: RepoPaths; seen: number; log?: string; size?: number; checked?: number; verifiedPid?: number };
+type ProbeDiagnostic = { pane: number; cwd: string; worktree_key: string; error: string; seen: number };
 type Launch = { ticket: string; worktree_key: string; branch: string; directory: string; owner: string; owner_pid: number;
 	agent: "omp" | "agy"; session_id: string | null; resume: number; pane: number | null; task: string | null };
 const live = new Map<number, Peer>();
+const diagnostics = new Map<number, ProbeDiagnostic>();
 const pending = new Map<string, { peer: Peer; ids: number[]; expires: number; launch?: Launch }>();
 const roots = new Map<string, { paths: RepoPaths | null; expires: number }>();
 
@@ -44,11 +68,36 @@ function openFor(p: Peer) {
 }
 
 function verifyAgy(p: Peer) {
-	const actual = acpSession(p.pty);
-	if (!actual || actual.sid !== p.sid || actual.pid !== p.pid) throw new Error("Tern ACP 会话已变化，请刷新。");
+	const probe = probeAgySession(p.pty);
+	if (!probe.ok) throw new Error(`Tern ACP 会话未就绪，请刷新（${probe.error}）。`);
+	if (probe.session.sid !== p.sid || probe.session.pid !== p.pid) throw new Error("Tern ACP 会话已变化，请刷新。");
 }
 
-function membership(p: Peer, op: string, branch: string, dir: string, common: string) {
+function membership(
+	p: Peer | null,
+	op: string,
+	branch: string,
+	dir: string,
+	common: string,
+	opts?: { forceOffline?: boolean; sid?: string },
+) {
+	if (op === "leave" && opts?.forceOffline) {
+		const sid = opts.sid;
+		if (typeof sid !== "string" || !sid.startsWith("agy:") || !uuid.test(sid.slice(4))) {
+			throw new Error("必须提供完整的 agy 会话标识。");
+		}
+		const resolved = resolveRepoPaths(dir);
+		if (!resolved || worktreeKey(resolved.toplevel) !== worktreeKey(dir) || worktreeKey(resolved.commonDir) !== worktreeKey(common) ||
+			runGit(dir, ["symbolic-ref", "--short", "HEAD"]).stdout.trim() !== branch) {
+			throw new Error("工作树或分支不匹配。");
+		}
+		leaveSession(dir, sid, undefined, undefined, true);
+		for (const [pane, peer] of live) {
+			if (peer.sid === sid) live.delete(pane);
+		}
+		return;
+	}
+	if (!p) throw new Error("目标会话不在线，请稍后刷新。");
 	if (worktreeKey(p.paths.toplevel) !== worktreeKey(dir) || worktreeKey(p.paths.commonDir) !== worktreeKey(common) ||
 		runGit(dir, ["symbolic-ref", "--short", "HEAD"]).stdout.trim() !== branch) throw new Error("工作树或分支不匹配。");
 	verifyAgy(p);
@@ -216,11 +265,22 @@ function observe(a: WindowAgent): Peer | undefined {
 		if (a.omp || (prev.log && now - (prev.checked ?? 0) < 12_000 && fs.statSync(prev.log, { throwIfNoEntry: false })?.size === prev.size)) {
 			prev.state = a.state;
 			prev.seen = now;
+			diagnostics.delete(a.pane);
 			return prev;
 		}
 	}
-	const identity = a.omp ? (uuid.test(a.omp) ? { sid: a.omp, pid: a.pty } : null) : acpSession(a.pty);
-	if (identity) return { ...a, ...identity, paths, seen: now, checked: now };
+	if (a.omp) {
+		diagnostics.delete(a.pane);
+		const identity = uuid.test(a.omp) ? { sid: a.omp, pid: a.pty } : null;
+		if (identity) return { ...a, ...identity, paths, seen: now, checked: now };
+		return;
+	}
+	const probe = probeAgySession(a.pty);
+	if (probe.ok) {
+		diagnostics.delete(a.pane);
+		return { ...a, ...probe.session, paths, seen: now, checked: now };
+	}
+	diagnostics.set(a.pane, { pane: a.pane, cwd: a.cwd, worktree_key: worktreeKey(paths.toplevel), error: probe.error, seen: now });
 }
 
 function tick(agents: WindowAgent[]) {
@@ -228,6 +288,7 @@ function tick(agents: WindowAgent[]) {
 	const now = Date.now();
 	for (const [id, entry] of roots) if (entry.expires < now) roots.delete(id);
 	for (const [token, job] of pending) if (job.expires < now) acknowledge(token, false);
+	for (const [pane, d] of diagnostics) if (now - d.seen > 12_000) diagnostics.delete(pane);
 	for (const [pane, p] of live) if (now - p.seen > 12_000) {
 		live.delete(pane);
 		if (!p.omp && !isPidAlive(p.pid) && fs.existsSync(p.paths.dbPath)) publishAgy(p.cwd, p.sid, p, "offline");
@@ -261,8 +322,19 @@ function tick(agents: WindowAgent[]) {
 function handle(input: any) {
 	if (input.op === "tick") return tick(input.agents);
 	if (input.op === "ack") { acknowledge(input.token, input.accepted, input.pane); return {}; }
-	if (input.op === "list") return { agents: [...live.values()].filter(a => Date.now() - a.seen < 12_000).map(a =>
-		({ pane: a.pane, cwd: a.cwd, sid: a.sid, title: a.omp ? "OMP" : "agy · ACP" })) };
+	if (input.op === "list") {
+		const now = Date.now();
+		return {
+			agents: [...live.values()].filter(a => now - a.seen < 12_000).map(a =>
+				({ pane: a.pane, cwd: a.cwd, sid: a.sid, title: a.omp ? "OMP" : "agy · ACP" })),
+			diagnostics: [...diagnostics.values()].filter(d => now - d.seen < 12_000).map(d =>
+				({ pane: d.pane, cwd: d.cwd, worktree_key: d.worktree_key, error: d.error })),
+		};
+	}
+	if (input.op === "leave" && input.force_offline === true) {
+		membership(null, "leave", input.branch, input.dir, input.common, { forceOffline: true, sid: input.sid });
+		return {};
+	}
 	const p = live.get(Number(input.pane));
 	if (!p || p.sid !== input.sid || Date.now() - p.seen > 12_000) throw new Error("目标会话不在线，请稍后刷新。");
 	if (input.op === "budget") return { budget: memberBudget(p.cwd, p.sid, p.pid, input.count) };

@@ -83,19 +83,22 @@ _STATUS = re.compile(
 
 def _current_session(log: Path) -> str:
     current = pending = None
-    with log.open("rb") as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
-        for marker in _STATUS.finditer(data):
-            if marker["new"]:
-                current, pending = marker["new"], None
-            elif marker["load"]:
-                current, pending = None, (marker["worker"], marker["load"])
-            elif pending == (marker["worker"], marker["found"]):
-                current, pending = marker["found"], None
+    with log.open("rb") as stream:
+        if os.fstat(stream.fileno()).st_size == 0:
+            raise RuntimeError("ACP session log is empty; waiting for initialization")
+        with mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
+            for marker in _STATUS.finditer(data):
+                if marker["new"]:
+                    current, pending = marker["new"], None
+                elif marker["load"]:
+                    current, pending = None, (marker["worker"], marker["load"])
+                elif pending == (marker["worker"], marker["found"]):
+                    current, pending = marker["found"], None
     if not current:
         raise RuntimeError("ACP session is not ready")
-    if not re.fullmatch(rb"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", current):
+    if not re.fullmatch(rb"[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}", current):
         raise RuntimeError("Invalid ACP session ID")
-    return "agy:" + current.decode("ascii")
+    return "agy:" + current.decode("ascii").lower()
 
 
 def _pane_child(rows: dict[int, tuple[int, str]], pid: int, child: int) -> int | None:
