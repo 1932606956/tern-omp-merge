@@ -1,3 +1,4 @@
+import { createMcpHandler } from "../omp-extension/mcp-server";
 import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -112,6 +113,8 @@ test("mcp-server stdio roundtrip: handshake, tool/prompt catalogs, read-only unb
 				{ jsonrpc: "2.0", id: 14, method: "tools/call", params: { name: "merge_config_update", arguments: { cwd: mainRepo, confirm_weakening: true, judge_review_pct: 10 } } },
 				{ jsonrpc: "2.0", id: 15, method: "tools/call", params: { name: "merge_approve", arguments: { cwd: mainRepo, request_id: 1 } } },
 				{ jsonrpc: "2.0", id: 16, method: "nonexistent/method" },
+				{ jsonrpc: "2.0", id: 50, method: "tools/call", params: { name: "merge_init", arguments: { cwd: uninitRepo, bind_current: true } } },
+				{ jsonrpc: "2.0", id: 51, method: "prompts/get", params: { name: "merge-init", arguments: { bind_current: "true" } } },
 				"{bad-json",
 			],
 			{ cwd: mainRepo },
@@ -119,8 +122,8 @@ test("mcp-server stdio roundtrip: handshake, tool/prompt catalogs, read-only unb
 
 		expect(res.code).toBe(0);
 		expect(res.stderr).toBe("");
-		// Notification #2 produces no response: 17 total responses for 18 inputs
-		expect(res.responses.length).toBe(17);
+		// The initialized notification produces no response.
+		expect(res.responses.length).toBe(19);
 
 		const byId = new Map(res.responses.filter(r => r.id !== null).map(r => [r.id, r]));
 
@@ -129,10 +132,11 @@ test("mcp-server stdio roundtrip: handshake, tool/prompt catalogs, read-only unb
 		expect(byId.get(1).result.serverInfo.name).toBe("tern-omp-merge");
 		expect(byId.get(2).result).toEqual({});
 
-		// Tools list: exact 16 tools, zero human-only governance tools
+		// All supported tools, zero human-only governance tools
 		const toolNames = byId.get(3).result.tools.map((t: any) => t.name);
-		expect(toolNames.length).toBe(16);
+		expect(new Set(toolNames).size).toBe(toolNames.length);
 		for (const required of [
+			"merge_init",
 			"merge_queue_status",
 			"merge_config_get",
 			"merge_config_update",
@@ -170,6 +174,7 @@ test("mcp-server stdio roundtrip: handshake, tool/prompt catalogs, read-only unb
 		// Prompts list & get
 		const promptNames = byId.get(4).result.prompts.map((p: any) => p.name);
 		expect(promptNames).toEqual([
+			"merge-init",
 			"merge-status",
 			"merge-ready",
 			"merge-run",
@@ -180,6 +185,8 @@ test("mcp-server stdio roundtrip: handshake, tool/prompt catalogs, read-only unb
 		]);
 		expect(byId.get(5).result.messages[0].content.text).toContain("force: true");
 
+		expect(parseToolPayload(byId.get(50)).data.error).toContain("TERN_PANE");
+		expect(byId.get(51).result.messages[0].content.text).toContain('"bind_current":true');
 		// Uninitialized repo read-only: zero DB pollution!
 		const uninitStatus = parseToolPayload(byId.get(6));
 		expect(uninitStatus.isError).toBe(false);
@@ -237,6 +244,92 @@ test("mcp-server stdio roundtrip: handshake, tool/prompt catalogs, read-only unb
 		rmSync(tmp, { recursive: true, force: true });
 	}
 }, 60_000);
+
+test("merge_init restricts bootstrap to the verified current main pane and preserves queue ownership on retries", () => {
+	const tmp = mkdtempSync(path.join(tmpdir(), "agy-bootstrap-"));
+	const main = path.join(tmp, "main");
+	const dev = path.join(tmp, "dev");
+	const queue = path.join(main, ".git", "omp-merge-queue");
+	const sid = "agy:bea8852b-04be-43d6-845e-be3ea79de1fa";
+	let agent = { pane: 77, pid: 123, cwd: main, alive: true, state: "working" };
+	let owner = { sid, pid: process.ppid };
+	const env: Record<string, string> = {};
+	const handle = createMcpHandler({
+		env, listAgents: () => [agent],
+		verifyAgySession: pid => pid === agent.pid || pid === owner.pid ? owner : null,
+	});
+	const call = (args: Record<string, unknown>, name = "merge_init") => parseToolPayload(handle({
+		jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args },
+	})).data;
+	try {
+		mkdirSync(main);
+		git(main, "init", "-q", "-b", "main");
+		git(main, "commit", "--allow-empty", "-qm", "base");
+		git(main, "worktree", "add", "-q", "-b", "dev", dev);
+		expect(call({}).error).toContain("TERN_PANE");
+		env.TERN_PANE = "78";
+		expect(call({}).error).toContain("窗格");
+		env.TERN_PANE = "77";
+		owner.pid = process.pid;
+		expect(call({ bind_current: true }).error).toContain("ACP");
+		owner.pid = process.ppid;
+		expect(call({ cwd: dev }).error).toContain("工作树");
+		expect(call({ bind_current: "true" }).error).toContain("布尔");
+		expect(call({ verify_cmd: 5 }).error).toContain("verify_cmd");
+		expect(call({ session_id: sid }).error).toContain("未知参数");
+		expect(call({ target_branch: "release" }).error).toContain("release");
+		agent.cwd = dev;
+		expect(call({}).error).toContain("main");
+		agent.cwd = main;
+		git(main, "switch", "--detach", "-q");
+		expect(call({}).error).toContain("游离");
+		git(main, "switch", "-q", "-c", "feature");
+		expect(call({}).error).toContain("main");
+		expect(existsSync(queue)).toBe(false);
+		git(main, "switch", "-q", "main");
+		const args = { bind_current: true, verify_cmd: "echo check > must-not-run" };
+		const created = call(args);
+		// A second initializer can have observed a missing DB before the first one committed.
+		expect(() => initQueue(main, "stale writer", "main", {})).toThrow(/其他实例/);
+		expect(created).toMatchObject({ ok: true, initialized_now: true, bound: true,
+			meta: { target_branch: "main", verify_cmd: args.verify_cmd } });
+		expect(existsSync(path.join(main, "must-not-run"))).toBe(false);
+		const status = () => call({ cwd: main }, "merge_queue_status");
+		expect(status().permissions).toMatchObject({ bound: true, role: "main", can_write: true, session_id: sid, pane: 77 });
+		expect(call(args)).toMatchObject({ already_initialized: true, bound: true });
+		expect(call({ verify_cmd: "overwrite" }).error).toContain("未覆盖");
+		owner = { sid: "agy:6fb090cb-ad3e-4039-8313-ba1c11ef1d53", pid: process.ppid };
+		expect(call({ bind_current: true }).error).toContain("抢占");
+		owner.sid = sid;
+		expect(status()).toMatchObject({ meta: { verify_cmd: args.verify_cmd, config_version: created.meta.config_version },
+			permissions: { bound: true, session_id: sid } });
+	} finally {
+		rmSync(tmp, { recursive: true, force: true });
+	}
+}, 30_000);
+
+test("merge_init defaults to no binding and cannot retroactively join a master or custom queue", () => {
+	for (const branch of ["master", "integration"]) {
+		const cwd = mkdtempSync(path.join(tmpdir(), "agy-unbound-"));
+		try {
+			git(cwd, "init", "-q", "-b", branch);
+			git(cwd, "commit", "--allow-empty", "-qm", "base");
+			const handle = createMcpHandler({
+				env: { TERN_PANE: "55" },
+				listAgents: () => [{ cwd, pane: 55, pid: 25, state: "idle", alive: true }],
+				verifyAgySession: () => ({ sid: "agy:bea8852b-04be-43d6-845e-be3ea79de1fa", pid: process.ppid }),
+			});
+			const init = (args: Record<string, unknown>) => parseToolPayload(handle({ jsonrpc: "2.0", id: 1,
+				method: "tools/call", params: { name: "merge_init", arguments: args } })).data;
+			const opts = branch === "master" ? {} : { target_branch: branch };
+			expect(init(opts)).toMatchObject({ initialized_now: true, bound: false, meta: { target_branch: branch, verify_cmd: "" } });
+			expect(init({ bind_current: true }).error).toContain("补绑");
+			expect(init({})).toMatchObject({ already_initialized: true, bound: false });
+		} finally {
+			rmSync(cwd, { recursive: true, force: true });
+		}
+	}
+}, 30_000);
 
 test("mcp-server stdio roundtrip with compliant bound agy sessions executes dev/main writes and blocks weakening", async () => {
 	const tmp = mkdtempSync(path.join(tmpdir(), "mcp-server-bound-"));

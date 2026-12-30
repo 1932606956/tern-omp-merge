@@ -1977,22 +1977,42 @@ export function reconcileStalePeers(db: Database, toplevel: string, worktrees: A
 	return db.inTransaction ? pruneUnderTx() : withImmediateTx(db, pruneUnderTx);
 }
 
-export function initQueue(cwd: string, verifyCmd?: string, targetBranch?: string): { paths: RepoPaths; meta: QueueMeta } {
+type QueueBootstrap = {
+	session?: TeamEndpoint & { sid: string; state: "idle" | "working" };
+};
+
+export function initQueue(
+	cwd: string, verifyCmd?: string, targetBranch?: string, bootstrap?: QueueBootstrap,
+): { paths: RepoPaths; meta: QueueMeta } {
 	const paths = resolveRepoPaths(cwd);
 	if (!paths) throw new Error(`目录不是有效的 Git 工作树: ${cwd}`);
 	const worktrees = listGitWorktrees(cwd);
 	let defaultTarget = targetBranch;
 	if (!defaultTarget) {
 		const branches = worktrees.map(w => w.branch);
+		// A single worktree can be on a feature branch while main is not checked out.
+		if (bootstrap && !branches.includes("main")) {
+			const local = runGit(cwd, ["for-each-ref", "--format=%(refname:short)", "refs/heads/main", "refs/heads/master"]);
+			if (local.status !== 0) throw new Error("无法识别主集成分支，请显式指定 target_branch。");
+			branches.push(...local.stdout.trim().split(/\r?\n/));
+		}
 		if (branches.includes("main")) defaultTarget = "main";
 		else if (branches.includes("master")) defaultTarget = "master";
 		else defaultTarget = worktrees[0]?.branch && worktrees[0].branch !== "(detached)" ? worktrees[0].branch : "main";
 	}
 
+	const current = bootstrap ? currentBranchAndHead(paths.toplevel) : undefined;
+	if (current && current.branch !== defaultTarget) {
+		throw new Error(`必须在目标主集成分支 ${defaultTarget} 上初始化合入队列（当前为 ${current.branch}）。`);
+	}
 	const db = openDb(paths.dbPath, true);
 	try {
 		const meta = withImmediateTx(db, () => {
 			const curRows = db.query("SELECT key, value FROM queue_meta").all() as Array<{ key: string; value: string }>;
+			// Never turn a concurrent first-use request into a configuration edit or a join.
+			if (bootstrap && curRows.some(row => row.key === "target_branch")) {
+				throw new Error("合入队列已由其他实例初始化，请刷新状态；未修改配置或绑定。");
+			}
 			const cur: Record<string, string> = {};
 			for (const r of curRows) cur[r.key] = r.value;
 			setMeta(db, {
@@ -2026,6 +2046,10 @@ export function initQueue(cwd: string, verifyCmd?: string, targetBranch?: string
 				stmt.run(wt.key, wt.path, wt.branch, wt.branch === m.target_branch ? "main" : "dev", wt.head_sha ?? "", ts);
 			}
 			logEvent(db, null, "human", "init", null, null, `初始化合入队列 (-> ${m.target_branch})`);
+			const session = bootstrap?.session;
+			if (session && current) {
+				writeHeartbeat(db, paths, current, session.state, session.sid, true, undefined, session);
+			}
 			return m;
 		});
 		syncPolicyFile(paths.policyPath, meta);
@@ -3576,9 +3600,61 @@ export function assertBoundSession(cwd: string, sessionId: string, allowInit = f
 }
 
 // A live PID only disambiguates concurrent resumes of the same durable identity.
+function writeHeartbeat(
+	db: Database, paths: RepoPaths, current: ReturnType<typeof currentBranchAndHead>,
+	state: HeartbeatState, sessionId: string, join: boolean, request?: PanelMembership, endpoint?: TeamEndpoint,
+) {
+	const key = worktreeKey(paths.toplevel);
+	const { branch, headSha, dirty } = current;
+	const pid = endpoint?.pid ?? process.pid;
+	const pane = endpoint?.pane ?? (Number(process.env.TERN_PANE) || null);
+	const owner = bindingFor(db, key);
+	if (join) {
+		if (request) {
+			if (request.action !== "join" || owner) throw new Error("绑定已变化，请刷新面板。");
+			acknowledgeMembership(db, key, sessionId, branch, request);
+		}
+		if (!sessionId?.trim() || branch === "(detached)") throw new Error("加入需要有效分支和持久会话。");
+		if (owner && owner.session_id !== sessionId) throw new Error("此工作树已有绑定，离线也不能抢占。请恢复原会话。");
+		if (!owner) {
+			if (db.query("SELECT 1 FROM team_launch WHERE worktree_key=? AND expires>? AND (agent!='agy' OR pane IS NOT ?)").get(key, Date.now(), pane)) throw new Error("该工作树正在由 Tern 启动，请勿抢占。");
+			if (db.query("SELECT 1 FROM session_bindings WHERE session_id=?").get(sessionId)) throw new Error("该会话已绑定其他工作树。");
+			db.query("INSERT INTO session_bindings(worktree_key,session_id) VALUES(?,?)").run(key, sessionId);
+			logEvent(db, null, "human", "join", null, null, `${branch} · ${sessionId}`);
+		}
+	} else if (owner?.session_id !== sessionId) return { initialized: true, bound: false };
+	if (state === "offline") {
+		db.query("UPDATE peers SET omp_pid=NULL, agent_state='offline', tern_pane=NULL, updated_at=? WHERE worktree_key=? AND session_id=? AND omp_pid=?")
+			.run(Date.now(), key, sessionId, pid);
+		db.query("DELETE FROM team_runtime WHERE worktree_key=? AND session_id=? AND pid=?").run(key, sessionId, pid);
+		return { initialized: true, bound: false };
+	}
+	if (owner?.omp_pid && (owner.omp_pid !== pid || (endpoint && owner.tern_pane !== pane)) && isPidAlive(owner.omp_pid)) {
+		if (join) throw new Error("此会话已有在线实例。");
+		return { initialized: true, bound: false };
+	}
+	if (branch === "(detached)" || (owner?.branch && owner.branch !== branch && (
+		db.query("SELECT 1 FROM todo_tasks WHERE assigned_branch=? AND status IN ('ASSIGNED','IN_PROGRESS','IN_REVIEW','BLOCKED') LIMIT 1").get(owner.branch) ||
+		db.query("SELECT 1 FROM merge_requests WHERE source_branch=? AND status NOT IN ('REJECTED','MERGED','SUPERSEDED') LIMIT 1").get(owner.branch)))) {
+		throw new Error("有在途工作时请恢复原分支，不可转移任务。");
+	}
+	const meta = getMeta(db);
+	const role = branch === meta.target_branch ? "main" : "dev";
+	db.query(
+		"INSERT INTO peers(worktree_key, worktree_path, branch, role, omp_pid, session_id, tern_pane, agent_state, head_sha, dirty, updated_at) " +
+		"VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(worktree_key) DO UPDATE SET worktree_path=excluded.worktree_path, " +
+		"branch=excluded.branch, role=excluded.role, omp_pid=excluded.omp_pid, session_id=excluded.session_id, " +
+		"tern_pane=excluded.tern_pane, agent_state=excluded.agent_state, head_sha=excluded.head_sha, dirty=excluded.dirty, updated_at=excluded.updated_at",
+	).run(key, paths.toplevel, branch, role, pid, sessionId, pane, state, headSha, dirty ? 1 : 0, Date.now());
+	if (pane) db.query("INSERT INTO team_runtime(worktree_key,session_id,pid,pane) VALUES(?,?,?,?) " +
+		"ON CONFLICT(worktree_key) DO UPDATE SET session_id=excluded.session_id,pid=excluded.pid,pane=excluded.pane,budget=0,token=NULL,expires=0 " +
+		"WHERE session_id!=excluded.session_id OR pid!=excluded.pid OR pane!=excluded.pane").run(key, sessionId, pid, pane);
+	return { initialized: true, bound: true, role, branch, paused: meta.paused,
+		memberFast: role === "dev" && !endpoint ? meta.member_fast : "" };
+}
+
 function publishHeartbeat(cwd: string, state: HeartbeatState, sessionId: string, join: boolean, request?: PanelMembership, endpoint?: { pid: number; pane: number }) {
 	if (!!endpoint !== sessionId.startsWith("agy:")) throw new Error("会话程序与绑定协议不匹配。");
-	const pid = endpoint?.pid ?? process.pid;
 	const paths = resolveRepoPaths(cwd);
 	if (!paths || !fs.existsSync(paths.dbPath)) {
 		if (join) throw new Error("请先在主分支执行 /merge-init。");
@@ -3588,53 +3664,8 @@ function publishHeartbeat(cwd: string, state: HeartbeatState, sessionId: string,
 	const db = openDb(paths.dbPath);
 	try {
 		if (!join && (!sessionId || bindingFor(db, key)?.session_id !== sessionId)) return { initialized: true, bound: false };
-		const { branch, headSha, dirty } = state === "offline" ? { branch: "", headSha: "", dirty: false } : currentBranchAndHead(paths.toplevel);
-		const pane = endpoint?.pane ?? (Number(process.env.TERN_PANE) || null);
-		return withImmediateTx(db, () => {
-			const owner = bindingFor(db, key);
-			if (join) {
-				if (request) {
-					if (request.action !== "join" || owner) throw new Error("绑定已变化，请刷新面板。");
-					acknowledgeMembership(db, key, sessionId, branch, request);
-				}
-				if (!sessionId?.trim() || branch === "(detached)") throw new Error("加入需要有效分支和持久会话。");
-				if (owner && owner.session_id !== sessionId) throw new Error("此工作树已有绑定，离线也不能抢占。请恢复原会话。");
-				if (!owner) {
-					if (db.query("SELECT 1 FROM team_launch WHERE worktree_key=? AND expires>? AND (agent!='agy' OR pane IS NOT ?)").get(key, Date.now(), pane)) throw new Error("该工作树正在由 Tern 启动，请勿抢占。");
-					if (db.query("SELECT 1 FROM session_bindings WHERE session_id=?").get(sessionId)) throw new Error("该会话已绑定其他工作树。");
-					db.query("INSERT INTO session_bindings(worktree_key,session_id) VALUES(?,?)").run(key, sessionId);
-					logEvent(db, null, "human", "join", null, null, `${branch} · ${sessionId}`);
-				}
-			} else if (owner?.session_id !== sessionId) return { initialized: true, bound: false };
-			if (state === "offline") {
-				db.query("UPDATE peers SET omp_pid=NULL, agent_state='offline', tern_pane=NULL, updated_at=? WHERE worktree_key=? AND session_id=? AND omp_pid=?")
-					.run(Date.now(), key, sessionId, pid);
-				db.query("DELETE FROM team_runtime WHERE worktree_key=? AND session_id=? AND pid=?").run(key, sessionId, pid);
-				return { initialized: true, bound: false };
-			}
-			if (owner?.omp_pid && (owner.omp_pid !== pid || (endpoint && owner.tern_pane !== pane)) && isPidAlive(owner.omp_pid)) {
-				if (join) throw new Error("此会话已有在线实例。");
-				return { initialized: true, bound: false };
-			}
-			if (branch === "(detached)" || (owner?.branch && owner.branch !== branch && (
-				db.query("SELECT 1 FROM todo_tasks WHERE assigned_branch=? AND status IN ('ASSIGNED','IN_PROGRESS','IN_REVIEW','BLOCKED') LIMIT 1").get(owner.branch) ||
-				db.query("SELECT 1 FROM merge_requests WHERE source_branch=? AND status NOT IN ('REJECTED','MERGED','SUPERSEDED') LIMIT 1").get(owner.branch)))) {
-				throw new Error("有在途工作时请恢复原分支，不可转移任务。");
-			}
-			const meta = getMeta(db);
-			const role = branch === meta.target_branch ? "main" : "dev";
-			db.query(
-				"INSERT INTO peers(worktree_key, worktree_path, branch, role, omp_pid, session_id, tern_pane, agent_state, head_sha, dirty, updated_at) " +
-				"VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(worktree_key) DO UPDATE SET worktree_path=excluded.worktree_path, " +
-				"branch=excluded.branch, role=excluded.role, omp_pid=excluded.omp_pid, session_id=excluded.session_id, " +
-				"tern_pane=excluded.tern_pane, agent_state=excluded.agent_state, head_sha=excluded.head_sha, dirty=excluded.dirty, updated_at=excluded.updated_at",
-			).run(key, paths.toplevel, branch, role, pid, sessionId, pane, state, headSha, dirty ? 1 : 0, Date.now());
-			if (pane) db.query("INSERT INTO team_runtime(worktree_key,session_id,pid,pane) VALUES(?,?,?,?) " +
-				"ON CONFLICT(worktree_key) DO UPDATE SET session_id=excluded.session_id,pid=excluded.pid,pane=excluded.pane,budget=0,token=NULL,expires=0 " +
-				"WHERE session_id!=excluded.session_id OR pid!=excluded.pid OR pane!=excluded.pane").run(key, sessionId, pid, pane);
-			return { initialized: true, bound: true, role, branch, paused: meta.paused,
-				memberFast: role === "dev" && !endpoint ? meta.member_fast : "" };
-		});
+		const current = state === "offline" ? { branch: "", headSha: "", dirty: false } : currentBranchAndHead(paths.toplevel);
+		return withImmediateTx(db, () => writeHeartbeat(db, paths, current, state, sessionId, join, request, endpoint));
 	} finally {
 		db.close();
 	}

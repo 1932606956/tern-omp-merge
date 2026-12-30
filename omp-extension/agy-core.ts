@@ -53,10 +53,13 @@ export interface AgyVerdictInput {
 	feedback: string;
 }
 
+type AgyPane = { pane: number; pid: number; cwd: string; state: string; alive: boolean; omp_session_file?: string };
+
 export interface AgyCoreDeps {
 	env?: Record<string, string | undefined>;
 	now?: () => number;
 	verifyAgySession?: (pid: number) => AgySessionIdentity | null;
+	listAgents?: () => AgyPane[];
 	runVerdict?: (input: AgyVerdictInput) => unknown;
 }
 
@@ -175,6 +178,33 @@ function parsePaneEnv(raw: string | undefined): number | null {
 	return Number.isSafeInteger(n) && n > 0 ? n : null;
 }
 
+function listTernAgents(): AgyPane[] {
+	const tern = process.platform === "win32" ? "tern.com" : "tern";
+	const result = spawnSync(tern, ["agents", "--all-windows", "--json"], {
+		cwd: import.meta.dir, windowsHide: true, encoding: "utf8", timeout: 5000,
+	});
+	if (result.status !== 0) throw new Error("无法查询 Tern 窗格，请在 Tern 合入队列面板初始化。");
+	return JSON.parse(result.stdout);
+}
+
+// The MCP server runs in the plugin directory. Only the live parent ACP's pane
+// can supply the workspace and the durable identity for first-use enrollment.
+function currentAgyPane(pane: number, deps: AgyCoreDeps) {
+	const matches = (deps.listAgents ?? listTernAgents)().filter(a => a.pane === pane);
+	const agent = matches[0];
+	if (matches.length !== 1 || !agent?.alive || agent.omp_session_file || !agent.cwd || !Number.isSafeInteger(agent.pid) || agent.pid <= 0) {
+		throw new Error("未找到唯一在线的本地 Tern AGY 窗格。");
+	}
+	const identity = (deps.verifyAgySession ?? acpSession)(agent.pid);
+	if (!identity?.sid.startsWith("agy:") || identity.pid !== process.ppid) {
+		throw new Error("当前 MCP 进程不属于该 Tern AGY ACP 会话，拒绝初始化。");
+	}
+	return {
+		cwd: agent.cwd,
+		session: { pane, sid: identity.sid, pid: identity.pid, state: agent.state === "idle" ? "idle" as const : "working" as const },
+	};
+}
+
 function parseBudgetCount(value: unknown): number {
 	if (typeof value === "number") {
 		if (!Number.isInteger(value) || value < 0 || value > 8) throw new Error("自动补员额度必须为 0-8 的整数。");
@@ -247,7 +277,7 @@ function evaluateAgyAccess(
 
 	if (!fs.existsSync(paths.dbPath)) {
 		const reason = envPane
-			? "当前仓库尚未初始化合入队列；可在 Tern 队列面板（Ctrl+Alt+Shift+Q）或主分支 Tern agy 会话初始化。"
+			? "当前仓库尚未初始化合入队列；可在主分支 Tern AGY 会话调用 merge_init 或在 Tern 队列面板（Ctrl+Alt+Shift+Q）初始化。"
 			: "当前仓库尚未初始化合入队列，且未检测到 TERN_PANE；请先在 Tern 队列面板（Ctrl+Alt+Shift+Q）初始化。";
 		return {
 			initialized: false,
@@ -680,41 +710,46 @@ export function executeAgyAction(req: AgyActionRequest, deps: AgyCoreDeps = {}):
 		return readWork(access.paths, access.branch, access.initialized, access.permissions);
 	}
 
-	// =========================================================================
-	// Queue initialization (allowed before DB exists only inside a Tern pane)
-	// =========================================================================
 	if (op === "init") {
-		const access = evaluateAgyAccess(targetCwd, channel, deps, true);
-		const verifyCmd = typeof args.verify_cmd === "string" && args.verify_cmd.trim() ? args.verify_cmd.trim() : undefined;
-		const targetBranch =
-			typeof args.target_branch === "string" && args.target_branch.trim() ? args.target_branch.trim() : undefined;
+		for (const key of Object.keys(args)) {
+			if (!["verify_cmd", "target_branch", "bind_current"].includes(key)) throw new Error(`init 包含未知参数: ${key}。`);
+		}
+		for (const key of ["verify_cmd", "target_branch"]) {
+			const value = args[key];
+			if (value !== undefined && (typeof value !== "string" || !value.trim() || value.includes("\0"))) {
+				throw new Error(`${key} 必须为非空字符串。`);
+			}
+		}
+		if (args.bind_current !== undefined && typeof args.bind_current !== "boolean") throw new Error("bind_current 必须为布尔值。");
+		if (args.bind_current && channel !== "mcp") throw new Error("首次绑定当前 AGY 会话仅支持原生 MCP 工具 merge_init。");
+		const pane = parsePaneEnv((deps.env ?? process.env).TERN_PANE);
+		if (!pane) throw new Error("未检测到 TERN_PANE，请在 Tern 主分支 AGY 会话或队列面板初始化。");
+		const live = channel === "mcp" ? currentAgyPane(pane, deps) : undefined;
+		const cwd = req.cwd?.trim() || live?.cwd || targetCwd;
+		const access = evaluateAgyAccess(cwd, channel, deps, true);
+		if (live && cwd !== live.cwd) {
+			const current = resolveRepoPaths(live.cwd);
+			if (!current || current.toplevel !== access.paths.toplevel || current.commonDir !== access.paths.commonDir) {
+				throw new Error("仅可初始化当前 Tern AGY 窗格所在的工作树，请在目标仓库内启动会话。");
+			}
+		}
+		if (access.branch === "(detached)") throw new Error("游离 HEAD 状态禁止初始化合入队列。");
+		const verifyCmd = typeof args.verify_cmd === "string" ? args.verify_cmd.trim() : undefined;
+		const targetBranch = typeof args.target_branch === "string" ? args.target_branch.trim() : undefined;
 		if (access.initialized) {
-			const bound = assertBoundWrite(access);
-			if (!access.isMain) {
-				throw new Error(`仅主集成分支 ${access.targetBranch} 可执行初始化检查。`);
+			if (!access.isMain) throw new Error(`仅主集成分支 ${access.targetBranch} 可执行初始化检查。`);
+			const meta = getQueueSummary(access.paths.toplevel, true).meta;
+			if ((verifyCmd && verifyCmd !== meta?.verify_cmd) || (targetBranch && targetBranch !== meta?.target_branch)) {
+				throw new Error("合入队列已初始化，未覆盖现有配置。请使用 merge_config_update（削弱保护须人工确认）。");
 			}
-			if (verifyCmd !== undefined || targetBranch !== undefined) {
-				throw new Error("合入队列已初始化；修改 verify_cmd 或 target_branch 请使用 config-update（削弱项须人工在 Tern 界面确认）。");
+			if (args.bind_current && !access.permissions.bound) {
+				throw new Error(`合入队列已初始化，禁止通过 merge_init 补绑或抢占。${access.permissions.reason}`);
 			}
-			return {
-				ok: true,
-				already_initialized: true,
-				meta: getQueueSummary(bound.cwd, true).meta,
-			};
+			return { ok: true, already_initialized: true, bound: access.permissions.bound, meta };
 		}
-		const env = deps.env ?? process.env;
-		const envPane = parsePaneEnv(env.TERN_PANE);
-		if (!envPane) {
-			throw new Error(access.permissions.reason);
-		}
-		if (access.branch === "(detached)") {
-			throw new Error("游离 HEAD 状态禁止初始化合入队列。");
-		}
-		if (targetBranch && targetBranch !== access.branch) {
-			throw new Error(`必须在目标主集成分支 ${targetBranch} 上初始化合入队列（当前为 ${access.branch}）。`);
-		}
-		const { meta } = initQueue(access.paths.toplevel, verifyCmd, targetBranch);
-		return { ok: true, initialized_now: true, meta };
+		const session = args.bind_current ? live?.session : undefined;
+		const { meta } = initQueue(access.paths.toplevel, verifyCmd, targetBranch, { session });
+		return { ok: true, initialized_now: true, bound: !!session, meta };
 	}
 
 	// =========================================================================

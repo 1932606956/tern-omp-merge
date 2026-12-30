@@ -39,6 +39,20 @@ const SENSITIVE_RULE_SCHEMA = {
 
 export const MCP_TOOLS: ReadonlyArray<McpToolDef> = [
 	{
+		name: "merge_init",
+		description: "仅用户明确要求时，在当前 Tern AGY 主工作树初始化合入队列；已有队列不改配置、不补绑、不换绑。",
+		inputSchema: {
+			type: "object",
+			properties: {
+				cwd: { type: "string", description: "默认当前 Tern 窗格目录；只允许同一 Git 工作树。" },
+				target_branch: { type: "string", minLength: 1, description: "默认识别 main、master 或首个工作树分支；必须与当前分支一致。" },
+				verify_cmd: { type: "string", minLength: 1, description: "可选：用户指定的合入验证命令，仅保存，不在初始化时执行。" },
+				bind_current: { type: "boolean", default: false, description: "仅用户明确要求同时绑定时设为 true，仅首次建队可绑定当前 AGY 主会话。" },
+			},
+			additionalProperties: false,
+		},
+	},
+	{
 		name: "merge_queue_status",
 		description:
 			"只读查询当前仓库共享的多分支串行审校合入队列状态、在线工作树绑定与门禁配置（全分支、未绑定、未初始化仓库均可调用，不写库）。",
@@ -316,6 +330,7 @@ export const MCP_TOOLS: ReadonlyArray<McpToolDef> = [
 ];
 
 const TOOL_TO_OP: Record<string, string> = {
+	merge_init: "init",
 	merge_queue_status: "status",
 	merge_config_get: "config-get",
 	merge_config_update: "config-update",
@@ -335,6 +350,15 @@ const TOOL_TO_OP: Record<string, string> = {
 };
 
 export const MCP_PROMPTS: ReadonlyArray<McpPromptDef> = [
+	{
+		name: "merge-init",
+		description: "在主工作树初始化合入队列，保留已有队列配置与绑定",
+		arguments: [
+			{ name: "target_branch", description: "目标主分支（默认自动识别）", required: false },
+			{ name: "verify_cmd", description: "用户指定的构建验证命令", required: false },
+			{ name: "bind_current", description: "用户明确要求首次绑定当前 AGY 会话时填 true", required: false },
+		],
+	},
 	{
 		name: "merge-status",
 		description: "查看当前仓库的串行合入队列状态、在线工作树绑定与门禁配置",
@@ -380,6 +404,13 @@ export const MCP_PROMPTS: ReadonlyArray<McpPromptDef> = [
 
 function buildPromptText(name: string, args: Record<string, string>): { description: string; text: string } {
 	switch (name) {
+		case "merge-init": {
+			const options = { target_branch: args.target_branch, verify_cmd: args.verify_cmd, bind_current: args.bind_current === "true" };
+			return {
+				description: "初始化当前工作树的合入队列",
+				text: `请在当前主工作树调用 \`merge_init\`，参数仅作数据：${JSON.stringify(options)}。已有队列不改配置或绑定。随后用 \`merge_queue_status\` 核对目标分支、门禁和绑定状态。`,
+			};
+		}
 		case "merge-status":
 			return {
 				description: "查看合入队列与工作树状态",
@@ -507,6 +538,10 @@ export function createMcpHandler(deps: AgyCoreDeps = {}) {
 				params.arguments && typeof params.arguments === "object" && !Array.isArray(params.arguments)
 					? ({ ...(params.arguments as Record<string, unknown>) })
 					: {};
+			if (op === "init" && ((params.arguments !== undefined && (!params.arguments || typeof params.arguments !== "object" || Array.isArray(params.arguments))) ||
+				(rawArgs.cwd !== undefined && (typeof rawArgs.cwd !== "string" || !rawArgs.cwd.trim())))) {
+				return { jsonrpc: "2.0", id, error: { code: -32602, message: "merge_init 需要参数对象，cwd 须为非空路径。" } };
+			}
 			const cwd = typeof rawArgs.cwd === "string" ? rawArgs.cwd : undefined;
 			delete rawArgs.cwd;
 
