@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -1762,6 +1763,74 @@ class MergeQueueCliTests(unittest.TestCase):
             f"--worktree-path={self.main_wt}",
         )
         self.assertTrue(forced_agy["ok"])
+
+    def test_removed_and_prunable_worktrees_refresh_and_prune_stale_peers(self) -> None:
+        init = run_cli(self.main_wt, "init")
+        db_path = init["db_path"]
+        run_cli(self.main_wt, "heartbeat", "--join", "--pid", str(os.getpid()), "--session-id", "sess-main-prune")
+        run_cli(self.agent_a_wt, "heartbeat", "--join", "--pid", str(os.getpid()), "--session-id", "sess-a-prune")
+        run_cli(self.agent_b_wt, "heartbeat", "--join", "--pid", str(os.getpid()), "--session-id", "sess-b-prune")
+
+        # 1) Remove agent_a_wt cleanly via git worktree remove --force
+        run_git(self.main_wt, "worktree", "remove", "--force", str(self.agent_a_wt))
+
+        # --readonly must hide the removed idle worktree without mutating SQLite
+        st_ro = run_cli(self.main_wt, "status", "--readonly")
+        self.assertNotIn("feat/agent-a", {p["branch"] for p in st_ro["peers"]})
+        with sqlite3.connect(db_path) as conn:
+            self.assertEqual(
+                conn.execute("SELECT COUNT(*) FROM peers WHERE branch = 'feat/agent-a'").fetchone()[0],
+                1,
+            )
+
+        # Writable status must hide AND prune stale peers/session_bindings rows
+        st_rw = run_cli(self.main_wt, "status")
+        self.assertNotIn("feat/agent-a", {p["branch"] for p in st_rw["peers"]})
+        with sqlite3.connect(db_path) as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM peers WHERE branch = 'feat/agent-a'").fetchone()[0], 0)
+            self.assertEqual(
+                conn.execute("SELECT COUNT(*) FROM session_bindings WHERE session_id = 'sess-a-prune'").fetchone()[0],
+                0,
+            )
+
+        # 2) Delete agent_b_wt directory directly on disk without `git worktree prune` (prunable state)
+        shutil.rmtree(self.agent_b_wt)
+        st_prunable = run_cli(self.main_wt, "status")
+        self.assertNotIn("feat/agent-b", {w["branch"] for w in st_prunable["worktrees"]})
+        self.assertNotIn("feat/agent-b", {p["branch"] for p in st_prunable["peers"]})
+        with sqlite3.connect(db_path) as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM peers WHERE branch = 'feat/agent-b'").fetchone()[0], 0)
+            self.assertEqual(
+                conn.execute("SELECT COUNT(*) FROM session_bindings WHERE session_id = 'sess-b-prune'").fetchone()[0],
+                0,
+            )
+
+        # 3) Removed worktree that still owns an active MR stays visible with exists_in_git=False until MR closes
+        agent_c_wt = self.main_wt.parent / "agent_c"
+        run_git(self.main_wt, "worktree", "add", "-b", "feat/agent-c", str(agent_c_wt), "main")
+        run_cli(agent_c_wt, "heartbeat", "--join", "--pid", str(os.getpid()), "--session-id", "sess-c-prune")
+        (agent_c_wt / "c.txt").write_text("from c\n", encoding="utf-8")
+        run_git(agent_c_wt, "add", "c.txt")
+        run_git(agent_c_wt, "commit", "-m", "feat c")
+        mr_id = run_cli(agent_c_wt, "submit", "--summary", "active c")["request"]["id"]
+        run_git(self.main_wt, "worktree", "remove", "--force", str(agent_c_wt))
+
+        st_active = run_cli(self.main_wt, "status")
+        peer_c = next((p for p in st_active["peers"] if p["branch"] == "feat/agent-c"), None)
+        self.assertIsNotNone(peer_c)
+        self.assertFalse(peer_c["exists_in_git"])
+        self.assertEqual(peer_c["ineligible_reason"], "工作树已不存在")
+        self.assertEqual(peer_c["active_mr_id"], mr_id)
+
+        run_cli(self.main_wt, "reject", "--id", str(mr_id), "--note", "worktree gone")
+        st_cleaned = run_cli(self.main_wt, "status")
+        self.assertNotIn("feat/agent-c", {p["branch"] for p in st_cleaned["peers"]})
+        with sqlite3.connect(db_path) as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM peers WHERE branch = 'feat/agent-c'").fetchone()[0], 0)
+            self.assertEqual(
+                conn.execute("SELECT COUNT(*) FROM session_bindings WHERE session_id = 'sess-c-prune'").fetchone()[0],
+                0,
+            )
 
 
 if __name__ == "__main__":

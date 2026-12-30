@@ -655,6 +655,7 @@ def evaluate_worktree_eligibility(
             "short_sha": head_sha[:7],
             "dirty": dirty,
             "updated_at": pr.get("updated_at") or 0,
+            "exists_in_git": exists_in_git,
             "dispatchable": dispatchable,
             "ineligible_reason": reason,
         }
@@ -669,6 +670,8 @@ def evaluate_worktree_eligibility(
 
     for wkey, pr in peer_rows.items():
         if wkey not in seen_keys:
+            if wkey not in active_mrs and wkey not in active_tasks:
+                continue
             br = pr.get("branch") or "(detached)"
             head_sha = pr.get("head_sha") or ""
             merged_peers.append(_eval_peer(wkey, pr.get("worktree_path") or "", br, head_sha, pr, False))
@@ -850,6 +853,7 @@ def cmd_todo_status(cwd: str, *, readonly: bool = False) -> dict[str, Any]:
     try:
         if not readonly:
             mq.reconcile_stale_locks(conn)
+            mq.reconcile_stale_peers(conn, paths["toplevel"], wts)
         conn.execute("BEGIN")
         meta = mq.get_meta(conn)
         peers = evaluate_worktree_eligibility(conn, paths["toplevel"], meta, wts)

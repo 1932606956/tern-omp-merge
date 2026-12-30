@@ -26,6 +26,8 @@ import {
 	joinSession,
 	issueReworkOrder,
 	leaveSession,
+	listGitWorktrees,
+	runGit,
 	matchSensitiveDetails,
 	openDb,
 	planAndUpdateConfig,
@@ -1374,5 +1376,51 @@ describe("store.ts P0 state machine hardening", () => {
 		} finally {
 			dbCheck.close();
 		}
+	});
+
+	test("removed and prunable worktrees refresh out of getQueueSummary and prune stale bindings once idle", () => {
+		const { paths } = initQueue(mainDir, "echo ok", "main");
+		joinSession(mainDir, "00000000-0000-4000-8000-000000000091");
+		joinSession(devADir, "00000000-0000-4000-8000-000000000092");
+
+		// 1) Remove devADir cleanly via git worktree remove
+		expect(runGit(mainDir, ["worktree", "remove", "--force", devADir]).status).toBe(0);
+		const ro = getQueueSummary(mainDir, true);
+		expect(ro.peers.some(p => p.branch === "feat/a")).toBe(false);
+
+		const rw = getQueueSummary(mainDir, false);
+		expect(rw.peers.some(p => p.branch === "feat/a")).toBe(false);
+		const db1 = openDb(paths.dbPath, false);
+		try {
+			expect((db1.query("SELECT COUNT(*) AS c FROM peers WHERE branch='feat/a'").get() as any).c).toBe(0);
+			expect((db1.query("SELECT COUNT(*) AS c FROM session_bindings WHERE session_id='00000000-0000-4000-8000-000000000092'").get() as any).c).toBe(0);
+		} finally {
+			db1.close();
+		}
+
+		// 2) Delete a worktree directory directly on disk without `git worktree prune`
+		const devBDir = path.join(path.dirname(mainDir), "dev-b-prunable");
+		expect(runGit(mainDir, ["worktree", "add", "-b", "feat/b-prunable", devBDir, "main"]).status).toBe(0);
+		joinSession(devBDir, "00000000-0000-4000-8000-000000000093");
+		fs.rmSync(devBDir, { recursive: true, force: true });
+		expect(listGitWorktrees(mainDir).some(w => w.branch === "feat/b-prunable")).toBe(false);
+		expect(getQueueSummary(mainDir, false).peers.some(p => p.branch === "feat/b-prunable")).toBe(false);
+
+		// 3) Removed worktree with an active MR remains visible until rejected
+		const devCDir = path.join(path.dirname(mainDir), "dev-c-active");
+		expect(runGit(mainDir, ["worktree", "add", "-b", "feat/c-active", devCDir, "main"]).status).toBe(0);
+		joinSession(devCDir, "00000000-0000-4000-8000-000000000094");
+		commitFile(devCDir, "c.ts", "export const c = 1;\n", "feat c");
+		const mr = submitMergeRequest(devCDir, "active c", "tested").request;
+		expect(runGit(mainDir, ["worktree", "remove", "--force", devCDir]).status).toBe(0);
+		const duringActive = getQueueSummary(mainDir, false);
+		const peerC = duringActive.peers.find(p => p.branch === "feat/c-active");
+		expect(peerC).toBeDefined();
+		expect(peerC.online).toBe(false);
+		expect(peerC.exists_in_git).toBe(false);
+
+		humanGateOverride(mainDir, mr.id, "reject", "worktree gone");
+		const afterClose = getQueueSummary(mainDir, false);
+		expect(afterClose.peers.some(p => p.branch === "feat/c-active")).toBe(false);
 	});
 });

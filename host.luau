@@ -109,6 +109,7 @@ type PeerItem = {
 	short_sha: string,
 	dirty: boolean,
 	updated_at: number,
+	exists_in_git: boolean?,
 	dispatchable: boolean?,
 	ineligible_reason: string?,
 }
@@ -3441,7 +3442,9 @@ local function build_stats_bar(snap: QueueSnapshot, tab: string): Node
 	if tab == "peers" then
 		local online, offline, unbound, eligible = 0, 0, 0, 0
 		for _, p in (snap.peers or {}) do
-			if p.online then
+			if p.exists_in_git == false then
+				continue
+			elseif p.online then
 				online += 1
 			elseif p.session_id then
 				offline += 1
@@ -3689,9 +3692,16 @@ local function build_list(state: QueueBlockState, snap: QueueSnapshot): Node
 		local rows: { { Cell } | TableRow } = {}
 		for _, p in (snap.peers or {}) do
 			local st_txt, fast = peer_status(p)
-			local st_badge = if p.online then t("queue.peer_live") elseif p.session_id then t("queue.peer_inactive") else t("queue.peer_unbound")
-			if p.session_id then st_badge = (if p.agent == "agy" then "agy" else "OMP") .. " · " .. st_badge end
-			local st_tone = if p.online then "success" else "muted"
+			local st_badge: string
+			local st_tone: string
+			if p.exists_in_git == false then
+				st_badge = t("queue.peer_missing")
+				st_tone = "warning"
+			else
+				st_badge = if p.online then t("queue.peer_live") elseif p.session_id then t("queue.peer_inactive") else t("queue.peer_unbound")
+				if p.session_id then st_badge = (if p.agent == "agy" then "agy" else "OMP") .. " · " .. st_badge end
+				st_tone = if p.online then "success" else "muted"
+			end
 			local disp_cell: Cell
 			if p.role == "main" then
 				disp_cell = "-"
@@ -3984,7 +3994,9 @@ local function build_peer_detail(state: QueueBlockState, snap: QueueSnapshot): N
 	local key = sel_peer.worktree_key
 	local show_more = state.more_peer_key == key
 	local focus_first = sel_peer.online or not (can_manage or can_resume or can_force_unbind)
-	if picker then
+	if sel_peer.exists_in_git == false then
+		-- Removed worktree kept only because an active MR/TODO still references it.
+	elseif picker then
 		table.insert(peer_acts, ui.button(t("queue.btn_cancel_member"), {
 			keys = { "b" }, size = "sm", busy = state.busy_op, actions = { click = "manage_member=" .. key },
 		}))

@@ -253,9 +253,15 @@ def list_git_worktrees(cwd: str) -> list[dict[str, Any]]:
             cur["branch"] = "(detached)"
         elif line == "bare":
             cur["bare"] = True
+        elif line == "prunable" or line.startswith("prunable "):
+            cur["prunable"] = True
     if cur.get("path"):
         items.append(cur)
-    return [w for w in items if not w.get("bare")]
+    return [
+        w
+        for w in items
+        if not w.get("bare") and not w.get("prunable") and os.path.isdir(w["path"])
+    ]
 
 
 def _branch_head(cwd: str) -> tuple[str, str]:
@@ -1830,6 +1836,92 @@ def reconcile_stale_locks(conn: sqlite3.Connection) -> int:
     return recovered
 
 
+def reconcile_stale_peers(
+    conn: sqlite3.Connection,
+    toplevel: str,
+    worktrees: list[dict[str, Any]],
+) -> int:
+    """清理已从 Git 移除且无在途单据/任务/启动锁的陈旧工作树与会话绑定。"""
+    if not worktrees:
+        return 0
+    live_keys = {str(w["key"]) for w in worktrees if w.get("key")}
+    if worktree_key(toplevel) not in live_keys:
+        return 0
+
+    tables = {
+        r[0]
+        for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+    }
+    stale_keys: set[str] = set()
+    for tbl in ("peers", "session_bindings", "team_runtime"):
+        if tbl not in tables:
+            continue
+        for (wk,) in conn.execute(f"SELECT worktree_key FROM {tbl}").fetchall():
+            if wk and wk not in live_keys:
+                stale_keys.add(str(wk))
+    if not stale_keys:
+        return 0
+
+    def _prune_under_tx() -> int:
+        ts = now_ms()
+        protected: set[str] = set()
+        mr_ph = ",".join("?" for _ in ACTIVE_STATUSES)
+        for (sw,) in conn.execute(
+            f"SELECT source_worktree FROM merge_requests WHERE status IN ({mr_ph})",
+            ACTIVE_STATUSES,
+        ).fetchall():
+            if sw:
+                protected.add(worktree_key(sw))
+        if "todo_tasks" in tables:
+            active_task_st = ("ASSIGNED", "IN_PROGRESS", "IN_REVIEW", "BLOCKED")
+            t_ph = ",".join("?" for _ in active_task_st)
+            for (aw,) in conn.execute(
+                f"SELECT assigned_worktree FROM todo_tasks WHERE status IN ({t_ph})",
+                active_task_st,
+            ).fetchall():
+                if aw:
+                    protected.add(worktree_key(aw))
+        if "team_launch" in tables:
+            for (wk,) in conn.execute(
+                "SELECT worktree_key FROM team_launch WHERE expires > ?", (ts,)
+            ).fetchall():
+                if wk:
+                    protected.add(str(wk))
+        if "panel_membership" in tables:
+            for (wk,) in conn.execute(
+                "SELECT worktree_key FROM panel_membership WHERE expires_at > ?", (ts,)
+            ).fetchall():
+                if wk:
+                    protected.add(str(wk))
+
+        prune_keys = sorted(stale_keys - protected)
+        if not prune_keys:
+            return 0
+        for wk in prune_keys:
+            conn.execute("DELETE FROM peers WHERE worktree_key = ?", (wk,))
+            if "session_bindings" in tables:
+                conn.execute("DELETE FROM session_bindings WHERE worktree_key = ?", (wk,))
+            if "team_runtime" in tables:
+                conn.execute("DELETE FROM team_runtime WHERE worktree_key = ?", (wk,))
+            if "team_launch" in tables:
+                conn.execute(
+                    "DELETE FROM team_launch WHERE worktree_key = ? AND expires <= ?",
+                    (wk, ts),
+                )
+            if "panel_membership" in tables:
+                conn.execute(
+                    "DELETE FROM panel_membership WHERE worktree_key = ? AND expires_at <= ?",
+                    (wk, ts),
+                )
+        return len(prune_keys)
+
+    if not conn.in_transaction:
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            return _prune_under_tx()
+    return _prune_under_tx()
+
+
 def cmd_init(args: argparse.Namespace) -> dict[str, Any]:
     paths = resolve_repo_paths(args.cwd)
     worktrees = list_git_worktrees(args.cwd)
@@ -1987,6 +2079,7 @@ def cmd_status(args: argparse.Namespace) -> dict[str, Any]:
     try:
         if not readonly:
             reconcile_stale_locks(conn)
+            reconcile_stale_peers(conn, paths["toplevel"], worktrees)
         conn.execute("BEGIN")
         meta = get_meta(conn)
         merged_peers = tb.evaluate_worktree_eligibility(conn, paths["toplevel"], meta, worktrees)

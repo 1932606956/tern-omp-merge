@@ -565,11 +565,14 @@ export function currentBranchAndHead(cwd: string): { branch: string; headSha: st
 export function listGitWorktrees(cwd: string): Array<{ path: string; key: string; branch: string; head_sha: string }> {
 	const res = runGit(cwd, ["worktree", "list", "--porcelain"]);
 	if (res.status !== 0) return [];
-	const items: Array<{ path: string; key: string; branch: string; head_sha: string; bare?: boolean }> = [];
+	const items: Array<{ path: string; key: string; branch: string; head_sha: string; bare?: boolean; prunable?: boolean }> = [];
 	let cur: any = {};
+	const pushIfLive = (entry: any) => {
+		if (entry.path && !entry.bare && !entry.prunable && fs.existsSync(entry.path)) items.push(entry);
+	};
 	for (const line of res.stdout.split(/\r?\n/)) {
 		if (!line.trim()) {
-			if (cur.path && !cur.bare) items.push(cur);
+			pushIfLive(cur);
 			cur = {};
 			continue;
 		}
@@ -586,9 +589,11 @@ export function listGitWorktrees(cwd: string): Array<{ path: string; key: string
 			cur.branch = "(detached)";
 		} else if (line === "bare") {
 			cur.bare = true;
+		} else if (line === "prunable" || line.startsWith("prunable ")) {
+			cur.prunable = true;
 		}
 	}
-	if (cur.path && !cur.bare) items.push(cur);
+	pushIfLive(cur);
 	return items;
 }
 
@@ -1914,6 +1919,62 @@ export function reconcileStaleLocks(db: Database): number {
 		recovered += 1;
 	}
 	return recovered;
+}
+
+export function reconcileStalePeers(db: Database, toplevel: string, worktrees: Array<{ key: string }>): number {
+	if (!worktrees.length) return 0;
+	const liveKeys = new Set(worktrees.map(w => w.key).filter(Boolean));
+	if (!liveKeys.has(worktreeKey(toplevel))) return 0;
+
+	const tables = new Set(
+		(db.query("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>).map(r => r.name),
+	);
+	const staleKeys = new Set<string>();
+	for (const tbl of ["peers", "session_bindings", "team_runtime"]) {
+		if (!tables.has(tbl)) continue;
+		for (const row of db.query(`SELECT worktree_key FROM ${tbl}`).all() as Array<{ worktree_key: string }>) {
+			if (row.worktree_key && !liveKeys.has(row.worktree_key)) staleKeys.add(row.worktree_key);
+		}
+	}
+	if (!staleKeys.size) return 0;
+
+	const pruneUnderTx = (): number => {
+		const ts = Date.now();
+		const protectedKeys = new Set<string>();
+		for (const row of db
+			.query("SELECT source_worktree FROM merge_requests WHERE status IN ('QUEUED','REVIEWING','CHANGES_REQUESTED','APPROVED','MERGING','VERIFYING','BLOCKED_HUMAN')")
+			.all() as Array<{ source_worktree: string }>) {
+			if (row.source_worktree) protectedKeys.add(worktreeKey(row.source_worktree));
+		}
+		if (tables.has("todo_tasks")) {
+			for (const row of db
+				.query("SELECT assigned_worktree FROM todo_tasks WHERE status IN ('ASSIGNED','IN_PROGRESS','IN_REVIEW','BLOCKED')")
+				.all() as Array<{ assigned_worktree: string }>) {
+				if (row.assigned_worktree) protectedKeys.add(worktreeKey(row.assigned_worktree));
+			}
+		}
+		if (tables.has("team_launch")) {
+			for (const row of db.query("SELECT worktree_key FROM team_launch WHERE expires > ?").all(ts) as Array<{ worktree_key: string }>) {
+				if (row.worktree_key) protectedKeys.add(row.worktree_key);
+			}
+		}
+		if (tables.has("panel_membership")) {
+			for (const row of db.query("SELECT worktree_key FROM panel_membership WHERE expires_at > ?").all(ts) as Array<{ worktree_key: string }>) {
+				if (row.worktree_key) protectedKeys.add(row.worktree_key);
+			}
+		}
+		const pruneKeys = [...staleKeys].filter(k => !protectedKeys.has(k));
+		if (!pruneKeys.length) return 0;
+		for (const wk of pruneKeys) {
+			db.query("DELETE FROM peers WHERE worktree_key = ?").run(wk);
+			if (tables.has("session_bindings")) db.query("DELETE FROM session_bindings WHERE worktree_key = ?").run(wk);
+			if (tables.has("team_runtime")) db.query("DELETE FROM team_runtime WHERE worktree_key = ?").run(wk);
+			if (tables.has("team_launch")) db.query("DELETE FROM team_launch WHERE worktree_key = ? AND expires <= ?").run(wk, ts);
+			if (tables.has("panel_membership")) db.query("DELETE FROM panel_membership WHERE worktree_key = ? AND expires_at <= ?").run(wk, ts);
+		}
+		return pruneKeys.length;
+	};
+	return db.inTransaction ? pruneUnderTx() : withImmediateTx(db, pruneUnderTx);
 }
 
 export function initQueue(cwd: string, verifyCmd?: string, targetBranch?: string): { paths: RepoPaths; meta: QueueMeta } {
@@ -4993,25 +5054,47 @@ export function getQueueSummary(cwd: string, readOnly = false): {
 			default_sensitive_rules: DEFAULT_SENSITIVE_RULES.map(r => ({ ...r })),
 		};
 	}
+	const worktrees = listGitWorktrees(cwd);
+	const liveKeys = new Set(worktrees.map(w => w.key).filter(Boolean));
+	const hasLiveTruth = liveKeys.size > 0 && liveKeys.has(worktreeKey(paths.toplevel));
 	const db = openDb(paths.dbPath, false);
 	try {
-		if (!readOnly) reconcileStaleLocks(db);
+		if (!readOnly) {
+			reconcileStaleLocks(db);
+			if (hasLiveTruth) reconcileStalePeers(db, paths.toplevel, worktrees);
+		}
 		const meta = getMeta(db);
 		const reqRows = db
 			.query(
 				"SELECT * FROM merge_requests ORDER BY CASE WHEN status IN ('BLOCKED_HUMAN','VERIFYING','MERGING','REVIEWING','APPROVED','QUEUED','CHANGES_REQUESTED') THEN 0 ELSE 1 END, id DESC LIMIT 30",
 			)
 			.all() as any[];
+		const activeKeys = new Set<string>();
+		for (const row of db
+			.query("SELECT source_worktree FROM merge_requests WHERE status IN ('QUEUED','REVIEWING','CHANGES_REQUESTED','APPROVED','MERGING','VERIFYING','BLOCKED_HUMAN')")
+			.all() as Array<{ source_worktree: string }>) {
+			if (row.source_worktree) activeKeys.add(worktreeKey(row.source_worktree));
+		}
+		if (db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='todo_tasks'").get()) {
+			for (const row of db
+				.query("SELECT assigned_worktree FROM todo_tasks WHERE status IN ('ASSIGNED','IN_PROGRESS','IN_REVIEW','BLOCKED')")
+				.all() as Array<{ assigned_worktree: string }>) {
+				if (row.assigned_worktree) activeKeys.add(worktreeKey(row.assigned_worktree));
+			}
+		}
 		const peers = db.query("SELECT p.*, b.session_id AS binding FROM peers p LEFT JOIN session_bindings b USING(worktree_key) ORDER BY role DESC, branch ASC").all() as any[];
 		const configEvents = queryConfigEvents(db, 30);
 		return {
 			initialized: true,
 			meta,
 			requests: reqRows.map(r => mapRequestRow(r, meta.sensitive_rules)),
-			peers: peers.map(({ binding, ...p }) => {
-				const online = !!binding && p.session_id === binding && (!binding.startsWith("agy:") || Date.now() - p.updated_at <= 20_000) && isPidAlive(p.omp_pid);
-				return { ...p, online, session_id: binding, pid: online ? p.omp_pid : null, omp_pid: online && !binding.startsWith("agy:") ? p.omp_pid : null, agent_state: online ? p.agent_state : "offline" };
-			}),
+			peers: peers
+				.filter(p => !hasLiveTruth || liveKeys.has(p.worktree_key) || activeKeys.has(p.worktree_key))
+				.map(({ binding, ...p }) => {
+					const existsInGit = !hasLiveTruth || liveKeys.has(p.worktree_key);
+					const online = existsInGit && !!binding && p.session_id === binding && (!binding.startsWith("agy:") || Date.now() - p.updated_at <= 20_000) && isPidAlive(p.omp_pid);
+					return { ...p, exists_in_git: existsInGit, online, session_id: binding, pid: online ? p.omp_pid : null, omp_pid: online && !binding.startsWith("agy:") ? p.omp_pid : null, agent_state: online ? p.agent_state : "offline" };
+				}),
 			config_events: configEvents,
 			default_blocked_globs: [...DEFAULT_BLOCKED_GLOBS],
 			default_sensitive_rules: DEFAULT_SENSITIVE_RULES.map(r => ({ ...r })),
