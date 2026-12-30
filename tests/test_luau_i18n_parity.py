@@ -566,8 +566,8 @@ class TestLuauI18nParity(unittest.TestCase):
             "queue.toast_force_left",
         ):
             self.assertIn(snippet, self.host_code, f"host.luau missing offline-unbind/diag snippet {snippet}")
-        self.assertNotIn("a.running", self.window_code, "window.luau team_agent must not assume a.running on AgentBlock")
-        self.assertIn("cmd == \"\" and prog == \"\"", self.window_code, "window.luau team_agent must allow Tern auto-ACP agy panes with nil command")
+        self.assertIn('type(a.running) == "table"', self.window_code, "window.luau team_agent must guard a.running defensively for resumed ACP tabs")
+        self.assertIn("is_tern_acp", self.window_code, "window.luau team_agent must allow Tern auto-ACP and resumed tern.com ACP agy panes")
 
         # 6. Judge privacy disclosure in zh and en mentions sensitive rule names/descriptions & no source/patch
         zh_disc = self.zh["queue.judge_disclosure"]
