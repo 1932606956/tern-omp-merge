@@ -17,6 +17,8 @@ import {
 	checkPreReviewForSubmit,
 	classifyV3Weakening,
 	classifyVerdictCategory,
+	clearLeaseWakeDedup,
+	clearMemberWakeDedup,
 	computeQualityStats,
 	enqueueWakeDedup,
 	ensureV3SchemaInTx,
@@ -33,6 +35,7 @@ import {
 	resolveOrCreateChain,
 	safeJsonParse,
 	sanitizeUntrustedText,
+	setPeerStandby,
 	setWatchdogState,
 	sha256Text,
 	updateChainFindings,
@@ -3777,12 +3780,17 @@ function writeHeartbeat(
 		"state_changed_at=CASE WHEN peers.agent_state != excluded.agent_state OR peers.state_changed_at=0 THEN excluded.updated_at ELSE peers.state_changed_at END, " +
 		"last_turn_at=CASE WHEN ? THEN excluded.updated_at ELSE peers.last_turn_at END, " +
 		"turn_seq=CASE WHEN ? THEN peers.turn_seq + 1 ELSE peers.turn_seq END, " +
-		"last_summary=CASE WHEN ? IS NOT NULL THEN ? ELSE peers.last_summary END",
+		"last_summary=CASE WHEN ? IS NOT NULL THEN ? ELSE peers.last_summary END, " +
+		"standby_state=CASE WHEN peers.standby_state='WAITING_MAIN' AND peers.standby_head_sha!='' AND excluded.head_sha!='' AND peers.standby_head_sha!=excluded.head_sha THEN '' ELSE peers.standby_state END, " +
+		"standby_reason=CASE WHEN peers.standby_state='WAITING_MAIN' AND peers.standby_head_sha!='' AND excluded.head_sha!='' AND peers.standby_head_sha!=excluded.head_sha THEN '' ELSE peers.standby_reason END, " +
+		"standby_head_sha=CASE WHEN peers.standby_state='WAITING_MAIN' AND peers.standby_head_sha!='' AND excluded.head_sha!='' AND peers.standby_head_sha!=excluded.head_sha THEN '' ELSE peers.standby_head_sha END, " +
+		"standby_updated_at=CASE WHEN peers.standby_state='WAITING_MAIN' AND peers.standby_head_sha!='' AND excluded.head_sha!='' AND peers.standby_head_sha!=excluded.head_sha THEN excluded.updated_at ELSE peers.standby_updated_at END",
 	).run(
 		key, paths.toplevel, branch, role, pid, sessionId, pane, state, headSha, dirty ? 1 : 0, tsNow,
 		tsNow, turnCompleted ? tsNow : 0, turnCompleted ? 1 : 0, cleanedSummary ?? "",
 		turnCompleted ? 1 : 0, turnCompleted ? 1 : 0, cleanedSummary, cleanedSummary ?? "",
 	);
+	clearMemberWakeDedup(db, { worktreeKey: key, kinds: state === "working" ? ["member_offline", "member_idle", "member_wait"] : ["member_offline"] }, state === "working" ? "member_working" : "member_recovered");
 	if (pane) db.query("INSERT INTO team_runtime(worktree_key,session_id,pid,pane) VALUES(?,?,?,?) " +
 		"ON CONFLICT(worktree_key) DO UPDATE SET session_id=excluded.session_id,pid=excluded.pid,pane=excluded.pane,budget=0,token=NULL,expires=0 " +
 		"WHERE session_id!=excluded.session_id OR pid!=excluded.pid OR pane!=excluded.pane").run(key, sessionId, pid, pane);
@@ -4010,11 +4018,25 @@ export function finishDelivery(cwd: string, sid: string, route: TeamRoute, ids: 
 			if (accepted) {
 				const consume = db.query("UPDATE wake_signals SET consumed_at=? WHERE id=? AND consumed_at IS NULL");
 				for (const id of ids) consume.run(tsNow, id);
-				const delivering = db.query("SELECT dedup_key, attempts FROM wake_dedup WHERE delivery_token=? AND status='DELIVERING'").all(route.token) as Array<{ dedup_key: string; attempts: number }>;
+				const delivering = db.query("SELECT dedup_key, category, attempts FROM wake_dedup WHERE delivery_token=? AND status='DELIVERING'").all(route.token) as Array<{ dedup_key: string; category: string; attempts: number }>;
 				for (const d of delivering) {
 					const att = Math.max(1, Number(d.attempts ?? 1));
-					if (att >= 3 && d.dedup_key.startsWith("collab:")) {
-						db.query("UPDATE wake_dedup SET status='HUMAN_GATED', delivery_token=NULL, delivered_at=?, suppress_reason='max_retries', updated_at=? WHERE dedup_key=?")
+					if (d.category === "watchdog") {
+						db.query("UPDATE wake_dedup SET status='SUPPRESSED', delivery_token=NULL, delivered_at=?, suppress_reason='awaiting_state_change', updated_at=? WHERE dedup_key=?")
+							.run(tsNow, tsNow, d.dedup_key);
+					} else if (d.category === "resource") {
+						db.query("UPDATE wake_dedup SET status='SUPPRESSED', delivery_token=NULL, delivered_at=?, suppress_reason='awaiting_slot_change', updated_at=? WHERE dedup_key=?")
+							.run(tsNow, tsNow, d.dedup_key);
+					} else if (d.category === "collab" || d.dedup_key.startsWith("collab:")) {
+						if (att >= 2) {
+							db.query("UPDATE wake_dedup SET status='HUMAN_GATED', delivery_token=NULL, delivered_at=?, suppress_reason='max_retries', updated_at=? WHERE dedup_key=?")
+								.run(tsNow, tsNow, d.dedup_key);
+						} else {
+							db.query("UPDATE wake_dedup SET status='DELIVERED', delivery_token=NULL, delivered_at=?, next_eligible_at=?, updated_at=? WHERE dedup_key=?")
+								.run(tsNow, tsNow + 180_000, tsNow, d.dedup_key);
+						}
+					} else if (att >= 3) {
+						db.query("UPDATE wake_dedup SET status='SUPPRESSED', delivery_token=NULL, delivered_at=?, suppress_reason='max_retries', updated_at=? WHERE dedup_key=?")
 							.run(tsNow, tsNow, d.dedup_key);
 					} else {
 						const retryMs = Math.min(300_000, 60_000 * Math.pow(2, att - 1));
@@ -4030,6 +4052,147 @@ export function finishDelivery(cwd: string, sid: string, route: TeamRoute, ids: 
 			return true;
 		});
 	} finally { db.close(); }
+}
+
+function reconcileWakeDedupBeforePoll(db: Database, meta: QueueMeta, now: number): void {
+	const rows = db
+		.query(
+			"SELECT dedup_key, category, status, attempts, payload_json FROM wake_dedup " +
+				"WHERE target_role='main' AND category IN ('collab','resource','watchdog') AND status IN ('PENDING','DELIVERED') " +
+				"ORDER BY CASE WHEN dedup_key LIKE 'res_lease:%' THEN 0 ELSE 1 END, updated_at DESC",
+		)
+		.all() as Array<{ dedup_key: string; category: string; status: string; attempts: number; payload_json: string }>;
+	const setSuppressed = (key: string, reason: string) => {
+		db.query("UPDATE wake_dedup SET status='SUPPRESSED', delivery_token=NULL, suppress_reason=?, updated_at=? WHERE dedup_key=?").run(reason, now, key);
+	};
+	const seenActiveLeaseIds = new Set<number>();
+	for (const row of rows) {
+		const key = String(row.dedup_key);
+		if (row.category === "collab") {
+			const cm = /^collab:(\d+):v(\d+)$/.exec(key);
+			if (!cm) continue;
+			const cid = Number(cm[1]);
+			const ver = Number(cm[2]);
+			const cr = db.query("SELECT status, requires_human, state_version, todo_task_id FROM collab_requests WHERE id=?").get(cid) as any;
+			if (!cr || cr.status !== "OPEN" || Number(cr.requires_human) !== 0 || Number(cr.state_version) !== ver) {
+				markDedupHandled(db, key, "stale_collab");
+				continue;
+			}
+			if (cr.todo_task_id !== null && cr.todo_task_id !== undefined) {
+				const t = db.query("SELECT status FROM todo_tasks WHERE id=?").get(Number(cr.todo_task_id)) as { status: string } | null;
+				if (!t || !["ASSIGNED", "IN_PROGRESS", "IN_REVIEW", "BLOCKED"].includes(t.status)) {
+					markDedupHandled(db, key, "task_closed");
+				}
+			}
+			continue;
+		}
+		if (row.category === "resource") {
+			const payload = safeJsonParse<Record<string, unknown>>(row.payload_json, {});
+			const rm = /^res_(?:lease|req|verify|ready):(\d+)/.exec(key) ?? /^res_freed:\d+:waiter:(\d+)$/.exec(key);
+			const leaseId = rm ? Number(rm[1]) : Number(payload.lease_id ?? payload.waiter_lease_id ?? 0);
+			if (!leaseId) {
+				markDedupHandled(db, key, "invalid_lease_event");
+				continue;
+			}
+			const lease = db.query("SELECT id, resource_kind, status FROM resource_leases WHERE id=?").get(leaseId) as { id: number; resource_kind: ResourceKind; status: string } | null;
+			if (!lease || lease.status === "RELEASED" || lease.status === "CANCELLED") {
+				clearLeaseWakeDedup(db, leaseId, "lease_closed");
+				continue;
+			}
+			if (key.startsWith("res_verify:") && lease.status !== "VERIFY_NEEDED") {
+				markDedupHandled(db, key, "lease_not_verify_needed");
+				continue;
+			}
+			if (!key.startsWith("res_verify:") && lease.status === "GRANTED") {
+				clearLeaseWakeDedup(db, leaseId, "already_granted");
+				continue;
+			}
+			if (seenActiveLeaseIds.has(leaseId)) {
+				markDedupHandled(db, key, "duplicate_lease_event");
+				continue;
+			}
+			seenActiveLeaseIds.add(leaseId);
+			if (lease.status === "QUEUED" && !canGrantResource(db, meta, lease.resource_kind).ok) {
+				setSuppressed(key, "slots_busy");
+				continue;
+			}
+			if (row.status === "DELIVERED") {
+				setSuppressed(key, "awaiting_slot_change");
+			}
+			continue;
+		}
+		if (row.category === "watchdog") {
+			if (row.status === "DELIVERED") {
+				setSuppressed(key, "awaiting_state_change");
+				continue;
+			}
+			const wm = /^(member_idle|member_wait|member_offline):(.*):(T(\d+)|返工):(seq(\d+)|(\d+))$/.exec(key);
+			if (!wm) continue;
+			const kind = wm[1]!;
+			const wk = wm[2]!;
+			const taskTag = wm[3]!;
+			const taskId = wm[4] ? Number(wm[4]) : null;
+			const seq = wm[6] !== undefined ? Number(wm[6]) : null;
+			const peer = db.query(
+				"SELECT branch, agent_state, omp_pid, session_id, updated_at, turn_seq, standby_state, standby_head_sha, head_sha FROM peers WHERE worktree_key=? LIMIT 1",
+			).get(wk) as any;
+			if (!peer) {
+				markDedupHandled(db, key, "peer_missing");
+				continue;
+			}
+			if (taskId !== null) {
+				const t = db.query("SELECT status, assigned_branch FROM todo_tasks WHERE id=?").get(taskId) as { status: string; assigned_branch: string } | null;
+				if (!t || !["ASSIGNED", "IN_PROGRESS"].includes(t.status)) {
+					markDedupHandled(db, key, "task_archived_or_changed");
+					continue;
+				}
+				if (t.assigned_branch !== peer.branch) {
+					markDedupHandled(db, key, "task_reassigned");
+					continue;
+				}
+			} else if (taskTag === "返工") {
+				const rw = db.query("SELECT 1 FROM merge_requests WHERE source_branch=? AND status='CHANGES_REQUESTED' LIMIT 1").get(peer.branch);
+				if (!rw) {
+					markDedupHandled(db, key, "rework_closed");
+					continue;
+				}
+			}
+			const hasSubmitted = Boolean(
+				db.query("SELECT 1 FROM merge_requests WHERE source_branch=? AND status IN ('QUEUED','REVIEWING','APPROVED','MERGING','VERIFYING','BLOCKED_HUMAN') LIMIT 1").get(peer.branch),
+			);
+			if (hasSubmitted) {
+				markDedupHandled(db, key, "mr_submitted");
+				continue;
+			}
+			const online = Boolean(peer.omp_pid && isPidAlive(Number(peer.omp_pid)) && (!String(peer.session_id ?? "").startsWith("agy:") || now - Number(peer.updated_at ?? 0) <= 20_000));
+			if (kind === "member_offline") {
+				if (online) markDedupHandled(db, key, "member_recovered");
+				continue;
+			}
+			const hasDevWake = Boolean(db.query("SELECT 1 FROM wake_signals WHERE target_role='dev' AND target_branch=? AND consumed_at IS NULL LIMIT 1").get(peer.branch));
+			if (hasDevWake) {
+				markDedupHandled(db, key, "dev_wake_pending");
+				continue;
+			}
+			if (!online || peer.agent_state === "working" || (seq !== null && seq < Number(peer.turn_seq ?? 0))) {
+				markDedupHandled(db, key, "state_changed");
+				continue;
+			}
+			if (peer.standby_state === "WAITING_MAIN") {
+				setSuppressed(key, "waiting_main");
+				continue;
+			}
+			const hasOpenCollab = Boolean(db.query("SELECT 1 FROM collab_requests WHERE branch=? AND status='OPEN' LIMIT 1").get(peer.branch));
+			if (hasOpenCollab) {
+				setSuppressed(key, "collab_open");
+				continue;
+			}
+			const hasActiveLease = Boolean(db.query("SELECT 1 FROM resource_leases WHERE branch=? AND status IN ('QUEUED','GRANTED') LIMIT 1").get(peer.branch));
+			if (hasActiveLease) {
+				setSuppressed(key, "resource_active");
+			}
+		}
+	}
 }
 
 export function pollWakeAndPendingWork(cwd: string, sessionId: string, replenish = false, route?: TeamRoute): PollWakeResult {
@@ -4179,26 +4342,36 @@ export function pollWakeAndPendingWork(cwd: string, sessionId: string, replenish
 					const agedIdle = now - Number(l.granted_at || l.requested_at || now) >= resourceWarnMs && peerRow?.agent_state !== "working";
 					if (holderDead || (l.holder_role !== "main_verify" && agedIdle)) {
 						db.query("UPDATE resource_leases SET status='VERIFY_NEEDED', warned_at=?, updated_at=? WHERE id=?").run(now, now, l.id);
+						const vKey = `res_lease:${l.id}`;
+						const existingV = db.query("SELECT payload_json FROM wake_dedup WHERE dedup_key=?").get(vKey) as { payload_json: string } | null;
+						const alreadyVerify = Boolean(existingV && safeJsonParse<Record<string, unknown>>(existingV.payload_json, {}).verify_needed === true);
 						enqueueWakeDedup(db, {
-							dedupKey: `res_verify:${l.id}`,
+							dedupKey: vKey,
 							category: "resource",
 							targetRole: "main",
 							summary: `${l.branch} 持有的 ${l.resource_kind} 资源 (#${l.id}) 进程${holderDead ? "失联" : "超时且空闲"}，请核实实际进程后决定是否 force_release`,
-							payload: { lease_id: l.id },
+							payload: { lease_id: l.id, verify_needed: true },
+							forcePending: !alreadyVerify,
 						});
 					}
 				}
 				const queuedLeases = db.query("SELECT * FROM resource_leases WHERE status='QUEUED' ORDER BY requested_at ASC, id ASC").all() as any[];
-				const freeOcc = getResourceOccupancy(db);
 				for (const ql of queuedLeases) {
 					if (canGrantResource(db, meta, ql.resource_kind).ok) {
-						enqueueWakeDedup(db, {
-							dedupKey: `res_ready:${ql.id}:b${freeOcc.build_occupied}:r${freeOcc.regression_occupied}`,
-							category: "resource",
-							targetRole: "main",
-							summary: `${ql.branch} 申请 ${ql.resource_kind} 资源 (#${ql.id})，当前槽位允许授权`,
-							payload: { lease_id: ql.id },
-						});
+						const lKey = `res_lease:${ql.id}`;
+						const hasLegacy = Boolean(db.query("SELECT 1 FROM wake_dedup WHERE (dedup_key=? OR dedup_key LIKE ?) AND status IN ('PENDING','DELIVERING','DELIVERED','SUPPRESSED')").get(`res_req:${ql.id}`, `res_ready:${ql.id}:%`));
+						if (hasLegacy) break;
+						const existingL = db.query("SELECT status, suppress_reason FROM wake_dedup WHERE dedup_key=?").get(lKey) as { status: string; suppress_reason: string } | null;
+						if (!existingL || (existingL.status === "SUPPRESSED" && existingL.suppress_reason === "slots_busy")) {
+							enqueueWakeDedup(db, {
+								dedupKey: lKey,
+								category: "resource",
+								targetRole: "main",
+								summary: `${ql.branch} 申请 ${ql.resource_kind} 资源 (#${ql.id})，当前槽位允许授权`,
+								payload: { lease_id: ql.id },
+								forcePending: Boolean(existingL),
+							});
+						}
 						break;
 					}
 				}
@@ -4226,7 +4399,7 @@ export function pollWakeAndPendingWork(cwd: string, sessionId: string, replenish
 					for (const dt of devTaskBranches) {
 						if (submittedBranches.has(dt.branch)) continue;
 						const peer = db.query(
-							"SELECT p.worktree_key, p.agent_state, p.omp_pid, p.session_id, p.updated_at, p.state_changed_at, p.turn_seq, p.last_turn_at, p.last_summary " +
+							"SELECT p.worktree_key, p.agent_state, p.omp_pid, p.session_id, p.updated_at, p.state_changed_at, p.turn_seq, p.last_turn_at, p.last_summary, p.head_sha, p.standby_state, p.standby_head_sha " +
 							"FROM peers p LEFT JOIN session_bindings b USING(worktree_key) WHERE p.branch=? AND p.role='dev' LIMIT 1",
 						).get(dt.branch) as any;
 						if (!peer) continue;
@@ -4245,28 +4418,40 @@ export function pollWakeAndPendingWork(cwd: string, sessionId: string, replenish
 									summary: `${dt.branch} / ${taskLabel}：成员离线/异常退出，请核实任务与资源归属`,
 								});
 							}
-						} else if (peer.agent_state === "waiting_input") {
-							enqueueWakeDedup(db, {
-								dedupKey: `member_wait:${peer.worktree_key}:${taskLabel}:seq${peer.turn_seq ?? 0}`,
-								category: "watchdog",
-								targetRole: "main",
-								summary: `${dt.branch} / ${taskLabel}：等待输入或主控确认${sumText}`,
-							});
-						} else if (peer.agent_state === "idle") {
-							const turnDoneReady = Number(peer.turn_seq ?? 0) > 0 && now - Number(peer.last_turn_at || stateSince) >= coalesceMs;
-							const stallReady = now - stateSince >= stallMs;
-							if (turnDoneReady || stallReady) {
-								const reasonText = turnDoneReady ? "已完成当前执行但未提单" : `持续空闲 ${Math.floor((now - stateSince) / 1000)}s 未提单`;
+						} else {
+							let inStandby = peer.standby_state === "WAITING_MAIN";
+							if (inStandby && peer.head_sha && peer.standby_head_sha && peer.head_sha !== peer.standby_head_sha) {
+								setPeerStandby(db, dt.branch, false);
+								inStandby = false;
+							}
+							const hasOpenCollab = Boolean(db.query("SELECT 1 FROM collab_requests WHERE branch=? AND status='OPEN' LIMIT 1").get(dt.branch));
+							const hasActiveLease = Boolean(db.query("SELECT 1 FROM resource_leases WHERE branch=? AND status IN ('QUEUED','GRANTED') LIMIT 1").get(dt.branch));
+							if (inStandby || hasOpenCollab || hasActiveLease) continue;
+							if (peer.agent_state === "waiting_input") {
 								enqueueWakeDedup(db, {
-									dedupKey: `member_idle:${peer.worktree_key}:${taskLabel}:seq${peer.turn_seq ?? 0}`,
+									dedupKey: `member_wait:${peer.worktree_key}:${taskLabel}:seq${peer.turn_seq ?? 0}`,
 									category: "watchdog",
 									targetRole: "main",
-									summary: `${dt.branch} / ${taskLabel}：${reasonText}${sumText}`,
+									summary: `${dt.branch} / ${taskLabel}：等待输入或主控确认${sumText}`,
 								});
+							} else if (peer.agent_state === "idle") {
+								const turnDoneReady = Number(peer.turn_seq ?? 0) > 0 && now - Number(peer.last_turn_at || stateSince) >= coalesceMs;
+								const stallReady = now - stateSince >= stallMs;
+								if (turnDoneReady || stallReady) {
+									const reasonText = turnDoneReady ? "已完成当前执行但未提单" : `持续空闲 ${Math.floor((now - stateSince) / 1000)}s 未提单`;
+									enqueueWakeDedup(db, {
+										dedupKey: `member_idle:${peer.worktree_key}:${taskLabel}:seq${peer.turn_seq ?? 0}`,
+										category: "watchdog",
+										targetRole: "main",
+										summary: `${dt.branch} / ${taskLabel}：${reasonText}${sumText}`,
+									});
+								}
 							}
 						}
 					}
 				}
+
+				reconcileWakeDedupBeforePoll(db, meta, Math.max(now, Date.now()));
 
 				const pendingCoordRows = (meta.todo_auto_dispatch || meta.watchdog_enabled)
 					? (db.query(
@@ -4311,8 +4496,16 @@ export function pollWakeAndPendingWork(cwd: string, sessionId: string, replenish
 							db.query("UPDATE wake_dedup SET status='DELIVERING', delivery_token=?, attempts=attempts+1, updated_at=? WHERE dedup_key=?").run(route.token, now, it.dedup_key);
 						} else {
 							const att = Number(it.attempts ?? 0) + 1;
-							const nextAt = now + Math.min(300_000, 60_000 * Math.pow(2, att - 1));
-							db.query("UPDATE wake_dedup SET status='DELIVERED', delivered_at=?, attempts=?, next_eligible_at=?, updated_at=? WHERE dedup_key=?").run(now, att, nextAt, now, it.dedup_key);
+							if (it.category === "watchdog") {
+								db.query("UPDATE wake_dedup SET status='SUPPRESSED', delivered_at=?, attempts=?, suppress_reason='awaiting_state_change', updated_at=? WHERE dedup_key=?").run(now, att, now, it.dedup_key);
+							} else if (it.category === "resource") {
+								db.query("UPDATE wake_dedup SET status='SUPPRESSED', delivered_at=?, attempts=?, suppress_reason='awaiting_slot_change', updated_at=? WHERE dedup_key=?").run(now, att, now, it.dedup_key);
+							} else if (it.category === "collab" && att >= 2) {
+								db.query("UPDATE wake_dedup SET status='HUMAN_GATED', delivered_at=?, attempts=?, suppress_reason='max_retries', updated_at=? WHERE dedup_key=?").run(now, att, now, it.dedup_key);
+							} else {
+								const retryMs = it.category === "collab" ? 180_000 : Math.min(300_000, 60_000 * Math.pow(2, att - 1));
+								db.query("UPDATE wake_dedup SET status='DELIVERED', delivered_at=?, attempts=?, next_eligible_at=?, updated_at=? WHERE dedup_key=?").run(now, att, now + retryMs, now, it.dedup_key);
+							}
 						}
 					}
 				};
@@ -4781,6 +4974,8 @@ export function submitMergeRequest(
 				}
 			}
 			logEvent(db, reqId, `dev:${branch}`, "submit", null, initialStatus, `提单 ${headSha.slice(0, 7)} (第 ${nextRound} 轮, ${changedFiles.length} 个文件)`);
+			setPeerStandby(db, branch, false);
+			clearMemberWakeDedup(db, { branch, todoTaskId: linkedTaskId }, "mr_submitted");
 			if (initialStatus === "QUEUED") {
 				enqueueWake(
 					db,
@@ -4950,11 +5145,12 @@ type JudgeReceipt = {
 	model: string;
 	policy: JudgePolicy;
 	thresholds: JudgeThresholds;
-	configVersion: number;
+	verifyCmd: string;
+	blockedGlobsKey: string;
+	sensitiveRulesKey: string;
 	request: MergeRequestRecord;
 	sensitiveMatches: SensitiveMatchItem[];
 	mainHead: string;
-	policyTime: number;
 	decision?: JudgeDecision;
 };
 
@@ -4972,7 +5168,7 @@ export async function reviewWithJudge(
 		thresholds: JudgeThresholds,
 	) => Promise<JudgeDecision>,
 	sessionId?: string | ReviewGuard,
-	opts?: { findings?: ReviewFinding[]; reworkCategory?: ReworkCategory },
+	opts?: { findings?: ReviewFinding[]; reworkCategory?: ReworkCategory; blockedReason?: BlockedReason },
 ) {
 	const guard = typeof sessionId === "function" ? sessionId : undefined;
 	if (verdict !== "approved") return commitVerdict(cwd, requestId, verdict, feedback, undefined, guard, opts);
@@ -4991,8 +5187,36 @@ export async function reviewWithJudge(
 				if (meta.judge_policy === "tiered" && (!meta.judge_model || !meta.verify_cmd.trim())) {
 					return commitVerdict(cwd, requestId, "blocked_human", "分级审批缺少 judge 或合入验证命令，未放行。", undefined, guard, opts);
 				}
-				if (meta.paused || row.round > row.max_rounds || row.conflict_status !== "clean") {
-					return commitVerdict(cwd, requestId, "blocked_human", "暂停、熔断或冲突单据不可自动批准。", undefined, guard, opts);
+				if (row.conflict_status !== "clean") {
+					return commitVerdict(
+						cwd,
+						requestId,
+						"blocked_human",
+						`[三方预检存在冲突，不可自动批准] ${feedback.trim()}`.trim(),
+						undefined,
+						guard,
+						{ ...opts, blockedReason: "MERGE_CONFLICT" },
+					);
+				}
+				const roundLimitHit = (() => {
+					if (meta.round_policy === "categorized") {
+						const ch = row.chain_id ? (db.query("SELECT * FROM task_chains WHERE chain_id = ?").get(String(row.chain_id)) as any) : null;
+						if (!ch) return Number(row.round) > Number(row.max_rounds);
+						const b = buildBudgetSnapshot(ch, meta, Number(row.round), Number(row.max_rounds ?? meta.max_rounds));
+						return Number(ch.total_formal_rounds ?? 0) >= b.max_total_rounds || 1 + Number(ch.dev_reworks_used ?? 0) > b.max_dev_reviews;
+					}
+					return Number(row.round) > Number(row.max_rounds);
+				})();
+				if (roundLimitHit) {
+					return commitVerdict(
+						cwd,
+						requestId,
+						"blocked_human",
+						`[已达轮次上限，不可自动批准] ${feedback.trim()}`.trim(),
+						undefined,
+						guard,
+						{ ...opts, blockedReason: "ROUND_LIMIT" },
+					);
 				}
 				const request = mapRequestRow(row, meta.sensitive_rules);
 				const sensitiveDetails = matchSensitiveDetails(request.changed_files, meta.sensitive_rules);
@@ -5002,11 +5226,12 @@ export async function reviewWithJudge(
 					model: meta.judge_model,
 					policy: meta.judge_policy,
 					thresholds: { ...meta.effective_judge_thresholds },
-					configVersion: meta.config_version,
+					verifyCmd: meta.verify_cmd.trim(),
+					blockedGlobsKey: JSON.stringify(meta.blocked_globs),
+					sensitiveRulesKey: JSON.stringify(meta.sensitive_rules),
 					request,
 					sensitiveMatches: sensitiveDetails.matches,
 					mainHead: headSha,
-					policyTime: meta.updated_at,
 				};
 			}
 		}
@@ -5039,7 +5264,7 @@ export function recordVerdict(
 	requestId: number,
 	verdict: ReviewVerdict,
 	feedback: string,
-	opts?: { findings?: ReviewFinding[]; reworkCategory?: ReworkCategory },
+	opts?: { findings?: ReviewFinding[]; reworkCategory?: ReworkCategory; blockedReason?: BlockedReason },
 ) {
 	return commitVerdict(cwd, requestId, verdict, feedback, undefined, undefined, opts);
 }
@@ -5051,11 +5276,11 @@ function commitVerdict(
 	feedback: string,
 	judge?: JudgeReceipt,
 	guard?: ReviewGuard,
-	opts?: { findings?: ReviewFinding[]; reworkCategory?: ReworkCategory },
-): { request: MergeRequestRecord; devOmpPid: number | null; todoSyncWarning?: string } {
+	opts?: { findings?: ReviewFinding[]; reworkCategory?: ReworkCategory; blockedReason?: BlockedReason },
+): { request: MergeRequestRecord; devOmpPid: number | null; paused: boolean; todoSyncWarning?: string } {
 	const paths = resolveRepoPaths(cwd);
 	if (!paths) throw new Error(`目录不是有效的 Git 工作树: ${cwd}`);
-	let out: { request: MergeRequestRecord; devOmpPid: number | null; todoSyncWarning?: string };
+	let out: { request: MergeRequestRecord; devOmpPid: number | null; paused: boolean; todoSyncWarning?: string };
 	const db = openDb(paths.dbPath, false);
 	try {
 		const meta = getMeta(db);
@@ -5106,12 +5331,13 @@ function commitVerdict(
 					policy.effective_judge_thresholds.tests_pct !== judge.thresholds.tests_pct ||
 					policy.effective_judge_thresholds.sensitive_pct !== judge.thresholds.sensitive_pct;
 				if (
-					policy.paused ||
-					policy.updated_at !== judge.policyTime ||
-					policy.config_version !== judge.configVersion ||
 					policy.judge_model !== judge.model ||
 					policy.judge_policy !== judge.policy ||
 					thresholdsChanged ||
+					(policy.judge_policy === "tiered" && !policy.verify_cmd.trim()) ||
+					(judge.policy === "tiered" && policy.verify_cmd.trim() !== judge.verifyCmd) ||
+					JSON.stringify(policy.blocked_globs) !== judge.blockedGlobsKey ||
+					JSON.stringify(policy.sensitive_rules) !== judge.sensitiveRulesKey ||
 					policy.target_branch !== original.target_branch ||
 					!mainStillMatches
 				) {
@@ -5184,7 +5410,7 @@ function commitVerdict(
 					safetyLockSha = String(row.head_sha);
 				} else if (winCat === "DECISION_REQUIRED") {
 					nextSt = "BLOCKED_HUMAN";
-					blockedReason = "USER_DECISION";
+					blockedReason = opts?.blockedReason ?? "USER_DECISION";
 				} else if (policy.round_policy === "categorized" && chain) {
 					const b = buildBudgetSnapshot(chain, policy, round, maxRounds);
 					const totalR = Number(chain.total_formal_rounds ?? 0) + 1;
@@ -5341,6 +5567,8 @@ function commitVerdict(
 
 			let devPid: number | null = null;
 			if (nextSt === "CHANGES_REQUESTED") {
+				setPeerStandby(db, row.source_branch, false);
+				clearMemberWakeDedup(db, { branch: row.source_branch, todoTaskId: row.todo_task_id }, "changes_requested");
 				enqueueWake(
 					db,
 					"dev",
@@ -5354,6 +5582,7 @@ function commitVerdict(
 			return {
 				request: mapRequestRow(db.query("SELECT * FROM merge_requests WHERE id = ?").get(requestId), policy.sensitive_rules),
 				devOmpPid: devPid,
+				paused: policy.paused,
 			};
 		});
 	} finally {
@@ -5364,7 +5593,7 @@ function commitVerdict(
 	return out;
 }
 
-export function executeLocalMerge(cwd: string, requestId: number, ownerPid = process.pid): {
+export function executeLocalMerge(cwd: string, requestId: number, ownerPid = process.pid, force = false): {
 	ok: boolean;
 	verifyCmd: string;
 	request: MergeRequestRecord;
@@ -5387,6 +5616,11 @@ export function executeLocalMerge(cwd: string, requestId: number, ownerPid = pro
 			if (dirty) {
 				throw new Error(`主工作树 ${paths.toplevel} 存在未提交修改，拒绝自动合入以保护现场。`);
 			}
+			if (meta.paused && !force) {
+				throw new Error(
+					`合入队列当前已暂停${meta.pause_reason ? `（原因：${meta.pause_reason}）` : ""}，单据 #${requestId} 已保留 APPROVED（审校通过待合入）状态；请待队列恢复后自动续办合入，或由用户显式指定 force=true 执行单次合入。`,
+				);
+			}
 			row = db.query("SELECT * FROM merge_requests WHERE id = ?").get(requestId);
 			if (!row) throw new Error(`未找到单据 #${requestId}`);
 			if (row.status !== "APPROVED") {
@@ -5398,6 +5632,11 @@ export function executeLocalMerge(cwd: string, requestId: number, ownerPid = pro
 			withImmediateTx(db, () => {
 				meta = getMeta(db);
 				if (meta.target_branch !== branch) throw new Error("目标分支已变化，请重新核对。");
+				if (meta.paused && !force) {
+					throw new Error(
+						`合入队列当前已暂停${meta.pause_reason ? `（原因：${meta.pause_reason}）` : ""}，单据 #${requestId} 已保留 APPROVED（审校通过待合入）状态；请待队列恢复后自动续办合入，或由用户显式指定 force=true 执行单次合入。`,
+					);
+				}
 				if (db.query(BUSY_SQL).get()) throw new Error("已有单据正在审校、合入或验证。");
 				if (meta.judge_policy === "tiered" && !meta.verify_cmd.trim()) throw new Error("分级审批必须配置合入验证命令。");
 				assertBoardUntouched(files, meta.todo_file);
@@ -5962,6 +6201,7 @@ export function humanGateOverride(
 					requestId,
 				);
 				syncTodoTaskOnMrChange(db, requestId, newSt, round, finalNote);
+				expireCollabForScope(db, { todoTaskId: row.todo_task_id, branch: row.source_branch }, "单据已人工驳回");
 				logEvent(db, requestId, "human", "reject", oldSt, newSt, cleanNote || "人工驳回");
 				enqueueWake(db, "dev", row.source_branch, requestId, "human_rejected", `[合入队列] 单据 #${requestId} 已被人工驳回：${cleanNote || "请核查"}`);
 			} else {
@@ -5978,7 +6218,10 @@ export function humanGateOverride(
 				}
 				if (oldSt === "BLOCKED_HUMAN") {
 					const br = String(row.blocked_reason ?? "");
-					if (br === "ROUND_LIMIT" || round >= maxRounds) {
+					if (br === "SAFETY_RISK" || (row.safety_locked_sha && String(row.safety_locked_sha) === String(row.head_sha))) {
+						throw new Error("该提交存在安全风险锁定，严禁原 SHA 重新入队复审；请使用「人工授权退回修复」(safety_return) 退回开发提交新 Commit。");
+					}
+					if (br === "ROUND_LIMIT" || (meta.round_policy !== "categorized" && round > maxRounds)) {
 						throw new Error("当前提交已耗尽返工额度；若需开发修改请使用「追加额度并退回开发」(recoverBlockedRequest)，若确认重审旧提交请人工放行。");
 					}
 				}
@@ -6054,6 +6297,8 @@ export function recoverBlockedRequest(
 				if (openF.length) msg += "\n未闭合阻断项：" + openF.slice(0, 10).map(f => `${f.id}:${f.description}`).join("；");
 				db.query("UPDATE merge_requests SET status='CHANGES_REQUESTED', blocked_reason='', max_rounds=?, human_override=0, claimed_by_pid=NULL, safety_locked_sha=?, updated_at=? WHERE id=?").run(newMax, String(row.head_sha), ts, requestId);
 				db.query("UPDATE collab_requests SET status='RESOLVED', reply_text='人工已确认追加额度并退回开发', replied_by='human', resolved_at=?, updated_at=? WHERE req_type='recovery_proposal' AND request_id=? AND status IN ('OPEN','REPLIED')").run(ts, ts, requestId);
+				setPeerStandby(db, branch, false);
+				clearMemberWakeDedup(db, { branch, todoTaskId: row.todo_task_id }, "extend_rework");
 				syncTodoTaskOnMrChange(db, requestId, "CHANGES_REQUESTED", Number(row.round ?? 1), note || msg);
 				logEvent(db, requestId, "human", "extend_rework", oldSt, "CHANGES_REQUESTED", JSON.stringify({ extra_rounds: extraRounds, head_sha: row.head_sha, open_findings: openF.length, note }));
 				enqueueWake(db, "dev", branch, requestId, "changes_requested", msg);
@@ -6068,6 +6313,8 @@ export function recoverBlockedRequest(
 					db.query("UPDATE task_chains SET status='ACTIVE', blocked_reason='', extra_dev_rounds_granted=extra_dev_rounds_granted+?, safety_blocked_shas_json=?, updated_at=? WHERE chain_id=?").run(addDev, JSON.stringify([...safetyShas].sort()), ts, chainId);
 				}
 				db.query("UPDATE merge_requests SET status='CHANGES_REQUESTED', blocked_reason='', max_rounds=?, human_override=0, safety_locked_sha=?, claimed_by_pid=NULL, review_feedback=?, updated_at=? WHERE id=?").run(newMax, String(row.head_sha), `[人工安全授权退回修复] ${note}`, ts, requestId);
+				setPeerStandby(db, branch, false);
+				clearMemberWakeDedup(db, { branch, todoTaskId: row.todo_task_id }, "safety_return");
 				syncTodoTaskOnMrChange(db, requestId, "CHANGES_REQUESTED", Number(row.round ?? 1), `[安全授权退回] ${note}`);
 				logEvent(db, requestId, "human", "safety_return", oldSt, "CHANGES_REQUESTED", JSON.stringify({ locked_sha: row.head_sha, note }));
 				enqueueWake(db, "dev", branch, requestId, "changes_requested", `[人工安全授权退回修复 #${requestId}] 原提交 ${String(row.head_sha).slice(0, 7)} 严禁直接放行，请修复后提交新 Commit：\n${note}`);
@@ -6178,6 +6425,8 @@ export function submitCollabRequest(cwd: string, opts: { reqType: CollabReqType;
 				cid = Number(ins.lastInsertRowid);
 			}
 			if (!reqHuman) {
+				setPeerStandby(db, branch, false);
+				clearMemberWakeDedup(db, { branch, todoTaskId: todoId, kinds: ["member_idle", "member_wait"] }, "collab_submitted");
 				enqueueWakeDedup(db, {
 					dedupKey: `collab:${cid}:v${ver}`,
 					category: "collab",
@@ -6195,7 +6444,13 @@ export function submitCollabRequest(cwd: string, opts: { reqType: CollabReqType;
 	} finally { db.close(); }
 }
 
-export function manageCollabRequest(cwd: string, collabId: number, action: "reply" | "resolve" | "close" | "escalate_human", replyText = "") {
+export function manageCollabRequest(
+	cwd: string,
+	collabId: number,
+	action: "reply" | "resolve" | "close" | "escalate_human" | "standby" | "resume_standby",
+	replyText = "",
+	opts?: { standby?: boolean; branch?: string },
+) {
 	const paths = resolveRepoPaths(cwd);
 	if (!paths || !fs.existsSync(paths.dbPath)) throw new Error("合入队列尚未初始化。");
 	const db = openDb(paths.dbPath, false);
@@ -6203,17 +6458,51 @@ export function manageCollabRequest(cwd: string, collabId: number, action: "repl
 		return withImmediateTx(db, () => {
 			const meta = getMeta(db);
 			assertMainBranch(paths.toplevel, meta, "处理协作请求");
-			const row = db.query("SELECT * FROM collab_requests WHERE id=?").get(collabId) as any;
-			if (!row) throw new Error(`未找到协作请求 #${collabId}`);
 			const ts = Date.now();
 			const cleanReply = sanitizeUntrustedText(replyText, 1000);
+			if (action === "standby" || action === "resume_standby") {
+				let targetBranch = (opts?.branch ?? "").trim();
+				let row: any = null;
+				if (collabId > 0) {
+					row = db.query("SELECT * FROM collab_requests WHERE id=?").get(collabId) as any;
+					if (!row) throw new Error(`未找到协作请求 #${collabId}`);
+					if (!targetBranch) targetBranch = String(row.branch ?? "");
+				}
+				if (!targetBranch || targetBranch === meta.target_branch) {
+					throw new Error(`${action} 需要提供有效的开发分支 branch 或关联协作请求编号 collab_id。`);
+				}
+				const changed = setPeerStandby(db, targetBranch, action === "standby", cleanReply || "主控要求原席待命");
+				if (row && cleanReply && action === "standby") {
+					db.query("UPDATE collab_requests SET reply_text=?, replied_by='main', updated_at=? WHERE id=?").run(cleanReply, ts, collabId);
+				}
+				const peerRow = db.query("SELECT branch, standby_state, standby_reason, standby_updated_at FROM peers WHERE branch=? LIMIT 1").get(targetBranch);
+				return {
+					ok: true,
+					branch: targetBranch,
+					updated: changed > 0,
+					standby_state: action === "standby" ? "WAITING_MAIN" : "",
+					peer: peerRow ?? null,
+					...(row ? (() => { const { payload_json, requires_human, ...rest } = row; return { request: { ...rest, payload: safeJsonParse(payload_json, {}), requires_human: Boolean(requires_human) } }; })() : {}),
+				};
+			}
+			const row = db.query("SELECT * FROM collab_requests WHERE id=?").get(collabId) as any;
+			if (!row) throw new Error(`未找到协作请求 #${collabId}`);
 			if (action === "escalate_human") {
 				db.query("UPDATE collab_requests SET requires_human=1, reply_text=CASE WHEN ?!='' THEN ? ELSE reply_text END, updated_at=? WHERE id=?").run(cleanReply, cleanReply, ts, collabId);
-				db.query("UPDATE wake_dedup SET status='HUMAN_GATED', suppress_reason='escalated_human', updated_at=? WHERE dedup_key LIKE ?").run(ts, `collab:${collabId}:%`);
+				db.query("UPDATE wake_dedup SET status='HUMAN_GATED', delivery_token=NULL, suppress_reason='escalated_human', updated_at=? WHERE dedup_key LIKE ?").run(ts, `collab:${collabId}:%`);
+				clearMemberWakeDedup(db, { branch: row.branch, todoTaskId: row.todo_task_id, kinds: ["member_idle", "member_wait"] }, "escalated_human");
 			} else {
 				const newSt = action === "reply" ? "REPLIED" : action === "resolve" ? "RESOLVED" : "CLOSED";
 				db.query("UPDATE collab_requests SET status=?, reply_text=CASE WHEN ?!='' THEN ? ELSE reply_text END, replied_by='main', updated_at=?, resolved_at=CASE WHEN ?!='REPLIED' THEN ? ELSE resolved_at END WHERE id=?").run(newSt, cleanReply, cleanReply, ts, newSt, ts, collabId);
 				markDedupHandled(db, `collab:${collabId}:%`, action);
+				clearMemberWakeDedup(db, { branch: row.branch, todoTaskId: row.todo_task_id, kinds: ["member_idle", "member_wait"] }, action);
+				if (action === "reply" || action === "resolve") {
+					if (opts?.standby) {
+						setPeerStandby(db, row.branch, true, cleanReply || "主控回复并要求原席待命");
+					} else {
+						setPeerStandby(db, row.branch, false);
+					}
+				}
 				if ((action === "reply" || action === "resolve") && !meta.paused && row.branch !== meta.target_branch) {
 					enqueueWake(db, "dev", row.branch, row.request_id, "collab_reply", `[主控协作回复 #${collabId} · ${row.req_type}] ${cleanReply || "已确认处理，请继续当前任务。"}`);
 				}
@@ -6273,7 +6562,7 @@ export function requestResourceLease(cwd: string, kind: "build" | "regression", 
 			const lid = Number(ins.lastInsertRowid);
 			const check = canGrantResource(db, meta, kind);
 			if (check.ok) {
-				enqueueWakeDedup(db, { dedupKey: `res_req:${lid}`, category: "resource", targetRole: "main", summary: `${branch} 申请 ${kind} 资源 (#${lid})`, payload: { lease_id: lid }, forcePending: true });
+				enqueueWakeDedup(db, { dedupKey: `res_lease:${lid}`, category: "resource", targetRole: "main", summary: `${branch} 申请 ${kind} 资源 (#${lid})`, payload: { lease_id: lid }, forcePending: true });
 			}
 			const lease = db.query("SELECT * FROM resource_leases WHERE id=?").get(lid);
 			return { ok: true, queued: !check.ok, reason: check.reason, lease };
@@ -6312,8 +6601,9 @@ export function manageResourceLease(
 				const check = canGrantResource(db, meta, row.resource_kind as ResourceKind);
 				if (!check.ok) throw new Error(check.reason);
 				db.query("UPDATE resource_leases SET status='GRANTED', granted_at=?, updated_at=? WHERE id=?").run(ts, ts, targetLeaseId);
-				markDedupHandled(db, `res_req:${targetLeaseId}`, "granted");
-				db.query("UPDATE wake_dedup SET status='HANDLED', suppress_reason='granted', handled_at=?, updated_at=? WHERE dedup_key LIKE ?").run(ts, ts, `res_freed:%:waiter:${targetLeaseId}`);
+				clearLeaseWakeDedup(db, targetLeaseId, "granted");
+				setPeerStandby(db, row.branch, false);
+				clearMemberWakeDedup(db, { branch: row.branch, kinds: ["member_idle", "member_wait"] }, "resource_granted");
 				if (!meta.paused && row.branch !== meta.target_branch) {
 					enqueueWake(db, "dev", row.branch, row.request_id, "resource_granted", `[资源授权已发放 #${targetLeaseId}] 允许执行 ${row.resource_kind}。完成后请归还资源。`);
 				}
@@ -6321,8 +6611,7 @@ export function manageResourceLease(
 				if (action === "force_release") assertMainBranch(paths.toplevel, meta, "强制释放资源");
 				else if (branch !== meta.target_branch && row.worktree_key !== wk) throw new Error("只能释放本工作树持有的资源租约。");
 				db.query("UPDATE resource_leases SET status='RELEASED', released_at=?, updated_at=? WHERE id=?").run(ts, ts, targetLeaseId);
-				markDedupHandled(db, `res_req:${targetLeaseId}`, "released");
-				markDedupHandled(db, `res_verify:${targetLeaseId}`, "released");
+				clearLeaseWakeDedup(db, targetLeaseId, "released");
 				notifyWaitersAfterRelease(db, meta, targetLeaseId);
 			}
 			return { ok: true, lease: db.query("SELECT * FROM resource_leases WHERE id=?").get(targetLeaseId) };
@@ -6449,6 +6738,8 @@ export function issueReworkOrder(
 
 			let devPid: number | null = null;
 			if (nextSt === "CHANGES_REQUESTED") {
+				setPeerStandby(db, targetBr, false);
+				clearMemberWakeDedup(db, { branch: targetBr }, "issue_rework");
 				enqueueWake(
 					db,
 					"dev",

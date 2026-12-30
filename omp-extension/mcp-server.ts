@@ -236,6 +236,7 @@ export const MCP_TOOLS: ReadonlyArray<McpToolDef> = [
 			properties: {
 				cwd: CWD_PROP,
 				request_id: { type: "integer", minimum: 1, description: "合入单据编号" },
+				force: { type: "boolean", description: "即使队列处于暂停状态也强制执行单次本地合入（仅在用户明确要求时设为 true）" },
 			},
 			required: ["request_id"],
 			additionalProperties: false,
@@ -391,21 +392,23 @@ export const MCP_TOOLS: ReadonlyArray<McpToolDef> = [
 	{
 		name: "merge_collab",
 		description:
-			"团队成员与主控的结构化协作请求通道（不要求工作树干净或提交代码）：list 只读（未初始化零写库）；开发分支 submit；主分支 reply/resolve/close/escalate_human/defer_dispatch/propose_recovery（恢复提案只登记待人工确认，不自动解除人工锁）。",
+			"团队成员与主控的结构化协作请求通道（不要求工作树干净或提交代码）：list 只读（未初始化零写库）；开发分支 submit；主分支 reply/resolve/close/escalate_human/standby/resume_standby/defer_dispatch/propose_recovery（恢复提案只登记待人工确认，不自动解除人工锁）。",
 		inputSchema: {
 			type: "object",
 			properties: {
 				cwd: CWD_PROP,
 				action: {
 					type: "string",
-					enum: ["list", "submit", "reply", "resolve", "close", "escalate_human", "defer_dispatch", "propose_recovery"],
+					enum: ["list", "submit", "reply", "resolve", "close", "escalate_human", "standby", "resume_standby", "defer_dispatch", "propose_recovery"],
 					description: "默认 list",
 				},
 				req_type: { type: "string", enum: COLLAB_REQ_TYPES.filter(t => t !== "recovery_proposal"), description: "submit 必填：协作请求类型" },
 				title: { type: "string", description: "submit 可选：简短标题" },
 				message: { type: "string", description: "submit/propose_recovery 可选：请求说明" },
 				payload: { type: "object", description: "submit 可选：附加结构化数据" },
-				collab_id: { type: "integer", minimum: 1, description: "reply/resolve/close/escalate_human 必填：协作请求编号" },
+				collab_id: { type: "integer", minimum: 1, description: "reply/resolve/close/escalate_human 必填；standby/resume_standby 可选" },
+				branch: { type: "string", description: "standby/resume_standby 目标开发分支名" },
+				standby: { type: "boolean", description: "reply/resolve 可选：设为 true 时同步将该分支置为 WAITING_MAIN 原席待命" },
 				reply: { type: "string", description: "reply/resolve/close/escalate_human 可选：主控回复内容" },
 				reason: { type: "string", description: "defer_dispatch/propose_recovery 可选：原因说明" },
 				request_id: { type: "integer", minimum: 1, description: "propose_recovery 必填：待恢复单据编号" },
@@ -537,7 +540,8 @@ function buildPromptText(name: string, args: Record<string, string>): { descript
 				text:
 					`请在主集成分支调用 \`merge_claim_next\`${force ? "（传入 force: true）" : ""} 认领下一条单据。` +
 					"若状态为 REVIEWING，按返回的 diff_cmd 完整审查代码变更后调用 `merge_review_verdict`；" +
-					"若返回 APPROVED，调用 `merge_execute_local` 执行本地合入、按 verify_cmd 运行门禁构建，再调用 `merge_finalize_verify` 归档结果。严禁 git push，遇人工阻断立即停止。",
+					"若返回 APPROVED，调用 `merge_execute_local`" +
+					`${force ? "（传入 force: true）" : ""} 执行本地合入、按 verify_cmd 运行门禁构建，再调用 \`merge_finalize_verify\` 归档结果。严禁 git push，遇人工阻断立即停止。`,
 			};
 		}
 		case "merge-config": {

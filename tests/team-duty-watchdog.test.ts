@@ -9,6 +9,7 @@ import {
 	deferTodoDispatch,
 	executeLocalMerge,
 	finalizeVerification,
+	finishDelivery,
 	getQueueSummary,
 	getResourceStatus,
 	initQueue,
@@ -399,6 +400,146 @@ test("observability pending_collab_count and open_collabs match OPEN lifecycle i
 		const s3 = getQueueSummary(env.mainDir, true);
 		expect(s3.observability?.pending_collab_count).toBe(0);
 		expect(s3.observability?.open_collabs).toHaveLength(0);
+	} finally {
+		rmSync(env.tmp, { recursive: true, force: true });
+	}
+});
+
+test("Wake dedup hardening: WAITING_MAIN standby, no repeat wake without state change, T15 stale archive cleanup, single res_lease event", () => {
+	const env = setupRepoWithBranches(["feat/standby", "feat/t15", "feat/res-a", "feat/res-b", "feat/res-c"]);
+	try {
+		const past = Date.now() - 120_000;
+		const dbPath = resolveRepoPaths(env.mainDir)!.dbPath;
+		const dbExec = (fn: (db: ReturnType<typeof openDb>) => void) => {
+			const db = openDb(dbPath, false);
+			try { fn(db); } finally { db.close(); }
+		};
+
+		// 1. WAITING_MAIN standby: reply with standby=true -> dev acks and turns idle (turn_seq++) -> NO member_idle wake!
+		const standbyTask = todoAdd(env.mainDir, "Standby task", "", "feat/standby", true);
+		const cStandby = submitCollabRequest(env.devDirs["feat/standby"]!, { reqType: "blocked", title: "waiting plugin fix" });
+		manageCollabRequest(env.mainDir, cStandby.request.id, "reply", "保留现场原席待命", { standby: true });
+		expect(getQueueSummary(env.mainDir, true).peers.find((p: any) => p.branch === "feat/standby")?.standby_state).toBe("WAITING_MAIN");
+		dbExec(db => { db.query("UPDATE wake_signals SET consumed_at=? WHERE target_role='dev'").run(Date.now()); });
+		setPeerState(env.mainDir, "feat/standby", { state: "idle", stateChangedAt: past, lastTurnAt: past, turnSeq: 9, summary: "已按指令原席待命" });
+		expect(pollWakeAndPendingWork(env.mainDir, env.mainSid).shouldWake).toBe(false);
+
+		// Calling resume_standby re-enables watchdog detection
+		manageCollabRequest(env.mainDir, 0, "resume_standby", "恢复推进", { branch: "feat/standby" });
+		const wAfterResume = pollWakeAndPendingWork(env.mainDir, env.mainSid);
+		expect(wAfterResume.shouldWake).toBe(true);
+		expect(wAfterResume.kind).toBe("team_coord");
+		expect(wAfterResume.prompt).toContain(`T${standbyTask.task.id}`);
+
+		// 2. No repeat wake without state change: even if next_eligible_at is far in the past, SUPPRESSED stays quiet
+		dbExec(db => {
+			db.query("UPDATE wake_dedup SET next_eligible_at=? WHERE dedup_key LIKE 'member_idle:%'").run(Date.now() - 600_000);
+		});
+		expect(pollWakeAndPendingWork(env.mainDir, env.mainSid).shouldWake).toBe(false);
+		dbExec(db => {
+			const row = db.query("SELECT status, suppress_reason FROM wake_dedup WHERE dedup_key LIKE 'member_idle:%' LIMIT 1").get() as any;
+			expect(row.status).toBe("SUPPRESSED");
+			expect(row.suppress_reason).toBe("awaiting_state_change");
+		});
+
+		// Replying without standby:true automatically clears WAITING_MAIN
+		manageCollabRequest(env.mainDir, cStandby.request.id, "reply", "保留待命", { standby: true });
+		expect(getQueueSummary(env.mainDir, true).peers.find((p: any) => p.branch === "feat/standby")?.standby_state).toBe("WAITING_MAIN");
+		manageCollabRequest(env.mainDir, cStandby.request.id, "reply", "继续推进提单");
+		expect(getQueueSummary(env.mainDir, true).peers.find((p: any) => p.branch === "feat/standby")?.standby_state).toBe("");
+
+		// 2b. Delivery acceptance moves watchdog/resource to SUPPRESSED; failure rolls back to PENDING
+		manageCollabRequest(env.mainDir, 0, "standby", "test cleanup", { branch: "feat/standby" });
+		dbExec(db => {
+			db.query("DELETE FROM wake_dedup").run();
+			db.query("INSERT INTO wake_dedup(dedup_key, category, target_role, status, delivery_token, attempts, next_eligible_at, summary, payload_json, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)")
+				.run("member_offline:test:T99:1", "watchdog", "main", "DELIVERING", "tok-ok", 1, past, "offline", "{}", past, past);
+			db.query("INSERT INTO wake_dedup(dedup_key, category, target_role, status, delivery_token, attempts, next_eligible_at, summary, payload_json, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)")
+				.run("member_offline:test:T98:1", "watchdog", "main", "DELIVERING", "tok-fail", 1, past, "offline", "{}", past, past);
+			db.query("INSERT OR REPLACE INTO team_runtime(worktree_key, session_id, pid, pane, token, expires) VALUES(?,?,?,?,?,?)")
+				.run(env.mainDir.replace(/\\/g, "/").toLowerCase(), env.mainSid, process.pid, 1, "tok-ok", Date.now() + 60_000);
+		});
+		finishDelivery(env.mainDir, env.mainSid, { pid: process.pid, pane: 1, token: "tok-ok" }, [], true);
+		dbExec(db => {
+			const rOk = db.query("SELECT status, suppress_reason FROM wake_dedup WHERE dedup_key='member_offline:test:T99:1'").get() as any;
+			expect(rOk.status).toBe("SUPPRESSED");
+			expect(rOk.suppress_reason).toBe("awaiting_state_change");
+			db.query("INSERT OR REPLACE INTO team_runtime(worktree_key, session_id, pid, pane, token, expires) VALUES(?,?,?,?,?,?)")
+				.run(env.mainDir.replace(/\\/g, "/").toLowerCase(), env.mainSid, process.pid, 1, "tok-fail", Date.now() + 60_000);
+		});
+		finishDelivery(env.mainDir, env.mainSid, { pid: process.pid, pane: 1, token: "tok-fail" }, [], false);
+		dbExec(db => {
+			const rFail = db.query("SELECT status FROM wake_dedup WHERE dedup_key='member_offline:test:T98:1'").get() as any;
+			expect(rFail.status).toBe("PENDING");
+			db.query("DELETE FROM wake_dedup").run();
+		});
+
+		// 3. Stale member_offline for merged T15 clears on poll reconcile AND on merge archive
+		const t15 = todoAdd(env.mainDir, "T15 legacy offline", "", "feat/t15", true);
+		const t15Key = env.devDirs["feat/t15"]!.replace(/\\/g, "/").toLowerCase();
+		dbExec(db => {
+			db.query("INSERT INTO wake_dedup(dedup_key, category, target_role, status, attempts, next_eligible_at, summary, payload_json, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)")
+				.run(`member_offline:${t15Key}:T${t15.task.id}:12345`, "watchdog", "main", "PENDING", 0, past, "T15 offline", "{}", past, past);
+		});
+		// Online recovery clears member_offline immediately
+		setPeerState(env.mainDir, "feat/t15", { state: "idle", pid: process.pid, stateChangedAt: Date.now() });
+		expect(pollWakeAndPendingWork(env.mainDir, env.mainSid).shouldWake).toBe(false);
+		dbExec(db => {
+			const r = db.query("SELECT status, suppress_reason FROM wake_dedup WHERE dedup_key=?").get(`member_offline:${t15Key}:T${t15.task.id}:12345`) as any;
+			expect(r.status).toBe("HANDLED");
+			expect(r.suppress_reason).toBe("member_recovered");
+			// Re-inject stale offline row, then merge T15 -> must expire to HANDLED
+			db.query("UPDATE wake_dedup SET status='PENDING', suppress_reason='' WHERE dedup_key=?").run(`member_offline:${t15Key}:T${t15.task.id}:12345`);
+		});
+		writeFileSync(path.join(env.devDirs["feat/t15"]!, "t15.ts"), "export const t15 = 1;\n");
+		git(env.devDirs["feat/t15"]!, "add", "t15.ts");
+		git(env.devDirs["feat/t15"]!, "commit", "-qm", "t15 commit");
+		const sub = submitMergeRequest(env.devDirs["feat/t15"]!, "t15", "ok");
+		claimNextRequest(env.mainDir);
+		recordVerdict(env.mainDir, sub.request.id, "approved", "ok");
+		executeLocalMerge(env.mainDir, sub.request.id);
+		finalizeVerification(env.mainDir, sub.request.id, true, "ok");
+		dbExec(db => {
+			const r = db.query("SELECT status FROM wake_dedup WHERE dedup_key=?").get(`member_offline:${t15Key}:T${t15.task.id}:12345`) as any;
+			expect(r.status).toBe("HANDLED");
+			db.query("DELETE FROM wake_dedup").run();
+		});
+
+		// 4. Single canonical res_lease:<id> event per lease (and legacy res_req/res_ready dedup!)
+		const l1 = requestResourceLease(env.devDirs["feat/res-a"]!, "build", "build A", process.pid);
+		// Inject legacy duplicate split keys mimicking the live #3 bug
+		dbExec(db => {
+			db.query("INSERT INTO wake_dedup(dedup_key, category, target_role, status, attempts, next_eligible_at, summary, payload_json, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)")
+				.run(`res_req:${l1.lease.id}`, "resource", "main", "PENDING", 0, past, "legacy req", JSON.stringify({ lease_id: l1.lease.id }), past, past);
+			db.query("INSERT INTO wake_dedup(dedup_key, category, target_role, status, attempts, next_eligible_at, summary, payload_json, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)")
+				.run(`res_ready:${l1.lease.id}:b0:r0`, "resource", "main", "PENDING", 0, past, "legacy ready", JSON.stringify({ lease_id: l1.lease.id }), past, past);
+		});
+		const wRes = pollWakeAndPendingWork(env.mainDir, env.mainSid);
+		expect(wRes.shouldWake).toBe(true);
+		expect(wRes.kind).toBe("team_coord");
+		// Prompt mentions lease #id ONLY ONCE (deduplicated!)
+		const occurrences = (wRes.prompt || "").split(`#${l1.lease.id}`).length - 1;
+		expect(occurrences).toBe(1);
+		// No second wake without slot change
+		expect(pollWakeAndPendingWork(env.mainDir, env.mainSid).shouldWake).toBe(false);
+
+		// Granting l1 clears all keys for l1
+		manageResourceLease(env.mainDir, l1.lease.id, "grant");
+		dbExec(db => {
+			const remaining = db.query("SELECT COUNT(*) AS cnt FROM wake_dedup WHERE dedup_key LIKE ? AND status != 'HANDLED'").get(`%${l1.lease.id}%`) as { cnt: number };
+			expect(remaining.cnt).toBe(0);
+		});
+
+		// Fill second slot, queue third -> quiet while full, single res_lease wake when released
+		const l2 = requestResourceLease(env.devDirs["feat/res-b"]!, "build", "build B", process.pid);
+		manageResourceLease(env.mainDir, l2.lease.id, "grant");
+		const l3 = requestResourceLease(env.devDirs["feat/res-c"]!, "build", "build C queued", process.pid);
+		expect(l3.queued).toBe(true);
+		expect(pollWakeAndPendingWork(env.mainDir, env.mainSid).shouldWake).toBe(false);
+		manageResourceLease(env.mainDir, l1.lease.id, "release");
+		const wFreed = pollWakeAndPendingWork(env.mainDir, env.mainSid);
+		expect(wFreed.shouldWake).toBe(true);
+		expect((wFreed.prompt || "").split(`#${l3.lease.id}`).length - 1).toBe(1);
 	} finally {
 		rmSync(env.tmp, { recursive: true, force: true });
 	}

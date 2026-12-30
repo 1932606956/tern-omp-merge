@@ -6,6 +6,7 @@ import * as path from "node:path";
 import ompMergeQueueExtension from "../omp-extension/index";
 import { launchMember } from "../omp-extension/members";
 import {
+	executeLocalMerge,
 	getQueueSummary,
 	initQueue,
 	joinSession,
@@ -537,10 +538,21 @@ describe("OMP extension commands and tools contracts", () => {
 		await claim();
 		const paused = await reviewWithJudge(mainDir, id, "approved", "reviewed", async () => {
 			setPausedState(mainDir, true);
+			updateQueueConfig(mainDir, { todo_auto_dispatch: false });
 			return { approved: true, reason: "ok" };
 		});
-		expect(paused.request.status).toBe("BLOCKED_HUMAN");
+		expect(paused.request.status).toBe("APPROVED");
+		expect(paused.paused).toBe(true);
+		expect(() => executeLocalMerge(mainDir, id)).toThrow("已暂停");
+		expect(getQueueSummary(mainDir).requests[0]!.status).toBe("APPROVED");
 		setPausedState(mainDir, false);
+		await h.commands.get("merge-requeue")!.handler(String(id), main.ctx);
+		await claim();
+		const drifted = await reviewWithJudge(mainDir, id, "approved", "reviewed", async () => {
+			updateQueueConfig(mainDir, { judge_review_pct: 95 });
+			return { approved: true, reason: "ok" };
+		});
+		expect(drifted.request.status).toBe("BLOCKED_HUMAN");
 		await h.commands.get("merge-requeue")!.handler(String(id), main.ctx);
 		await claim();
 		await expect(reviewWithJudge(mainDir, id, "approved", "reviewed", async () => {
@@ -548,6 +560,71 @@ describe("OMP extension commands and tools contracts", () => {
 			return { approved: true, reason: "ok" };
 		})).rejects.toThrow("REJECTED");
 		expect(getQueueSummary(mainDir).requests[0]!.status).toBe("REJECTED");
+	});
+
+	test("paused merge guard, force merge, categorized round>max_rounds, and requeue gating", async () => {
+		const h = createHarness();
+		const main = h.makeCtx(mainDir);
+		updateQueueConfig(mainDir, {
+			judge_model: "google/test",
+			judge_policy: "tiered",
+			verify_cmd: "bun --version",
+			round_policy: "categorized",
+			max_rounds: 3,
+			max_dev_reviews: 5,
+			max_total_rounds: 8,
+		});
+		commitFile(devADir, "cat.ts", "export const v = 1;", "cat change");
+		const id = submitMergeRequest(devADir, "cat summary", "tests ok").request.id;
+		const paths = resolveRepoPaths(mainDir)!;
+		const dbSet = openDb(paths.dbPath, false);
+		try {
+			// Simulate round=4 > legacy max_rounds=3 while still within categorized max_dev_reviews=5
+			dbSet.query("UPDATE merge_requests SET round = 4 WHERE id = ?").run(id);
+		} finally {
+			dbSet.close();
+		}
+		await h.tools.get("merge_claim_next")!.execute("c", {}, undefined, undefined, main.ctx);
+		setPausedState(mainDir, true, "manual pause");
+		const res = await reviewWithJudge(mainDir, id, "approved", "clean review", async () => ({
+			approved: true,
+			reason: "score ok",
+		}));
+		expect(res.request.status).toBe("APPROVED");
+		expect(res.paused).toBe(true);
+		expect(() => executeLocalMerge(mainDir, id)).toThrow("APPROVED");
+		expect(executeLocalMerge(mainDir, id, process.pid, true).ok).toBe(true);
+		setPausedState(mainDir, false);
+
+		// USER_DECISION at R3/3 is requeueable by human; SAFETY_RISK and ROUND_LIMIT stay blocked
+		commitFile(devBDir, "rq.ts", "export const rq = 1;", "rq change");
+		const rqId = submitMergeRequest(devBDir, "rq summary", "tests ok").request.id;
+		const dbRq = openDb(paths.dbPath, false);
+		try {
+			dbRq.query("UPDATE merge_requests SET status='BLOCKED_HUMAN', blocked_reason='USER_DECISION', round=3, max_rounds=3 WHERE id=?").run(rqId);
+		} finally {
+			dbRq.close();
+		}
+		await h.commands.get("merge-requeue")!.handler(String(rqId), main.ctx);
+		expect(getQueueSummary(mainDir).requests.find(r => r.id === rqId)!.status).toBe("QUEUED");
+
+		const dbBlocks = openDb(paths.dbPath, false);
+		try {
+			dbBlocks.query("UPDATE merge_requests SET status='BLOCKED_HUMAN', blocked_reason='SAFETY_RISK', safety_locked_sha=head_sha WHERE id=?").run(rqId);
+		} finally {
+			dbBlocks.close();
+		}
+		await h.commands.get("merge-requeue")!.handler(String(rqId), main.ctx);
+		expect(getQueueSummary(mainDir).requests.find(r => r.id === rqId)!.status).toBe("BLOCKED_HUMAN");
+
+		const dbLimit = openDb(paths.dbPath, false);
+		try {
+			dbLimit.query("UPDATE merge_requests SET status='BLOCKED_HUMAN', blocked_reason='ROUND_LIMIT', safety_locked_sha='' WHERE id=?").run(rqId);
+		} finally {
+			dbLimit.close();
+		}
+		await h.commands.get("merge-requeue")!.handler(String(rqId), main.ctx);
+		expect(getQueueSummary(mainDir).requests.find(r => r.id === rqId)!.status).toBe("BLOCKED_HUMAN");
 	});
 
 	test("melted sensitive MR stays manual across new heads and both engines", async () => {
@@ -1751,10 +1828,15 @@ describe("OMP extension commands and tools contracts", () => {
 			await h.commands.get("merge-config")!.handler("judge_review_pct=70 judge_tests_pct=70 judge_sensitive_pct=70", main.ctx);
 			expect(getQueueSummary(mainDir).requests.find(r => r.id === mrSens.id)?.status).toBe("BLOCKED_HUMAN");
 
-			// 3) Threshold / config_version change DURING judge review rejects stale approval
+			// SAFETY_RISK MR cannot be requeued directly via merge-requeue
 			await h.commands.get("merge-requeue")!.handler(`${mrSens.id} retry`, main.ctx);
+			expect(getQueueSummary(mainDir).requests.find(r => r.id === mrSens.id)?.status).toBe("BLOCKED_HUMAN");
+
+			// 3) Threshold change DURING judge review rejects stale approval
+			commitFile(devADir, "drift.ts", "export const d = 1;\n", "drift change");
+			const mrDrift = submitMergeRequest(devADir, "drift update", "unit passed").request;
 			await h.tools.get("merge_claim_next")!.execute("c3", {}, undefined, undefined, main.ctx);
-			const drift = await reviewWithJudge(mainDir, mrSens.id, "approved", "rechecked", async () => {
+			const drift = await reviewWithJudge(mainDir, mrDrift.id, "approved", "rechecked", async () => {
 				updateQueueConfig(mainDir, { judge_review_pct: 95 });
 				return { approved: true, reason: "ok" };
 			});

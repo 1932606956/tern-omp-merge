@@ -695,6 +695,19 @@ local function is_safety_blocked_req(req: MergeRequestItem): boolean
 	return br == "SAFETY_RISK" or br == "USER_DECISION"
 end
 
+local function is_hard_safety_req(req: MergeRequestItem): boolean
+	return (req.blocked_reason or "") == "SAFETY_RISK"
+end
+
+local function is_round_exhausted_for_requeue(state: QueueBlockState, req: MergeRequestItem): boolean
+	local br = req.blocked_reason or ""
+	if br == "ROUND_LIMIT" then
+		return true
+	end
+	local rpol = if state.snap and state.snap.meta then state.snap.meta.round_policy else nil
+	return rpol ~= "categorized" and req.round > req.max_rounds
+end
+
 local function todo_status_tone(st: string): string
 	if st == "BLOCKED" then
 		return "error"
@@ -4368,7 +4381,7 @@ local function build_detail(state: QueueBlockState, snap: QueueSnapshot): Node?
 		}))
 	end
 	if req.status == "REJECTED" or req.status == "REVIEWING" or req.status == "CHANGES_REQUESTED"
-		or (req.status == "BLOCKED_HUMAN" and not is_safety_blocked_req(req) and req.blocked_reason ~= "ROUND_LIMIT" and req.round < req.max_rounds) then
+		or (req.status == "BLOCKED_HUMAN" and not is_hard_safety_req(req) and not is_round_exhausted_for_requeue(state, req)) then
 		table.insert(action_btns, ui.button(t("queue.btn_requeue"), {
 			keys = { "u" },
 			size = "sm",
@@ -5707,11 +5720,11 @@ local function trigger_requeue_req(state: QueueBlockState, cx: BlockCx): boolean
 		return true
 	end
 	if req.status == "BLOCKED_HUMAN" then
-		if is_safety_blocked_req(req) then
+		if is_hard_safety_req(req) then
 			cx:toast("warning", t("queue.toast_requeue_safety"))
 			return true
 		end
-		if req.blocked_reason == "ROUND_LIMIT" or req.round >= req.max_rounds then
+		if is_round_exhausted_for_requeue(state, req) then
 			cx:toast("warning", t("queue.toast_requeue_exhausted"))
 			return true
 		end

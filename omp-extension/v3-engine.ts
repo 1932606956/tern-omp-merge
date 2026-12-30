@@ -323,6 +323,10 @@ const PEER_NEW_COLS: Array<[string, string]> = [
 	["last_turn_at", "INTEGER NOT NULL DEFAULT 0"],
 	["turn_seq", "INTEGER NOT NULL DEFAULT 0"],
 	["last_summary", "TEXT NOT NULL DEFAULT ''"],
+	["standby_state", "TEXT NOT NULL DEFAULT ''"],
+	["standby_reason", "TEXT NOT NULL DEFAULT ''"],
+	["standby_head_sha", "TEXT NOT NULL DEFAULT ''"],
+	["standby_updated_at", "INTEGER NOT NULL DEFAULT 0"],
 ];
 
 export function sha256Text(text: string): string {
@@ -749,7 +753,8 @@ export function allowedRecoveryActions(req: { status: string; blocked_reason?: s
 	const status = req.status;
 	const reason = req.blocked_reason ?? "";
 	const safetyShas = new Set(safeJsonParse<string[]>(chain?.safety_blocked_shas_json, []));
-	const isSafety = reason === "SAFETY_RISK" || reason === "USER_DECISION" || (!!req.head_sha && safetyShas.has(req.head_sha));
+	const isHardSafety = reason === "SAFETY_RISK" || (!!req.head_sha && safetyShas.has(req.head_sha));
+	const isSafety = isHardSafety || reason === "USER_DECISION";
 	const actions: RecoveryActionDesc[] = [];
 	if (status === "BLOCKED_HUMAN") {
 		if (isSafety) {
@@ -760,6 +765,9 @@ export function allowedRecoveryActions(req: { status: string; blocked_reason?: s
 			if (reason === "EVIDENCE_LIMIT" || reason === "INFRASTRUCTURE_FAILURE") {
 				actions.push({ action: "supplement_evidence", label: "补充验证证据重审", allowed: true, requires_human: true, reason: "保留当前 SHA 扩容补验并重新入队" });
 			}
+		}
+		if (!isHardSafety && reason !== "ROUND_LIMIT") {
+			actions.push({ action: "requeue", label: "重新入队复审", allowed: true, requires_human: true, reason: "保留当前 SHA 重新入队执行主审与 Judge" });
 		}
 		actions.push({ action: "approve", label: "人工批准", allowed: true, requires_human: true, reason: "人工明确承担放行责任" });
 		actions.push({ action: "cancel_chain", label: "取消任务", allowed: true, requires_human: true, reason: "终止任务链并释放资源" });
@@ -812,6 +820,75 @@ export function checkPreReviewForSubmit(
 	return { preReviewId: Number(row.id), error: "" };
 }
 
+export function clearMemberWakeDedup(
+	db: Database,
+	scope: {
+		worktreeKey?: string;
+		branch?: string;
+		todoTaskId?: number | null;
+		kinds?: Array<"member_idle" | "member_wait" | "member_offline">;
+	},
+	reason = "cleared",
+): number {
+	const kinds = scope.kinds && scope.kinds.length > 0 ? scope.kinds : (["member_idle", "member_wait", "member_offline"] as const);
+	const wks = new Set<string>();
+	if (scope.worktreeKey) wks.add(scope.worktreeKey);
+	if (scope.branch) {
+		for (const r of db.query("SELECT worktree_key FROM peers WHERE branch = ?").all(scope.branch) as Array<{ worktree_key: string }>) {
+			if (r.worktree_key) wks.add(r.worktree_key);
+		}
+	}
+	const ts = Date.now();
+	let changes = 0;
+	const stmt = db.query(
+		"UPDATE wake_dedup SET status='HANDLED', delivery_token=NULL, suppress_reason=?, handled_at=?, updated_at=? WHERE dedup_key LIKE ? AND status != 'HANDLED'",
+	);
+	for (const wk of wks) {
+		for (const k of kinds) {
+			changes += stmt.run(reason, ts, ts, `${k}:${wk}:%`).changes;
+		}
+	}
+	if (scope.todoTaskId !== undefined && scope.todoTaskId !== null) {
+		for (const k of kinds) {
+			changes += stmt.run(reason, ts, ts, `${k}:%:T${scope.todoTaskId}:%`).changes;
+		}
+	}
+	return changes;
+}
+
+export function setPeerStandby(db: Database, branch: string, standby: boolean, reason = ""): number {
+	if (!branch) return 0;
+	const ts = Date.now();
+	if (standby) {
+		const clean = sanitizeUntrustedText(reason || "主控要求原席待命", 240);
+		const changed = db
+			.query("UPDATE peers SET standby_state='WAITING_MAIN', standby_reason=?, standby_head_sha=head_sha, standby_updated_at=? WHERE branch=?")
+			.run(clean, ts, branch).changes;
+		clearMemberWakeDedup(db, { branch, kinds: ["member_idle", "member_wait"] }, "waiting_main");
+		return changed;
+	}
+	return db
+		.query("UPDATE peers SET standby_state='', standby_reason='', standby_head_sha='', standby_updated_at=? WHERE branch=? AND (standby_state!='' OR standby_reason!='')")
+		.run(ts, branch).changes;
+}
+
+export function clearLeaseWakeDedup(db: Database, leaseId: number, reason = "handled"): number {
+	const ts = Date.now();
+	let changes = 0;
+	const eqStmt = db.query(
+		"UPDATE wake_dedup SET status='HANDLED', delivery_token=NULL, suppress_reason=?, handled_at=?, updated_at=? WHERE dedup_key=? AND status != 'HANDLED'",
+	);
+	const likeStmt = db.query(
+		"UPDATE wake_dedup SET status='HANDLED', delivery_token=NULL, suppress_reason=?, handled_at=?, updated_at=? WHERE dedup_key LIKE ? AND status != 'HANDLED'",
+	);
+	changes += eqStmt.run(reason, ts, ts, `res_lease:${leaseId}`).changes;
+	changes += eqStmt.run(reason, ts, ts, `res_req:${leaseId}`).changes;
+	changes += eqStmt.run(reason, ts, ts, `res_verify:${leaseId}`).changes;
+	changes += likeStmt.run(reason, ts, ts, `res_ready:${leaseId}:%`).changes;
+	changes += likeStmt.run(reason, ts, ts, `res_freed:%:waiter:${leaseId}`).changes;
+	return changes;
+}
+
 export function expireCollabForScope(
 	db: Database,
 	scope: { branch?: string; todoTaskId?: number | null; sessionId?: string },
@@ -829,20 +906,25 @@ export function expireCollabForScope(
 		clauses.push("session_id = ?");
 		params.push(scope.sessionId);
 	}
-	if (!clauses.length) return 0;
-	const rows = db
-		.query(`SELECT id FROM collab_requests WHERE status IN ('OPEN','REPLIED') AND (${clauses.join(" OR ")})`)
-		.all(...params) as Array<{ id: number }>;
-	const ts = Date.now();
-	for (const r of rows) {
-		db.query(
-			"UPDATE collab_requests SET status='EXPIRED', reply_text=CASE WHEN reply_text='' THEN ? ELSE reply_text END, updated_at=?, resolved_at=? WHERE id=?",
-		).run(reason, ts, ts, r.id);
-		db.query(
-			"UPDATE wake_dedup SET status='HANDLED', suppress_reason=?, handled_at=?, updated_at=? WHERE dedup_key LIKE ?",
-		).run(reason, ts, ts, `collab:${r.id}:%`);
+	let count = 0;
+	if (clauses.length) {
+		const rows = db
+			.query(`SELECT id FROM collab_requests WHERE status IN ('OPEN','REPLIED') AND (${clauses.join(" OR ")})`)
+			.all(...params) as Array<{ id: number }>;
+		const ts = Date.now();
+		for (const r of rows) {
+			db.query(
+				"UPDATE collab_requests SET status='EXPIRED', reply_text=CASE WHEN reply_text='' THEN ? ELSE reply_text END, updated_at=?, resolved_at=? WHERE id=?",
+			).run(reason, ts, ts, r.id);
+			db.query(
+				"UPDATE wake_dedup SET status='HANDLED', delivery_token=NULL, suppress_reason=?, handled_at=?, updated_at=? WHERE dedup_key LIKE ? AND status != 'HANDLED'",
+			).run(reason, ts, ts, `collab:${r.id}:%`);
+		}
+		count = rows.length;
 	}
-	return rows.length;
+	clearMemberWakeDedup(db, { branch: scope.branch, todoTaskId: scope.todoTaskId }, reason);
+	if (scope.branch) setPeerStandby(db, scope.branch, false);
+	return count;
 }
 
 export function getResourceOccupancy(db: Database) {
@@ -962,16 +1044,31 @@ export function notifyWaitersAfterRelease(
 		.query("SELECT id, branch, resource_kind FROM resource_leases WHERE status='QUEUED' ORDER BY requested_at ASC, id ASC LIMIT 1")
 		.get() as { id: number; branch: string; resource_kind: ResourceKind } | null;
 	if (!waiter) return;
-	if (canGrantResource(db, meta, waiter.resource_kind).ok) {
-		enqueueWakeDedup(db, {
-			dedupKey: `res_freed:${releasedId}:waiter:${waiter.id}`,
-			category: "resource",
-			targetRole: "main",
-			summary: `资源租约 #${releasedId} 已归还，等待中的 ${waiter.branch} (${waiter.resource_kind}) 可发放授权。`,
-			payload: { released_lease_id: releasedId, waiter_lease_id: waiter.id },
-			forcePending: true,
-		});
-	}
+	if (!canGrantResource(db, meta, waiter.resource_kind).ok) return;
+	const key = `res_lease:${waiter.id}`;
+	const ts = Date.now();
+	// Clean any legacy split keys so only the canonical res_lease:<id> event remains active.
+	db.query(
+		"UPDATE wake_dedup SET status='HANDLED', delivery_token=NULL, suppress_reason='superseded_by_res_lease', handled_at=?, updated_at=? " +
+			"WHERE (dedup_key=? OR dedup_key LIKE ? OR dedup_key LIKE ?) AND status != 'HANDLED'",
+	).run(ts, ts, `res_req:${waiter.id}`, `res_ready:${waiter.id}:%`, `res_freed:%:waiter:${waiter.id}`);
+	const existing = db
+		.query("SELECT status, suppress_reason, attempts FROM wake_dedup WHERE dedup_key=?")
+		.get(key) as { status: string; suppress_reason: string; attempts: number } | null;
+	const canReopen =
+		!existing ||
+		(existing.status === "SUPPRESSED" &&
+			(existing.suppress_reason === "slots_busy" || existing.suppress_reason === "awaiting_slot_change") &&
+			Number(existing.attempts ?? 0) < 3);
+	if (!canReopen) return;
+	enqueueWakeDedup(db, {
+		dedupKey: key,
+		category: "resource",
+		targetRole: "main",
+		summary: `资源租约 #${releasedId} 已归还，等待中的 ${waiter.branch} (${waiter.resource_kind} #${waiter.id}) 可发放授权。`,
+		payload: { released_lease_id: releasedId, lease_id: waiter.id },
+		forcePending: true,
+	});
 }
 
 export function registerMainVerifyLease(
@@ -1061,6 +1158,8 @@ export function buildObservabilitySnapshot(
 			active_mr_id: activeMrByBranch.get(p.branch) ?? null,
 			held_resources: leasesByBranch.get(p.branch) ?? [],
 			open_collab_count: collabByBranch.get(p.branch) ?? 0,
+			standby_state: String(p.standby_state ?? ""),
+			standby_reason: String(p.standby_reason ?? ""),
 			last_summary: String(p.last_summary ?? ""),
 		};
 	});

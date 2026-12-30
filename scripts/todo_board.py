@@ -1330,6 +1330,9 @@ def cmd_todo_assign(
                 _atomic_update_board(todo_path, _transform_untracked)
 
             wake_prompt = _build_wake_prompt(tid, title, body, meta["target_branch"], meta["todo_file"], clean_note)
+            v3_mod = mq._load_v3()
+            v3_mod.set_peer_standby(conn, target_branch, False)
+            v3_mod.clear_member_wake_dedup(conn, branch=target_branch, todo_task_id=tid, reason="task_assigned")
             mq.enqueue_wake(conn, "dev", target_branch, None, "task_assigned", wake_prompt)
             mq.log_event(conn, None, "main", "todo_assign", "PENDING", "IN_PROGRESS", f"[T{tid}] -> {target_branch}: {title}")
 
@@ -1378,7 +1381,9 @@ def cmd_todo_unbind(
                 raise RuntimeError(f"任务 [T{task_id}] 已处于终态 {old_st}，无需解绑。")
 
             ts = mq.now_ms()
+            old_branch = str(row["assigned_branch"] or "")
             _revoke_assignment(conn, row)
+            mq._load_v3().expire_collab_for_task_or_branch(conn, branch=old_branch or None, todo_task_id=task_id, reason="任务已解绑")
             conn.execute("UPDATE merge_requests SET todo_task_id = NULL WHERE todo_task_id = ?", (task_id,))
             if requeue_board:
                 new_st = "PENDING"

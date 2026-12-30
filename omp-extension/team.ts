@@ -156,7 +156,7 @@ function eligible(p: Peer) {
 			"SELECT 1 FROM todo_tasks WHERE board_dirty=1 UNION ALL SELECT 1 FROM wake_signals WHERE target_role='main' AND consumed_at IS NULL " +
 			"UNION ALL SELECT 1 FROM merge_requests WHERE status IN ('REVIEWING','MERGING','VERIFYING','QUEUED','APPROVED') " +
 			"UNION ALL SELECT 1 FROM collab_requests WHERE status='OPEN' AND requires_human=0 " +
-			"UNION ALL SELECT 1 FROM resource_leases WHERE status IN ('QUEUED','VERIFY_NEEDED') " +
+			"UNION ALL SELECT 1 FROM resource_leases WHERE status IN ('QUEUED','GRANTED','VERIFY_NEEDED') " +
 			"UNION ALL SELECT 1 FROM wake_dedup WHERE target_role='main' AND status='PENDING' LIMIT 1").get()) return;
 		if (!main && (meta.paused || !db.query("SELECT 1 FROM wake_signals WHERE target_role='dev' AND target_branch=? AND consumed_at IS NULL LIMIT 1").get(owner.branch))) return;
 		return { launch, budget: runtime.budget, idle: owner.agent_state === "idle" && p.state === "idle" };

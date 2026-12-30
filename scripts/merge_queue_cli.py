@@ -2309,8 +2309,18 @@ def cmd_heartbeat(args: argparse.Namespace) -> dict[str, Any]:
                 "worktree_path = excluded.worktree_path, branch = excluded.branch, role = excluded.role, "
                 "omp_pid = excluded.omp_pid, session_id = excluded.session_id, tern_pane = excluded.tern_pane, "
                 "agent_state = excluded.agent_state, head_sha = excluded.head_sha, "
-                "dirty = excluded.dirty, updated_at = excluded.updated_at",
+                "dirty = excluded.dirty, updated_at = excluded.updated_at, "
+                "standby_state = CASE WHEN peers.standby_state='WAITING_MAIN' AND peers.standby_head_sha!='' AND excluded.head_sha!='' AND peers.standby_head_sha!=excluded.head_sha THEN '' ELSE peers.standby_state END, "
+                "standby_reason = CASE WHEN peers.standby_state='WAITING_MAIN' AND peers.standby_head_sha!='' AND excluded.head_sha!='' AND peers.standby_head_sha!=excluded.head_sha THEN '' ELSE peers.standby_reason END, "
+                "standby_head_sha = CASE WHEN peers.standby_state='WAITING_MAIN' AND peers.standby_head_sha!='' AND excluded.head_sha!='' AND peers.standby_head_sha!=excluded.head_sha THEN '' ELSE peers.standby_head_sha END, "
+                "standby_updated_at = CASE WHEN peers.standby_state='WAITING_MAIN' AND peers.standby_head_sha!='' AND excluded.head_sha!='' AND peers.standby_head_sha!=excluded.head_sha THEN excluded.updated_at ELSE peers.standby_updated_at END",
                 (wkey, paths["toplevel"], branch, role, args.pid, session_id, pane, args.state, head_sha, int(dirty), now_ms()),
+            )
+            _load_v3().clear_member_wake_dedup(
+                conn,
+                worktree_key=wkey,
+                kinds=("member_offline", "member_idle", "member_wait") if args.state == "working" else ("member_offline",),
+                reason="member_working" if args.state == "working" else "member_recovered",
             )
         conn.execute("COMMIT")
         return {
@@ -3276,6 +3286,11 @@ def cmd_begin_merge(args: argparse.Namespace) -> dict[str, Any]:
             raise RuntimeError(
                 f"主工作树 {paths['toplevel']} 存在未提交的跟踪文件修改，拒绝自动合入以保护现场。请先提交或清理后再恢复合入。"
             )
+        if meta["paused"] and not getattr(args, "force", False):
+            pause_note = f"（原因：{meta['pause_reason']}）" if meta["pause_reason"] else ""
+            raise RuntimeError(
+                f"合入队列当前已暂停{pause_note}，单据 #{args.id} 已保留 APPROVED（审校通过待合入）状态；请待队列恢复后自动续办合入，或由用户显式指定 --force 执行单次合入。"
+            )
 
         row = conn.execute("SELECT * FROM merge_requests WHERE id = ?", (args.id,)).fetchone()
         if not row:
@@ -3291,6 +3306,11 @@ def cmd_begin_merge(args: argparse.Namespace) -> dict[str, Any]:
         meta = get_meta(conn)
         if meta["target_branch"] != branch:
             raise RuntimeError("目标分支已变化，请重新核对。")
+        if meta["paused"] and not getattr(args, "force", False):
+            pause_note = f"（原因：{meta['pause_reason']}）" if meta["pause_reason"] else ""
+            raise RuntimeError(
+                f"合入队列当前已暂停{pause_note}，单据 #{args.id} 已保留 APPROVED（审校通过待合入）状态；请待队列恢复后自动续办合入，或由用户显式指定 --force 执行单次合入。"
+            )
         if conn.execute(BUSY_SQL).fetchone():
             raise RuntimeError("已有单据正在审校、合入或验证。")
         if meta["judge_policy"] == "tiered" and not meta["verify_cmd"].strip():
@@ -3588,7 +3608,9 @@ def cmd_human_gate(args: argparse.Namespace, action: str) -> dict[str, Any]:
             v3 = _load_v3()
             blocked_r = str(row["blocked_reason"] or "")
             if old_st == "BLOCKED_HUMAN":
-                if blocked_r == "ROUND_LIMIT" or int(row["round"] or 1) >= int(row["max_rounds"] or meta["max_rounds"]):
+                if blocked_r == "SAFETY_RISK" or (row["safety_locked_sha"] and str(row["safety_locked_sha"]) == str(row["head_sha"])):
+                    raise RuntimeError("该提交存在安全风险锁定，严禁原 SHA 重新入队复审；请使用「人工授权退回修复」(recover --action=safety_return) 退回开发提交新 Commit。")
+                if blocked_r == "ROUND_LIMIT" or (meta["round_policy"] != "categorized" and int(row["round"] or 1) > int(row["max_rounds"] or meta["max_rounds"])):
                     raise RuntimeError("当前提交已耗尽返工额度；若需开发修改请使用「追加额度并退回开发」(recover --action=extend_rework)，若确认重审旧提交请人工放行。")
             new_st = "QUEUED"
             review_detail = _build_review_detail(
@@ -3830,6 +3852,8 @@ def cmd_collab(args: argparse.Namespace) -> dict[str, Any]:
                 cur = conn.execute("INSERT INTO collab_requests(chain_id, todo_task_id, worktree_key, worktree_path, branch, req_type, status, requires_human, title, payload_json, state_version, created_at, updated_at) VALUES(?,?,?,?,?,?,'OPEN',?,?,?,?,?,?)", (chain_id, todo_id, wk, paths["toplevel"], branch, req_type, req_human, title, json.dumps(payload_obj, ensure_ascii=False), ver, ts, ts))
                 cid = int(cur.lastrowid)
             if not req_human:
+                v3.set_peer_standby(conn, branch, False)
+                v3.clear_member_wake_dedup(conn, branch=branch, todo_task_id=todo_id, kinds=("member_idle", "member_wait"), reason="collab_submitted")
                 v3.enqueue_wake_dedup(conn, dedup_key=f"collab:{cid}:v{ver}", category="collab", target_role="main", target_branch=meta["target_branch"], summary=f"{branch}: [{req_type}] {title}", payload={"collab_id": cid}, force_pending=True)
             row = conn.execute("SELECT * FROM collab_requests WHERE id=?", (cid,)).fetchone()
             conn.execute("COMMIT")
@@ -3837,6 +3861,25 @@ def cmd_collab(args: argparse.Namespace) -> dict[str, Any]:
             d["payload"] = v3.safe_json_loads(d.pop("payload_json", "{}"), {})
             d["requires_human"] = bool(d["requires_human"])
             return {"ok": True, "request": d}
+        if action in ("standby", "resume_standby"):
+            assert_main_branch(paths["toplevel"], meta, "设置成员待命状态")
+            target_branch = str(getattr(args, "branch", "") or "").strip()
+            cid = int(getattr(args, "id", 0) or 0)
+            row = None
+            if cid > 0:
+                row = conn.execute("SELECT * FROM collab_requests WHERE id=?", (cid,)).fetchone()
+                if not row:
+                    raise RuntimeError(f"未找到协作请求 #{cid}")
+                if not target_branch:
+                    target_branch = str(row["branch"] or "")
+            if not target_branch or target_branch == meta["target_branch"]:
+                raise RuntimeError(f"{action} 需要提供有效的开发分支 --branch 或关联 --id。")
+            reply_text = v3.sanitize_untrusted_text(getattr(args, "reply", "") or "", 1000)
+            changed = v3.set_peer_standby(conn, target_branch, action == "standby", reply_text or "主控要求原席待命")
+            if row and reply_text and action == "standby":
+                conn.execute("UPDATE collab_requests SET reply_text=?, replied_by='main', updated_at=? WHERE id=?", (reply_text, ts, cid))
+            conn.execute("COMMIT")
+            return {"ok": True, "branch": target_branch, "updated": changed > 0, "standby_state": "WAITING_MAIN" if action == "standby" else ""}
         if action in ("reply", "resolve", "close", "escalate_human"):
             cid = int(args.id)
             row = conn.execute("SELECT * FROM collab_requests WHERE id=?", (cid,)).fetchone()
@@ -3845,11 +3888,18 @@ def cmd_collab(args: argparse.Namespace) -> dict[str, Any]:
             reply_text = v3.sanitize_untrusted_text(getattr(args, "reply", "") or "", 1000)
             if action == "escalate_human":
                 conn.execute("UPDATE collab_requests SET requires_human=1, reply_text=CASE WHEN ?!='' THEN ? ELSE reply_text END, updated_at=? WHERE id=?", (reply_text, reply_text, ts, cid))
-                conn.execute("UPDATE wake_dedup SET status='HUMAN_GATED', suppress_reason='escalated_human', updated_at=? WHERE dedup_key LIKE ?", (ts, f"collab:{cid}:%"))
+                conn.execute("UPDATE wake_dedup SET status='HUMAN_GATED', delivery_token=NULL, suppress_reason='escalated_human', updated_at=? WHERE dedup_key LIKE ?", (ts, f"collab:{cid}:%"))
+                v3.clear_member_wake_dedup(conn, branch=str(row["branch"]), todo_task_id=row["todo_task_id"], kinds=("member_idle", "member_wait"), reason="escalated_human")
             else:
                 new_st = "REPLIED" if action == "reply" else ("RESOLVED" if action == "resolve" else "CLOSED")
                 conn.execute("UPDATE collab_requests SET status=?, reply_text=CASE WHEN ?!='' THEN ? ELSE reply_text END, replied_by='main', updated_at=?, resolved_at=CASE WHEN ?!='REPLIED' THEN ? ELSE resolved_at END WHERE id=?", (new_st, reply_text, reply_text, ts, new_st, ts, cid))
-                conn.execute("UPDATE wake_dedup SET status='HANDLED', suppress_reason=?, handled_at=?, updated_at=? WHERE dedup_key LIKE ?", (action, ts, ts, f"collab:{cid}:%"))
+                conn.execute("UPDATE wake_dedup SET status='HANDLED', delivery_token=NULL, suppress_reason=?, handled_at=?, updated_at=? WHERE dedup_key LIKE ?", (action, ts, ts, f"collab:{cid}:%"))
+                v3.clear_member_wake_dedup(conn, branch=str(row["branch"]), todo_task_id=row["todo_task_id"], kinds=("member_idle", "member_wait"), reason=action)
+                if action in ("reply", "resolve"):
+                    if bool(getattr(args, "standby", False)):
+                        v3.set_peer_standby(conn, str(row["branch"]), True, reply_text or "主控回复并要求原席待命")
+                    else:
+                        v3.set_peer_standby(conn, str(row["branch"]), False)
                 if action in ("reply", "resolve") and not meta["paused"] and row["branch"] != meta["target_branch"]:
                     enqueue_wake(conn, "dev", row["branch"], row["request_id"], "collab_reply", f"[主控协作回复 #{cid} · {row['req_type']}] {reply_text or '已确认处理，请继续当前任务。'}")
             updated = conn.execute("SELECT * FROM collab_requests WHERE id=?", (cid,)).fetchone()
@@ -3898,7 +3948,7 @@ def cmd_resource(args: argparse.Namespace) -> dict[str, Any]:
             lid = int(cur.lastrowid)
             can_ok, why = v3.can_grant_resource(conn, meta, kind)
             if can_ok:
-                v3.enqueue_wake_dedup(conn, dedup_key=f"res_req:{lid}", category="resource", target_role="main", summary=f"{branch} 申请 {kind} 资源 (#{lid})", payload={"lease_id": lid}, force_pending=True)
+                v3.enqueue_wake_dedup(conn, dedup_key=f"res_lease:{lid}", category="resource", target_role="main", summary=f"{branch} 申请 {kind} 资源 (#{lid})", payload={"lease_id": lid}, force_pending=True)
             row = conn.execute("SELECT * FROM resource_leases WHERE id=?", (lid,)).fetchone()
             conn.execute("COMMIT")
             return {"ok": True, "queued": not can_ok, "reason": why, "lease": dict(row)}
@@ -3912,7 +3962,9 @@ def cmd_resource(args: argparse.Namespace) -> dict[str, Any]:
             if not ok:
                 raise RuntimeError(why)
             conn.execute("UPDATE resource_leases SET status='GRANTED', granted_at=?, updated_at=? WHERE id=?", (ts, ts, lid))
-            conn.execute("UPDATE wake_dedup SET status='HANDLED', suppress_reason='granted', handled_at=?, updated_at=? WHERE dedup_key=? OR dedup_key LIKE ?", (ts, ts, f"res_req:{lid}", f"res_freed:%:waiter:{lid}"))
+            v3.clear_lease_wake_dedup(conn, lid, "granted")
+            v3.set_peer_standby(conn, str(row["branch"]), False)
+            v3.clear_member_wake_dedup(conn, branch=str(row["branch"]), kinds=("member_idle", "member_wait"), reason="resource_granted")
             if not meta["paused"] and row["branch"] != meta["target_branch"]:
                 enqueue_wake(conn, "dev", row["branch"], row["request_id"], "resource_granted", f"[资源授权已发放 #{lid}] 允许执行 {row['resource_kind']}。完成后请归还资源。")
             updated = conn.execute("SELECT * FROM resource_leases WHERE id=?", (lid,)).fetchone()
@@ -3924,7 +3976,7 @@ def cmd_resource(args: argparse.Namespace) -> dict[str, Any]:
             elif branch != meta["target_branch"] and row["worktree_key"] != wk:
                 raise RuntimeError("只能释放本工作树持有的资源租约。")
             conn.execute("UPDATE resource_leases SET status='RELEASED', released_at=?, updated_at=? WHERE id=?", (ts, ts, lid))
-            conn.execute("UPDATE wake_dedup SET status='HANDLED', suppress_reason='released', handled_at=?, updated_at=? WHERE dedup_key=? OR dedup_key=?", (ts, ts, f"res_req:{lid}", f"res_verify:{lid}"))
+            v3.clear_lease_wake_dedup(conn, lid, "released")
             v3.notify_waiters_after_release(conn, meta, lid)
             updated = conn.execute("SELECT * FROM resource_leases WHERE id=?", (lid,)).fetchone()
             conn.execute("COMMIT")
@@ -5649,6 +5701,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_bm.add_argument("--id", type=int, required=True)
     sp_bm.add_argument("--pid", type=int, default=None)
     sp_bm.add_argument("--finalize-if-no-verify", action="store_true")
+    sp_bm.add_argument("--force", action="store_true")
 
     sp_fv = sub.add_parser("finish-verify", help="记录门禁验证结果（失败则安全回滚主树）")
     _add_common_flags(sp_fv)
@@ -5703,6 +5756,14 @@ def build_parser() -> argparse.ArgumentParser:
         c_act = csub.add_parser(cname)
         _add_common_flags(c_act)
         c_act.add_argument("--id", type=int, required=True)
+        c_act.add_argument("--reply", default="")
+        if cname in ("reply", "resolve"):
+            c_act.add_argument("--standby", action="store_true")
+    for cname in ("standby", "resume_standby"):
+        c_act = csub.add_parser(cname)
+        _add_common_flags(c_act)
+        c_act.add_argument("--id", type=int, default=0)
+        c_act.add_argument("--branch", default="")
         c_act.add_argument("--reply", default="")
 
     sp_res = sub.add_parser("resource", help="编测资源槽位协调")

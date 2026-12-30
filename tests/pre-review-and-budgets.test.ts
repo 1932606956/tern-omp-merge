@@ -2,7 +2,13 @@ import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
-import { getPreReviewStatus, runPreReview } from "../omp-extension/pre-review";
+import {
+	executePreReviewWithBudget,
+	getPreReviewStatus,
+	runPreReview,
+	splitDiffIntoLosslessSegments,
+	type PreReviewContext,
+} from "../omp-extension/pre-review";
 import {
 	claimNextRequest,
 	executeLocalMerge,
@@ -334,6 +340,166 @@ test("G Case 4 & C3/C4/C6/C7: same-SHA Judge supplements, duplicate evidence blo
 		expect(final.request.status).toBe("APPROVED");
 		expect(final.request.head_sha).toBe(sha);
 		expect(final.request.budget_snapshot?.dev_reworks_used).toBe(0);
+	} finally {
+		rmSync(env.tmp, { recursive: true, force: true });
+	}
+});
+
+test("Pre-review lossless large diff: single-pass 272k budget and segmented parallel merge", async () => {
+	const bigFile = (name: string, hunks: number, linesPerHunk: number, marker: string) => {
+		const out = [`diff --git a/${name} b/${name}\nindex 1111111..2222222 100644\n--- a/${name}\n+++ b/${name}\n`];
+		for (let h = 0; h < hunks; h++) {
+			out.push(`@@ -${h * 100 + 1},1 +${h * 100 + 1},${linesPerHunk} @@ fn_${h}()\n`);
+			for (let l = 0; l < linesPerHunk; l++) {
+				out.push(`+const line_${h}_${l} = "${"x".repeat(60)}${h === hunks - 1 && l === linesPerHunk - 1 ? `_${marker}` : ""}";\n`);
+			}
+		}
+		return out.join("");
+	};
+	const largeDiff =
+		bigFile("src/part_a.cpp", 4, 200, "TAIL_A") +
+		bigFile("tools/verify_big.py", 6, 200, "TAIL_BUG_MARKER");
+	expect(largeDiff.length).toBeGreaterThan(150_000);
+	const longNotes = "EVIDENCE_HEAD\n" + "n".repeat(14_960) + "\nEVIDENCE_TAIL_OK";
+	const baseCtx: PreReviewContext = {
+		taskId: 1,
+		chainId: "todo:1",
+		sourceBranch: "feat/big",
+		targetBranch: "main",
+		baseSha: "a".repeat(40),
+		targetHeadSha: "a".repeat(40),
+		prevCandidateSha: "",
+		incrementalMode: "none",
+		incrementalChangedFiles: [],
+		incrementalDiffText: "",
+		commitsSincePrev: [],
+		candidateSha: "b".repeat(40),
+		diffHash: "c".repeat(64),
+		diffText: largeDiff,
+		changedFiles: ["src/part_a.cpp", "tools/verify_big.py"],
+		writeScope: ["src/", "tools/"],
+		contractText: "contract",
+		summary: "summary",
+		selfTestNotes: longNotes,
+		openFindings: [],
+		callerContext: "",
+		repoGuidelines: "",
+		sensitiveHits: [],
+	};
+
+	// 1. 272k contextWindow: single lossless pass, full diff + 15k self_test_notes intact
+	const singleCalls: any[] = [];
+	const singleOut = await executePreReviewWithBudget(baseCtx, {
+		contextWindow: 272_000,
+		maxOutTokens: 4096,
+		callModel: async input => {
+			singleCalls.push(input);
+			return { outcome: "passed", feedback: "full single pass ok", findings: [] };
+		},
+	});
+	expect(singleOut.outcome).toBe("passed");
+	expect(singleCalls).toHaveLength(1);
+	expect(singleCalls[0].role).toBe("single");
+	expect(singleCalls[0].payload.diff_complete).toBe(true);
+	expect(String(singleCalls[0].payload.diff)).toContain("TAIL_A");
+	expect(String(singleCalls[0].payload.diff)).toContain("TAIL_BUG_MARKER");
+	expect(String(singleCalls[0].payload.self_test_notes)).toContain("EVIDENCE_TAIL_OK");
+	expect(singleCalls[0].payload.truncated_metadata_fields).toEqual([]);
+
+	// 2. Small segment budget: lossless hunk-aware split + parallel review + synthesize preserves tail defect
+	const segs = splitDiffIntoLosslessSegments(largeDiff, 40_000);
+	expect(segs.length).toBeGreaterThanOrEqual(4);
+	expect(segs.join("")).toContain("TAIL_A");
+	expect(segs.join("")).toContain("TAIL_BUG_MARKER");
+
+	const segCalls: any[] = [];
+	const segOut = await executePreReviewWithBudget(baseCtx, {
+		contextWindow: 272_000,
+		maxSegmentChars: 40_000,
+		concurrency: 3,
+		callModel: async input => {
+			segCalls.push(input);
+			if (input.role === "segment") {
+				const hasBug = String(input.payload.diff).includes("TAIL_BUG_MARKER");
+				return hasBug
+					? { outcome: "changes_requested", feedback: "found tail bug", findings: [finding("SEG-B1", "UNRESOLVED", "tail defect")] }
+					: { outcome: "passed", feedback: "segment ok", findings: [] };
+			}
+			// Synth tries to say passed — guard must keep concrete segment defect!
+			return { outcome: "passed", feedback: "synth summary", findings: [] };
+		},
+	});
+	const segCount = segCalls.filter(c => c.role === "segment").length;
+	expect(segCount).toBe(segs.length);
+	expect(segCalls.filter(c => c.role === "synthesize")).toHaveLength(1);
+	expect(segOut.outcome).toBe("changes_requested");
+	expect(segOut.findings.some(f => f.id === "SEG-B1")).toBe(true);
+});
+
+test("Pre-review extracts net incremental diff after target merge, C++ caller context, and exempts bounded same-SHA EVIDENCE_REQUIRED", async () => {
+	const env = setupRepo();
+	try {
+		updateQueueConfig(env.mainDir, {
+			pre_review_enabled: true,
+			pre_review_max_rounds: 2,
+			max_evidence_supplements: 1,
+		});
+		// Baseline C++ class method in main
+		commitFile(
+			env.mainDir,
+			"opr/profile.cpp",
+			"bool OprM3dControlProfile::matches(int axis) {\n  return axis >= 0;\n}\n",
+			"add cpp baseline",
+		);
+		git(env.devDir, "merge", "--no-edit", "main");
+		const prevSha = commitFile(env.devDir, "opr/assets.cpp", "int v = 1;\n", "dev r1");
+		const sub = submitMergeRequest(env.devDir, "r1", "ok");
+		claimNextRequest(env.mainDir);
+		recordVerdict(env.mainDir, sub.request.id, "changes_requested", "fix assets");
+
+		// Simulate legacy chain where chain.last_reviewed_sha is blank and only MR.head_sha has prevSha
+		const db = openDb(resolveRepoPaths(env.mainDir)!.dbPath, false);
+		try { db.query("UPDATE task_chains SET last_reviewed_sha='' WHERE chain_id=?").run(sub.request.chain_id); } finally { db.close(); }
+
+		// Target branch advances with an unrelated large file, dev merges main and fixes 1 file calling C++ method
+		commitFile(env.mainDir, "unrelated_main.txt", "main noise\n".repeat(200), "main advance");
+		git(env.devDir, "merge", "--no-edit", "main");
+		const candSha = commitFile(
+			env.devDir,
+			"opr/assets.cpp",
+			"bool check(OprM3dControlProfile& p) { return p.OprM3dControlProfile::matches(1); }\n",
+			"dev r2 fix",
+		);
+
+		let seenCtx: PreReviewContext | undefined;
+		const r1 = await runPreReview(env.devDir, {
+			runner: async ctx => {
+				seenCtx = ctx;
+				return { outcome: "evidence_required", feedback: "need run log" };
+			},
+		});
+		expect(seenCtx).toBeDefined();
+		expect(seenCtx!.prevCandidateSha).toBe(prevSha);
+		expect(seenCtx!.candidateSha).toBe(candSha);
+		expect(seenCtx!.incrementalMode).toBe("net_after_target_sync");
+		expect(seenCtx!.incrementalChangedFiles).toEqual(["opr/assets.cpp"]);
+		expect(seenCtx!.incrementalDiffText).not.toContain("main noise");
+		expect(seenCtx!.callerContext).toContain("OprM3dControlProfile::matches");
+		expect(r1.status).toBe("EVIDENCE_REQUIRED");
+		expect(r1.round).toBe(1);
+
+		// Same-SHA supplement #1 (within max_evidence_supplements=1) does NOT double-charge pre_reviews_used
+		const r2 = await runPreReview(env.devDir, {
+			runner: async () => ({ outcome: "evidence_required", feedback: "still missing log" }),
+		});
+		expect(r2.status).toBe("EVIDENCE_REQUIRED");
+		expect(r2.round).toBe(1);
+
+		// Exceeding same-SHA EVIDENCE_REQUIRED cap (2 > 1) stops safely with PRE_REVIEW_LIMIT
+		const r3 = await runPreReview(env.devDir, {
+			runner: async () => ({ outcome: "passed", feedback: "too late" }),
+		});
+		expect(r3.status).toBe("BLOCKED_HUMAN");
 	} finally {
 		rmSync(env.tmp, { recursive: true, force: true });
 	}

@@ -602,7 +602,7 @@ function defaultRunPreReview(input: AgyPreReviewInput): unknown {
 			windowsHide: true,
 			encoding: "utf8",
 			cwd: import.meta.dir,
-			timeout: input.timeout_ms ?? 105_000,
+			timeout: input.timeout_ms ?? 135_000,
 			input: JSON.stringify(input),
 		},
 	);
@@ -945,11 +945,11 @@ export function executeAgyAction(req: AgyActionRequest, deps: AgyCoreDeps = {}):
 			}
 			const writeScope = parseStringArray(args.write_scope, "write_scope");
 			const runner = deps.runPreReview ?? defaultRunPreReview;
-			let timeoutMs = 105_000;
+			let timeoutMs = 135_000;
 			const db = new Database(access.paths.dbPath, { readonly: true });
 			try {
 				const meta = getMeta(db);
-				timeoutMs = (meta.pre_review_timeout_sec + 15) * 1000;
+				timeoutMs = Math.min(145_000, Math.max(120_000, (meta.pre_review_timeout_sec + 30) * 1000));
 			} finally {
 				db.close();
 			}
@@ -1150,10 +1150,18 @@ export function executeAgyAction(req: AgyActionRequest, deps: AgyCoreDeps = {}):
 
 	if (op === "collab") {
 		const action = String(args.action ?? "");
+		if (action === "standby" || action === "resume_standby") {
+			const collabId = args.collab_id !== undefined && args.collab_id !== null && args.collab_id !== 0
+				? parsePositiveInt(args.collab_id, "协作请求编号")
+				: (args.id !== undefined && args.id !== null && args.id !== 0 ? parsePositiveInt(args.id, "协作请求编号") : 0);
+			const branch = typeof args.branch === "string" ? args.branch.trim() : "";
+			const reason = typeof args.reason === "string" ? args.reason : typeof args.reply === "string" ? args.reply : typeof args.message === "string" ? args.message : "";
+			return manageCollabRequest(cwd, collabId, action, reason, { branch });
+		}
 		if (action === "reply" || action === "resolve" || action === "close" || action === "escalate_human") {
 			const collabId = parsePositiveInt(args.collab_id ?? args.id, "协作请求编号");
 			const reply = typeof args.reply === "string" ? args.reply : typeof args.message === "string" ? args.message : "";
-			return manageCollabRequest(cwd, collabId, action, reply);
+			return manageCollabRequest(cwd, collabId, action, reply, { standby: Boolean(args.standby) });
 		}
 		if (action === "defer_dispatch") {
 			const reason = typeof args.reason === "string" ? args.reason : typeof args.message === "string" ? args.message : "";
@@ -1230,7 +1238,7 @@ export function executeAgyAction(req: AgyActionRequest, deps: AgyCoreDeps = {}):
 
 	if (op === "merge") {
 		const reqId = parsePositiveInt(args.request_id ?? args.id, "合入单号");
-		return executeLocalMerge(cwd, reqId, pid);
+		return executeLocalMerge(cwd, reqId, pid, Boolean(args.force));
 	}
 
 	if (access.paused) {

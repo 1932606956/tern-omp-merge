@@ -373,8 +373,24 @@ export function parseCliRequest(argv: string[], stdinText?: () => string): AgyAc
 			if (!b) throw new Error("用法: collab propose_recovery <单号> [说明]");
 			return { op, args: { action, request_id: parsePositiveInt(b, "合入单号"), ...(c !== undefined ? { reason: argv.slice(3).join(" ") } : {}) }, channel: "cli" };
 		}
+		if (action === "standby" || action === "resume_standby") {
+			if (!b) throw new Error(`用法: collab ${action} <branch|collab_id> [原因说明]`);
+			const isId = /^\d+$/.test(b);
+			return {
+				op,
+				args: {
+					action,
+					...(isId ? { collab_id: parsePositiveInt(b, "协作请求编号") } : { branch: b }),
+					...(c !== undefined ? { reason: argv.slice(3).join(" ") } : {}),
+				},
+				channel: "cli",
+			};
+		}
 		if (!b) throw new Error(`用法: collab ${action} <collab_id> [回复说明]`);
-		return { op, args: { action, collab_id: parsePositiveInt(b, "协作请求编号"), ...(c !== undefined ? { reply: argv.slice(3).join(" ") } : {}) }, channel: "cli" };
+		const restArgs = argv.slice(3);
+		const standby = restArgs.includes("--standby");
+		const replyParts = restArgs.filter(tok => tok !== "--standby");
+		return { op, args: { action, collab_id: parsePositiveInt(b, "协作请求编号"), ...(replyParts.length ? { reply: replyParts.join(" ") } : {}), ...(standby ? { standby: true } : {}) }, channel: "cli" };
 	}
 
 	if (op === "resource") {

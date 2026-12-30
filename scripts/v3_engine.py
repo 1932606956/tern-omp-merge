@@ -265,6 +265,10 @@ _PEERS_NEW_COLS: tuple[tuple[str, str], ...] = (
     ("last_turn_at", "INTEGER NOT NULL DEFAULT 0"),
     ("turn_seq", "INTEGER NOT NULL DEFAULT 0"),
     ("last_summary", "TEXT NOT NULL DEFAULT ''"),
+    ("standby_state", "TEXT NOT NULL DEFAULT ''"),
+    ("standby_reason", "TEXT NOT NULL DEFAULT ''"),
+    ("standby_head_sha", "TEXT NOT NULL DEFAULT ''"),
+    ("standby_updated_at", "INTEGER NOT NULL DEFAULT 0"),
 )
 
 _INT_META_SPECS: dict[str, tuple[int, int, int]] = {
@@ -752,7 +756,8 @@ def allowed_recovery_actions(req: dict[str, Any], chain: dict[str, Any] | None =
     reason = str(req.get("blocked_reason") or "")
     head_sha = str(req.get("head_sha") or "")
     safety_shas = set(safe_json_loads((chain or {}).get("safety_blocked_shas_json"), []))
-    is_safety = reason in ("SAFETY_RISK", "USER_DECISION") or head_sha in safety_shas
+    is_hard_safety = reason == "SAFETY_RISK" or head_sha in safety_shas
+    is_safety = is_hard_safety or reason == "USER_DECISION"
     actions: list[dict[str, Any]] = []
     if status == "BLOCKED_HUMAN":
         if is_safety:
@@ -762,6 +767,8 @@ def allowed_recovery_actions(req: dict[str, Any], chain: dict[str, Any] | None =
             actions.append({"action": "extend_rework", "label": "追加额度并退回开发", "allowed": True, "requires_human": True, "reason": "不批准旧 SHA，追加返工额度并退回原分支修改"})
             if reason in ("EVIDENCE_LIMIT", "INFRASTRUCTURE_FAILURE"):
                 actions.append({"action": "supplement_evidence", "label": "补充验证证据重审", "allowed": True, "requires_human": True, "reason": "保留当前 SHA 扩容补验并重新入队"})
+        if not is_hard_safety and reason != "ROUND_LIMIT":
+            actions.append({"action": "requeue", "label": "重新入队复审", "allowed": True, "requires_human": True, "reason": "保留当前 SHA 重新入队执行主审与 Judge"})
         actions.append({"action": "approve", "label": "人工批准", "allowed": True, "requires_human": True, "reason": "人工明确承担放行责任"})
         actions.append({"action": "cancel_chain", "label": "取消任务", "allowed": True, "requires_human": True, "reason": "终止任务链并释放资源"})
     elif status in ("REJECTED", "CHANGES_REQUESTED", "APPROVED", "REVIEWING", "QUEUED"):
@@ -807,6 +814,79 @@ def check_pre_review_for_submit(
     return int(row["id"]), ""
 
 
+def clear_member_wake_dedup(
+    conn: sqlite3.Connection,
+    *,
+    worktree_key: str | None = None,
+    branch: str | None = None,
+    todo_task_id: int | None = None,
+    kinds: tuple[str, ...] = ("member_idle", "member_wait", "member_offline"),
+    reason: str = "cleared",
+) -> int:
+    wks: set[str] = set()
+    if worktree_key:
+        wks.add(worktree_key)
+    if branch:
+        for r in conn.execute("SELECT worktree_key FROM peers WHERE branch = ?", (branch,)).fetchall():
+            if r[0]:
+                wks.add(str(r[0]))
+    ts = now_ms()
+    changes = 0
+    for wk in wks:
+        for k in kinds:
+            changes += conn.execute(
+                "UPDATE wake_dedup SET status = 'HANDLED', delivery_token = NULL, suppress_reason = ?, handled_at = ?, updated_at = ? "
+                "WHERE dedup_key LIKE ? AND status != 'HANDLED'",
+                (reason, ts, ts, f"{k}:{wk}:%"),
+            ).rowcount
+    if todo_task_id is not None:
+        for k in kinds:
+            changes += conn.execute(
+                "UPDATE wake_dedup SET status = 'HANDLED', delivery_token = NULL, suppress_reason = ?, handled_at = ?, updated_at = ? "
+                "WHERE dedup_key LIKE ? AND status != 'HANDLED'",
+                (reason, ts, ts, f"{k}:%:T{int(todo_task_id)}:%"),
+            ).rowcount
+    return changes
+
+
+def set_peer_standby(conn: sqlite3.Connection, branch: str, standby: bool, reason: str = "") -> int:
+    if not branch:
+        return 0
+    ts = now_ms()
+    if standby:
+        clean = sanitize_untrusted_text(reason or "主控要求原席待命", 240)
+        changed = conn.execute(
+            "UPDATE peers SET standby_state = 'WAITING_MAIN', standby_reason = ?, standby_head_sha = head_sha, standby_updated_at = ? WHERE branch = ?",
+            (clean, ts, branch),
+        ).rowcount
+        clear_member_wake_dedup(conn, branch=branch, kinds=("member_idle", "member_wait"), reason="waiting_main")
+        return changed
+    return conn.execute(
+        "UPDATE peers SET standby_state = '', standby_reason = '', standby_head_sha = '', standby_updated_at = ? "
+        "WHERE branch = ? AND (standby_state != '' OR standby_reason != '')",
+        (ts, branch),
+    ).rowcount
+
+
+def clear_lease_wake_dedup(conn: sqlite3.Connection, lease_id: int, reason: str = "handled") -> int:
+    ts = now_ms()
+    lid = int(lease_id)
+    changes = 0
+    for key in (f"res_lease:{lid}", f"res_req:{lid}", f"res_verify:{lid}"):
+        changes += conn.execute(
+            "UPDATE wake_dedup SET status = 'HANDLED', delivery_token = NULL, suppress_reason = ?, handled_at = ?, updated_at = ? "
+            "WHERE dedup_key = ? AND status != 'HANDLED'",
+            (reason, ts, ts, key),
+        ).rowcount
+    for pat in (f"res_ready:{lid}:%", f"res_freed:%:waiter:{lid}"):
+        changes += conn.execute(
+            "UPDATE wake_dedup SET status = 'HANDLED', delivery_token = NULL, suppress_reason = ?, handled_at = ?, updated_at = ? "
+            "WHERE dedup_key LIKE ? AND status != 'HANDLED'",
+            (reason, ts, ts, pat),
+        ).rowcount
+    return changes
+
+
 def expire_collab_for_task_or_branch(
     conn: sqlite3.Connection,
     *,
@@ -827,25 +907,29 @@ def expire_collab_for_task_or_branch(
     elif session_id:
         clauses.append("session_id = ?")
         params.append(session_id)
-    if not clauses:
-        return 0
-    where = " OR ".join(clauses)
-    rows = conn.execute(
-        f"SELECT id, state_version FROM collab_requests WHERE status IN ('OPEN','REPLIED') AND ({where})",
-        params,
-    ).fetchall()
-    for r in rows:
-        conn.execute(
-            "UPDATE collab_requests SET status = 'EXPIRED', reply_text = CASE WHEN reply_text='' THEN ? ELSE reply_text END, "
-            "updated_at = ?, resolved_at = ? WHERE id = ?",
-            (reason, ts, ts, int(r["id"])),
-        )
-        conn.execute(
-            "UPDATE wake_dedup SET status = 'HANDLED', suppress_reason = ?, handled_at = ?, updated_at = ? "
-            "WHERE dedup_key LIKE ?",
-            (reason, ts, ts, f"collab:{int(r['id'])}:%"),
-        )
-    return len(rows)
+    count = 0
+    if clauses:
+        where = " OR ".join(clauses)
+        rows = conn.execute(
+            f"SELECT id, state_version FROM collab_requests WHERE status IN ('OPEN','REPLIED') AND ({where})",
+            params,
+        ).fetchall()
+        for r in rows:
+            conn.execute(
+                "UPDATE collab_requests SET status = 'EXPIRED', reply_text = CASE WHEN reply_text='' THEN ? ELSE reply_text END, "
+                "updated_at = ?, resolved_at = ? WHERE id = ?",
+                (reason, ts, ts, int(r["id"])),
+            )
+            conn.execute(
+                "UPDATE wake_dedup SET status = 'HANDLED', delivery_token = NULL, suppress_reason = ?, handled_at = ?, updated_at = ? "
+                "WHERE dedup_key LIKE ? AND status != 'HANDLED'",
+                (reason, ts, ts, f"collab:{int(r['id'])}:%"),
+            )
+        count = len(rows)
+    clear_member_wake_dedup(conn, branch=branch, todo_task_id=todo_task_id, reason=reason)
+    if branch:
+        set_peer_standby(conn, branch, False)
+    return count
 
 
 def _resource_occupancy(conn: sqlite3.Connection) -> dict[str, Any]:
@@ -958,16 +1042,36 @@ def notify_waiters_after_release(conn: sqlite3.Connection, meta: dict[str, Any],
     if not waiter:
         return
     ok, _ = can_grant_resource(conn, meta, str(waiter["resource_kind"]))
-    if ok:
-        enqueue_wake_dedup(
-            conn,
-            dedup_key=f"res_freed:{released_id}:waiter:{int(waiter['id'])}",
-            category="resource",
-            target_role="main",
-            summary=f"资源租约 #{released_id} 已归还，等待中的 {waiter['branch']} ({waiter['resource_kind']}) 可发放授权。",
-            payload={"released_lease_id": released_id, "waiter_lease_id": int(waiter["id"])},
-            force_pending=True,
-        )
+    if not ok:
+        return
+    wid = int(waiter["id"])
+    key = f"res_lease:{wid}"
+    ts = now_ms()
+    conn.execute(
+        "UPDATE wake_dedup SET status = 'HANDLED', delivery_token = NULL, suppress_reason = 'superseded_by_res_lease', handled_at = ?, updated_at = ? "
+        "WHERE (dedup_key = ? OR dedup_key LIKE ? OR dedup_key LIKE ?) AND status != 'HANDLED'",
+        (ts, ts, f"res_req:{wid}", f"res_ready:{wid}:%", f"res_freed:%:waiter:{wid}"),
+    )
+    existing = conn.execute(
+        "SELECT status, suppress_reason, attempts FROM wake_dedup WHERE dedup_key = ?",
+        (key,),
+    ).fetchone()
+    can_reopen = existing is None or (
+        str(existing["status"]) == "SUPPRESSED"
+        and str(existing["suppress_reason"] or "") in ("slots_busy", "awaiting_slot_change")
+        and int(existing["attempts"] or 0) < 3
+    )
+    if not can_reopen:
+        return
+    enqueue_wake_dedup(
+        conn,
+        dedup_key=key,
+        category="resource",
+        target_role="main",
+        summary=f"资源租约 #{released_id} 已归还，等待中的 {waiter['branch']} ({waiter['resource_kind']} #{wid}) 可发放授权。",
+        payload={"released_lease_id": released_id, "lease_id": wid},
+        force_pending=True,
+    )
 
 
 def register_main_verify_lease(
@@ -1028,7 +1132,7 @@ def build_observability_snapshot(
     for mr in conn.execute("SELECT id, source_branch FROM merge_requests WHERE status IN ('QUEUED','REVIEWING','CHANGES_REQUESTED','BLOCKED_HUMAN','APPROVED','MERGING','VERIFYING')").fetchall():
         active_mrs_by_branch[str(mr["source_branch"])] = int(mr["id"])
 
-    peer_extra_rows = conn.execute("SELECT worktree_key, state_changed_at, last_turn_at, turn_seq, last_summary FROM peers").fetchall()
+    peer_extra_rows = conn.execute("SELECT worktree_key, state_changed_at, last_turn_at, turn_seq, last_summary, standby_state, standby_reason FROM peers").fetchall()
     peer_extra = {str(r["worktree_key"]): dict(r) for r in peer_extra_rows}
     leases_by_branch: dict[str, list[str]] = {}
     for lr in occ["active_leases"]:
@@ -1059,6 +1163,8 @@ def build_observability_snapshot(
                 "active_mr_id": active_mrs_by_branch.get(br),
                 "held_resources": leases_by_branch.get(br, []),
                 "open_collab_count": open_collab_by_branch.get(br, 0),
+                "standby_state": str(extra.get("standby_state") or ""),
+                "standby_reason": str(extra.get("standby_reason") or ""),
                 "last_summary": str(extra.get("last_summary") or ""),
             }
         )

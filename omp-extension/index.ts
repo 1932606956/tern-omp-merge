@@ -843,7 +843,7 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 					);
 					return;
 				}
-				const forceHint = force ? "（请传入 `force: true` 参数）" : "";
+				const forceHint = force ? "（请向 `merge_claim_next` 与 `merge_execute_local` 传入 `force: true` 参数）" : "";
 				pi.sendUserMessage(
 					`请立即调用 \`merge_claim_next\`${forceHint} 检查并认领合入队列中的下一条单据，使用返回的差异审查命令审校并在通过后执行本地合入与门禁验证（严禁自动 git push）。`,
 					{ attribution: "user" },
@@ -1847,7 +1847,11 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 							text:
 								`单据 #${r.id} 审校结论已落盘：新状态 = ${r.status}。` +
 								(r.review_feedback ? `\n审校记录：${r.review_feedback}` : "") +
-								(r.status === "APPROVED" ? "\n下一步请调用 `merge_execute_local` 执行主树干净合入与门禁构建。" : "") +
+								(r.status === "APPROVED"
+									? res.paused
+										? "\n队列当前处于暂停状态，该单据已保留为 APPROVED（审校通过待合入）；请待队列恢复后自动续办合入，或仅在用户明确要求时传入 `force: true` 调用 `merge_execute_local`。"
+										: "\n下一步请调用 `merge_execute_local` 执行主树干净合入与门禁构建。"
+									: "") +
 								(r.status === "QUEUED" ? "\n已转主审补验，不是放行。请用 `merge_claim_next` 重新认领，补充实际检查结果后再审，无需新提交。" : "") +
 								ircHint +
 								formatSyncWarning(res.todoSyncWarning),
@@ -1868,10 +1872,11 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 			"对已处于 APPROVED 状态的单据，在干净的主集成分支执行精确 Commit SHA 本地合入（记录合入前基线 SHA 供失败回滚），并推进到 VERIFYING 阶段。",
 		parameters: z.object({
 			request_id: z.number().describe("合入单据编号"),
+			force: z.boolean().optional().describe("即使队列处于暂停状态也强制执行单次本地合入（仅在用户明确要求时设为 true）"),
 		}),
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			try {
-				const res = executeLocalMerge(ctx.cwd, params.request_id);
+				const res = executeLocalMerge(ctx.cwd, params.request_id, process.pid, Boolean(params.force));
 				if (!res.ok) {
 					return {
 						isError: true,
@@ -2257,14 +2262,16 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "merge_collab",
 		label: "Team Collaboration Requests",
-		description: "结构化成员协作请求通道（无需工作树干净）：list 只读；开发分支 submit；主分支 reply/resolve/close/escalate_human/defer_dispatch/propose_recovery（涉及解除人工锁须经真人 UI 确认）。",
+		description: "结构化成员协作请求通道（无需工作树干净）：list 只读；开发分支 submit；主分支 reply/resolve/close/escalate_human/standby/resume_standby/defer_dispatch/propose_recovery（涉及解除人工锁须经真人 UI 确认）。",
 		parameters: z.object({
-			action: z.enum(["list", "submit", "reply", "resolve", "close", "escalate_human", "defer_dispatch", "propose_recovery"]).optional(),
+			action: z.enum(["list", "submit", "reply", "resolve", "close", "escalate_human", "standby", "resume_standby", "defer_dispatch", "propose_recovery"]).optional(),
 			req_type: z.enum(COLLAB_REQ_TYPES.filter(t => t !== "recovery_proposal") as [string, ...string[]]).optional(),
 			title: z.string().optional(),
 			message: z.string().optional(),
 			payload: z.object({}).optional(),
 			collab_id: z.number().optional(),
+			branch: z.string().optional(),
+			standby: z.boolean().optional(),
 			reply: z.string().optional(),
 			reason: z.string().optional(),
 			request_id: z.number().optional(),
@@ -2338,10 +2345,15 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 					try { dbLink.query("UPDATE collab_requests SET request_id=? WHERE id=?").run(reqId, prop.request.id); } finally { dbLink.close(); }
 					return { content: [{ type: "text", text: `当前无交互 UI，已登记待人工确认提案 #${prop.request.id}，未解除 #${reqId} 人工锁。` }], details: { ok: true, applied: false, requires_human_confirmation: true, proposal: prop.request } };
 				}
+				if (action === "standby" || action === "resume_standby") {
+					const collabId = params?.collab_id ? parsePositiveIntId(String(params.collab_id)) ?? 0 : 0;
+					const res = manageCollabRequest(ctx.cwd, collabId, action, params?.reason ?? params?.reply ?? params?.message ?? "", { branch: params?.branch });
+					return { content: [{ type: "text", text: `已${action === "standby" ? "置为 WAITING_MAIN 待命" : "解除待命"}：${res.branch}` }], details: res };
+				}
 				const collabId = parsePositiveIntId(String(params?.collab_id ?? ""));
 				if (collabId === null) throw new Error(`${action} 需要正整数 collab_id。`);
-				const res = manageCollabRequest(ctx.cwd, collabId, action, params?.reply ?? params?.message ?? "");
-				return { content: [{ type: "text", text: `已更新协作请求 #${collabId} -> ${res.request.status}` }], details: res };
+				const res = manageCollabRequest(ctx.cwd, collabId, action, params?.reply ?? params?.message ?? "", { standby: Boolean(params?.standby) });
+				return { content: [{ type: "text", text: `已更新协作请求 #${collabId} -> ${res.request.status}${params?.standby ? " (WAITING_MAIN)" : ""}` }], details: res };
 			} catch (err) {
 				return toolError("协作请求操作", err);
 			}

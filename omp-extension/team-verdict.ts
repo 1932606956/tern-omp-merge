@@ -136,7 +136,7 @@ async function main() {
 			reworkCategory: typeof rework_category === "string" && rework_category ? rework_category : undefined,
 		},
 	);
-	return { ok: true, request: result.request, devOmpPid: result.devOmpPid,
+	return { ok: true, request: result.request, devOmpPid: result.devOmpPid, paused: result.paused,
 		todoSyncWarning: result.todoSyncWarning ? "审校已落盘，请检查 TODO 看板同步。" : undefined };
 }
 
