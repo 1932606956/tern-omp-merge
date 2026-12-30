@@ -107,6 +107,13 @@ for _, bad in {wrapped(a),wrapped(b).."; echo test",(string.gsub(wrapped(b),"pws
 end
 agy.observe(1,dir,b,file,wrapped(b))
 assert(agy.reopen(ev)=="tern acp --typed=agy"..flag.." --model 'Gemini Neon' --effort high --conversation "..string.sub(b,5).." #","wrapped CLI tab")
+local quotedTern = "& 'C:\\Users\\test\\AppData\\Local\\Programs\\Tern\\tern.com' acp"
+local evTern = {agent="acp", pane=1, cwd=dir, shell="powershell.exe", command=quotedTern, how="resume", session=b, line=nil}
+assert(agy.reopen(evTern)==quotedTern.." --typed=agy"..flag.." --model 'Gemini Neon' --effort high --conversation "..string.sub(b,5).." #","wrapped CLI tab with quoted tern.com command")
+tern.kv.set("agy-skip",{})
+local plainWrapped = "powershell.exe -NoLogo -c 'tern acp --typed=agy"..flag.." --conversation "..string.sub(b,5).."'"
+agy.observe(1,dir,b,file,plainWrapped)
+assert(agy.reopen(evTern)==quotedTern.." --typed=agy"..flag.." --conversation "..string.sub(b,5).." #","unquoted powershell.exe CLI tab with quoted tern.com command")
 local idle = {pane=1, cwd=dir, state="idle"}
 local fresh = "acp-server-20261230_114433-6666.log"
 local function restore(state, id, how)

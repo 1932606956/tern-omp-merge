@@ -249,6 +249,9 @@ local function tab_command(line: string): string?
 	if #line > 4096 then return nil end
 	if string.sub(line, 1, #ACP) == ACP then return line end
 	local shell, quoted = string.match(line, "^& '([A-Za-z]:\\[^'\r\n]+)' %-NoLogo %-c '(tern acp %-%-typed=agy .+)'$")
+	if not shell or not quoted then
+		shell, quoted = string.match(line, "^([%w%.%-_]+) %-NoLogo %-c '(tern acp %-%-typed=agy .+)'$")
+	end
 	if not shell or not quoted or not powershell(shell) then return nil end
 	local inner = string.gsub(quoted, "''", "'")
 	return if string.gsub(inner, "'", "''") == quoted then inner else nil
@@ -339,7 +342,7 @@ function M.reopen(ev: ReopenEvent): string?
 			if sid ~= "" and sid ~= ev.session then return nil end
 			args = options(opts)
 		end
-	elseif ev.command == "tern acp" and saved and not saved.interactive and matches(saved, ev, id) then
+	elseif saved and not saved.interactive and matches(saved, ev, id) then
 		-- Older entries in agy-skip were written only for explicit permission bypass.
 		args = if saved.args == nil then " " .. FLAG .. default_model() else saved.args
 	end
