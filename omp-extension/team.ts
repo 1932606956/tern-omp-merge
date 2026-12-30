@@ -41,8 +41,8 @@ export function acpSession(pty: number) {
 	return probe.ok ? probe.session : null;
 }
 
-type WindowAgent = { pane: number; pty: number; cwd: string; state: string; omp?: string };
-type Peer = WindowAgent & { sid: string; pid: number; paths: RepoPaths; seen: number; log?: string; size?: number; checked?: number; verifiedPid?: number };
+type WindowAgent = { pane: number; pty: number; cwd: string; state: string; omp?: string; interrupted?: { sid: string; file: string } };
+type Peer = WindowAgent & { sid: string; pid: number; paths: RepoPaths; seen: number; verifiedPid?: number };
 type ProbeDiagnostic = { pane: number; cwd: string; worktree_key: string; error: string; seen: number };
 type Launch = { ticket: string; worktree_key: string; branch: string; directory: string; owner: string; owner_pid: number;
 	agent: "omp" | "agy"; session_id: string | null; resume: number; pane: number | null; task: string | null };
@@ -254,33 +254,91 @@ function schedule(p: Peer) {
 	return { ...target, token, prompt: p.omp ? wake.prompt : agyPrompt(wake.kind, wake.prompt) };
 }
 
-function observe(a: WindowAgent): Peer | undefined {
+// Model tracking also applies outside a checkout. Never enroll those panes as
+// queue peers; the same verified identity serves both paths inside a checkout.
+type Observation = { pane: number; cwd: string; sid: string; file: string };
+const sessions = new Map<number, AcpSessionInfo & { pty: number; cwd: string; checked: number; seen: number }>();
+
+function track(a: WindowAgent, changes: Observation[], now: number) {
+	const prev = sessions.get(a.pane);
+	if (prev && prev.pty === a.pty && prev.cwd === a.cwd && now - prev.checked < 12_000 && isPidAlive(prev.pid)
+		&& fs.statSync(prev.log, { throwIfNoEntry: false })?.size === prev.size) {
+		prev.seen = now;
+		return prev;
+	}
+	const probe = probeAgySession(a.pty);
+	if (!probe.ok) {
+		sessions.delete(a.pane);
+		const paths = locate(a.cwd);
+		if (paths) diagnostics.set(a.pane, { pane: a.pane, cwd: a.cwd, worktree_key: worktreeKey(paths.toplevel), error: probe.error, seen: now });
+		return null;
+	}
+	const current = probe.session;
+	if (!prev || prev.log !== current.log || prev.size !== current.size || prev.sid !== current.sid || prev.cwd !== a.cwd) {
+		changes.push({ pane: a.pane, cwd: a.cwd, sid: current.sid, file: path.basename(current.log) });
+	}
+	sessions.set(a.pane, { ...current, pty: a.pty, cwd: a.cwd, checked: now, seen: now });
+	return current;
+}
+
+function observe(a: WindowAgent, changes: Observation[], now: number): Peer | undefined {
 	if (!Number.isSafeInteger(a.pane) || !Number.isSafeInteger(a.pty) || !a.cwd) return;
+	const identity = a.omp ? (uuid.test(a.omp) ? { sid: a.omp, pid: a.pty } : null) : track(a, changes, now);
+	if (!identity) return;
+	diagnostics.delete(a.pane);
 	const paths = locate(a.cwd);
 	if (!paths) return;
 	const prev = live.get(a.pane);
-	const now = Date.now();
-	if (prev && prev.pty === a.pty && prev.cwd === a.cwd && prev.omp === a.omp && prev.paths === paths && isPidAlive(prev.pid)) {
-		// ACP changes conversations in-process. Re-resolve on every log append or truncation.
-		if (a.omp || (prev.log && now - (prev.checked ?? 0) < 12_000 && fs.statSync(prev.log, { throwIfNoEntry: false })?.size === prev.size)) {
-			prev.state = a.state;
-			prev.seen = now;
-			diagnostics.delete(a.pane);
-			return prev;
-		}
+	if (prev && prev.pty === a.pty && prev.cwd === a.cwd && prev.omp === a.omp && prev.paths === paths
+		&& prev.sid === identity.sid && (a.omp ? isPidAlive(prev.pid) : prev.pid === identity.pid)) {
+		prev.state = a.state;
+		prev.seen = now;
+		return prev;
 	}
-	if (a.omp) {
-		diagnostics.delete(a.pane);
-		const identity = uuid.test(a.omp) ? { sid: a.omp, pid: a.pty } : null;
-		if (identity) return { ...a, ...identity, paths, seen: now, checked: now };
-		return;
+	return { ...a, sid: identity.sid, pid: identity.pid, paths, seen: now };
+}
+
+// The normal scheduler gets first refusal, including an outstanding admission
+// from the previous tick. A paused or stale member must not bypass the queue.
+function queueOwnsTurn(p: Peer) {
+	const db = openFor(p);
+	try {
+		const key = worktreeKey(p.paths.toplevel);
+		const owner = bindingFor(db, key);
+		if (!owner || owner.session_id !== p.sid) return false;
+		const meta = getMeta(db);
+		if (meta.paused || owner.omp_pid !== p.pid || owner.tern_pane !== p.pane || owner.agent_state !== "idle" ||
+			!owner.branch || runGit(p.paths.toplevel, ["symbolic-ref", "--short", "HEAD"]).stdout.trim() !== owner.branch) return true;
+		const main = owner.branch === meta.target_branch;
+		return !db.query("SELECT 1 FROM team_runtime WHERE worktree_key=? AND session_id=? AND pid=? AND pane=? AND expires<=?")
+			.get(key, p.sid, p.pid, p.pane, Date.now()) ||
+			!!db.query("SELECT 1 FROM wake_signals WHERE target_role=? AND (? OR target_branch=?) AND consumed_at IS NULL LIMIT 1")
+				.get(main ? "main" : "dev", main ? 1 : 0, owner.branch) ||
+			(main && !!db.query("SELECT 1 FROM merge_requests WHERE status IN ('REVIEWING','MERGING','VERIFYING','QUEUED','APPROVED') LIMIT 1").get());
+	} finally { db.close(); }
+}
+
+function continuation(a: WindowAgent, now: number) {
+	const turn = a.interrupted;
+	const current = sessions.get(a.pane);
+	if (!turn || a.omp || a.state !== "idle" || !current || current.seen !== now || current.pty !== a.pty ||
+		current.cwd !== a.cwd || current.sid !== turn.sid || path.basename(current.log) !== turn.file) return;
+	for (const other of sessions.values()) {
+		if (other !== current && other.sid === current.sid && isPidAlive(other.pid)) return;
 	}
-	const probe = probeAgySession(a.pty);
-	if (probe.ok) {
-		diagnostics.delete(a.pane);
-		return { ...a, ...probe.session, paths, seen: now, checked: now };
-	}
-	diagnostics.set(a.pane, { pane: a.pane, cwd: a.cwd, worktree_key: worktreeKey(paths.toplevel), error: probe.error, seen: now });
+	const peer = live.get(a.pane);
+	if (peer && queueOwnsTurn(peer)) return;
+	// Recheck after scheduling. A manual prompt (even a completed one), a fork,
+	// or a second load supersedes the interrupted turn.
+	const actual = acpSession(a.pty);
+	if (!actual || actual.log !== current.log || actual.sid !== turn.sid || actual.size > 4 * 1024 * 1024) return;
+	const log = fs.readFileSync(actual.log, "utf8");
+	if (/^I\d{4} [\d:.]+ +\d+ server\.go:\d+\] ACP Request received: session\/(?:prompt|cancel|new|fork)\b/m.test(log)) return;
+	const loads = log.match(/^I\d{4} [\d:.]+ +\d+ session_handlers\.go:\d+\] Loading\/Resuming session: /gm);
+	if (loads?.length !== 1) return;
+	return { pane: a.pane, pty: a.pty, cwd: a.cwd, sid: actual.sid, continuation: true,
+		prompt: "[Tern 中断续做] 重启前本轮尚在执行。先核对原会话最后的用户要求、已完成步骤、现有改动和仍在运行的命令；如属合入队列，先核实任务归属和状态。" +
+			"仅继续已授权且未完成的部分，不覆盖已有改动，不重复提交或执行有副作用的操作。已完成、已取消或已转交则停止；需要确认或无法判断时先询问用户。" };
 }
 
 function tick(agents: WindowAgent[]) {
@@ -295,9 +353,11 @@ function tick(agents: WindowAgent[]) {
 	}
 	// Populate the entire window before choosing a launch target; pane order is not authority.
 	const observed: Peer[] = [];
+	for (const [pane, s] of sessions) if (now - s.seen > 12_000) sessions.delete(pane);
+	const agy_sessions: Observation[] = [];
 	for (const a of agents) {
 		try {
-			const p = observe(a);
+			const p = observe(a, agy_sessions, now);
 			const prev = live.get(a.pane);
 			if (prev && !prev.omp && (p?.sid !== prev.sid || p.pid !== prev.pid)) {
 				live.delete(a.pane);
@@ -316,7 +376,20 @@ function tick(agents: WindowAgent[]) {
 			actions.push({ pane: p.pane, error: String(err) });
 		}
 	}
-	return { actions };
+	const working = [];
+	for (const a of agents) {
+		if (a.omp) continue;
+		const s = sessions.get(a.pane);
+		if (a.state === "working" && s?.seen === now && s.pty === a.pty && s.cwd === a.cwd) {
+			working.push({ pane: a.pane, pty: a.pty, cwd: a.cwd, sid: s.sid, file: path.basename(s.log) });
+		}
+		if (!a.interrupted || actions.some(action => action.pane === a.pane)) continue;
+		try {
+			const action = continuation(a, now);
+			if (action) actions.push(action);
+		} catch (err) { actions.push({ pane: a.pane, error: String(err) }); }
+	}
+	return { actions, working: working.length ? working : undefined, agy_sessions: agy_sessions.length ? agy_sessions : undefined };
 }
 
 function handle(input: any) {

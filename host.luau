@@ -899,7 +899,9 @@ local function peer_status(peer: PeerItem): (string, string?)
 	return status .. " · Fast " .. fast, fast
 end
 
-local UUID = "^%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x$"
+local agy = require("./agy")
+agy.install()
+local UUID = agy.UUID
 
 local function current_worktree(snap: QueueSnapshot, peer: PeerItem): boolean
 	if not snap.initialized or not snap.common_dir or peer.branch == "" or peer.branch == "(detached)" then
@@ -3179,8 +3181,22 @@ tern.on("message", function(ev: HostMessage, cx: EffectCx): any
 		return nil
 	end
 	if data.kind == "team" and (data.op == "tick" or data.op == "ack") then
-		if data.op == "tick" then observe_fast(data.agents) end
-		team_call(data, function(reply) pcall(function() ev:reply(reply) end) end)
+		if data.op == "tick" then
+			observe_fast(data.agents)
+			for _, agent in data.agents do agent.interrupted = agy.take_turn(agent) end
+		end
+		local launches = data.launches
+		data.launches = nil
+		team_call(data, function(reply)
+			for _, session in (reply.agy_sessions or {}) do
+				agy.loaded(session.pane, session.sid, session.file)
+				local command = launches and launches[tostring(session.pane)]
+				local ok, err = pcall(agy.observe, session.pane, session.cwd, session.sid, session.file, command)
+				if not ok then tern.log.warn(tostring(err)) end
+			end
+			for _, action in (reply.actions or {}) do agy.supersede(action.pane) end
+			pcall(function() ev:reply(reply) end)
+		end)
 		return nil
 	elseif data.kind == "resume_team" and type(data.token) == "string" then
 		local launch = resume_tabs[data.token]

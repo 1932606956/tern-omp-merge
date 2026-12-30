@@ -198,12 +198,17 @@ class TestLuauI18nParity(unittest.TestCase):
         cls.en = flatten_toml(EN_TOML)
         with PLUGIN_TOML.open("rb") as f:
             cls.plugin_manifest = tomllib.load(f)
-        cls.host_src = HOST_LUAU.read_text(encoding="utf-8")
-        cls.window_src = WINDOW_LUAU.read_text(encoding="utf-8")
+        cls.sources = {
+            path: path.read_text(encoding="utf-8")
+            for path in REPO_ROOT.glob("*.luau") if not path.name.endswith(".d.luau")
+        }
+        cls.host_src = cls.sources[HOST_LUAU]
+        cls.window_src = cls.sources[WINDOW_LUAU]
         cls.css_src = CSS_FILE.read_text(encoding="utf-8")
         cls.readme_src = README_MD.read_text(encoding="utf-8")
-        cls.host_code = strip_luau_comments(cls.host_src)
-        cls.window_code = strip_luau_comments(cls.window_src)
+        cls.code = {path: strip_luau_comments(src) for path, src in cls.sources.items()}
+        cls.host_code = cls.code[HOST_LUAU]
+        cls.window_code = cls.code[WINDOW_LUAU]
 
     def test_locale_key_and_placeholder_parity(self) -> None:
         zh_keys = set(self.zh.keys())
@@ -224,7 +229,7 @@ class TestLuauI18nParity(unittest.TestCase):
 
     def test_all_luau_t_keys_exist_and_no_dangling_keys(self) -> None:
         referenced: set[str] = set()
-        for src in (self.host_code, self.window_code):
+        for src in self.code.values():
             for m in T_CALL_RE.finditer(src):
                 referenced.add(m.group(2))
 
@@ -250,7 +255,7 @@ class TestLuauI18nParity(unittest.TestCase):
 
     def test_zero_hardcoded_chinese_in_luau_literals(self) -> None:
         offenders: list[str] = []
-        for path, src in ((HOST_LUAU, self.host_src), (WINDOW_LUAU, self.window_src)):
+        for path, src in self.sources.items():
             for line_no, text in extract_luau_string_literals(src):
                 if CJK_RE.search(text):
                     offenders.append(f"{path.name}:{line_no}: {text!r}")
@@ -438,7 +443,7 @@ class TestLuauI18nParity(unittest.TestCase):
     def test_t_call_placeholders_match_locale_templates(self) -> None:
         """Every t('key', { ... }) call supplies all placeholders declared by the locale string."""
         call_re = re.compile(r"""\bt\(\s*(["'])([A-Za-z0-9_.-]+)\1\s*(?:,\s*\{([^}]*)\})?\s*\)""")
-        for name, code in (("host.luau", self.host_code), ("window.luau", self.window_code)):
+        for name, code in self.code.items():
             for m in call_re.finditer(code):
                 key = m.group(2)
                 arg_body = m.group(3) or ""
@@ -453,9 +458,8 @@ class TestLuauI18nParity(unittest.TestCase):
                 )
 
     def test_luau_delimiters_and_blocks_balanced(self) -> None:
-        """Basic lexical sanity check that (), [], {} are balanced in host.luau and window.luau."""
-        for path, src in ((HOST_LUAU, self.host_src), (WINDOW_LUAU, self.window_src)):
-            code = strip_luau_comments(src)
+        """Check balanced delimiters in the plugin entries and their modules."""
+        for path, code in self.code.items():
             # Strip string literals before counting delimiters
             no_str = re.sub(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'', '""', code)
             stack: list[str] = []
@@ -592,8 +596,7 @@ class TestLuauI18nParity(unittest.TestCase):
 
         # 8. Generic plugin guardrail: zero project-specific hardcoding
         for name, content in (
-            ("host.luau", self.host_src),
-            ("window.luau", self.window_src),
+            *self.sources.items(),
             ("omp-merge.css", self.css_src),
             ("locales/zh.toml", ZH_TOML.read_text(encoding="utf-8")),
             ("locales/en.toml", EN_TOML.read_text(encoding="utf-8")),

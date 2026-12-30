@@ -776,21 +776,13 @@ tern.css(
 )
 
 -- Native Tern tabs only. ACP auto-open must be enabled: never fall back to the agent's CLI UI.
+local agy = require("./agy")
+
 local function open_team_tab(cx: WindowCx, launch: any): number?
-	local agy = launch.agent == "agy"
+	if launch.agent == "agy" then return agy.open(cx, launch) end
 	local sid = launch.sid
-	local command = if agy then "tern acp --typed=agy --dangerously-skip-permissions" else "omp"
-	if agy and cx.settings:get("agents.auto_acp") ~= true then error(t("queue.acp_required")) end
-	if agy and launch.resume then
-		if type(sid) ~= "string" or string.sub(sid, 1, 4) ~= "agy:" then error(t("queue.toast_resume_changed")) end
-		sid = string.sub(sid, 5)
-	end
-	if not agy or launch.resume then
-		if type(sid) ~= "string" or not string.match(sid, "^%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x$") then
-			error(t("queue.toast_resume_changed"))
-		end
-		command ..= (if agy then " --conversation " elseif launch.resume then " --resume " else " --session-id ") .. sid
-	end
+	if type(sid) ~= "string" or not string.match(sid, agy.UUID) then error(t("queue.toast_resume_changed")) end
+	local command = (if launch.resume then "omp --resume " else "omp --session-id ") .. sid
 	return cx.layout:new_tab({ cwd = launch.cwd, command = command })
 end
 
@@ -805,13 +797,18 @@ local function model_fast(model: string?): boolean?
 	return false
 end
 
-local function team_agent(a: any): any
+local function team_agent(cx: WindowCx, a: any): any
 	if not a or a.state == "exited" or not a.pid or not a.cwd or a.cwd == "" then return nil end
 	local omp = if type(a.omp_session_file) == "string" then string.match(a.omp_session_file, "([%x%-]+)%.jsonl$") else nil
 	if not omp then
 		local cmd = if type(a.command) == "string" then string.lower(a.command) else ""
 		local prog = if type(a.program) == "string" then string.lower(a.program) else ""
-		local run = if type(a.running) == "table" and type(a.running.line) == "string" then string.lower(a.running.line) else ""
+		local running = if type(a.running) == "table" then a.running else nil
+		if not running and cmd == "" then
+			local info = cx.session:pane(a.pane)
+			running = info and info.running
+		end
+		local run = if running and type(running.line) == "string" then string.lower(running.line) else ""
 		local is_agy = string.find(cmd, "agy", 1, true) ~= nil
 			or string.find(prog, "agy", 1, true) ~= nil
 			or string.find(run, "agy", 1, true) ~= nil
@@ -833,7 +830,7 @@ end
 
 local function live_team_agent(cx: WindowCx, pane: number): any
 	for _, a in cx.agents:list() do
-		if a.pane == pane then return team_agent(a) end
+		if a.pane == pane then return team_agent(cx, a) end
 	end
 	return nil
 end
@@ -857,6 +854,8 @@ local function deliver_team(cx: WindowCx, action: any)
 		return admission.status == "accepted" or admission.status == "queued"
 	end)
 	if not ok then cx:toast("error", t("queue.toast_op_failed"), tostring(result)) end
+	-- A continuation is one-shot; only queue deliveries own a receipt token.
+	if action.continuation then return end
 	if action.launch or not ok or not result then
 		confirm_team(cx, action.token, ok and type(result) == "number", if ok and type(result) == "number" then result else nil)
 		return
@@ -880,19 +879,31 @@ end
 
 local team_error = ""
 local pane_errors: {[number]: string} = {}
+local next_tick: TimerHandle? = nil
+local turn_generation: {[number]: number} = {}
 local function team_tick(cx: WindowCx?)
-	local function later() tern.timer(3000, team_tick) end
+	next_tick = nil
+	local function later() next_tick = tern.timer(3000, team_tick) end
 	if not cx then later() return end
 	local agents: {any} = {}
+	local launches: {[string]: string}? = nil
+	local generations: {[number]: number} = {}
 	for _, a in cx.agents:list() do
-		local info = team_agent(a)
+		local info = team_agent(cx, a)
 		if info then
-			if info.omp then info.fast = model_fast(a.model) end
+			if info.omp then
+				info.fast = model_fast(a.model)
+			elseif a.command and #a.command <= 4096 and string.find(a.command, " --typed=agy ", 1, true)
+				and string.find(a.command, " --conversation ", 1, true) then
+				launches = launches or {}
+				launches[tostring(a.pane)] = a.command
+			end
+			if not info.omp then generations[a.pane] = turn_generation[a.pane] or 0 end
 			table.insert(agents, info)
 		end
 	end
 	if #agents == 0 then later() return end
-	cx.hosts:send(nil, {kind="team", op="tick", agents=agents}, {timeout_ms=15000}):next(function(reply: any, err: string?, tcx: WindowCx?)
+	cx.hosts:send(nil, {kind="team", op="tick", agents=agents, launches=launches}, {timeout_ms=15000}):next(function(reply: any, err: string?, tcx: WindowCx?)
 		later()
 		if not tcx then return end
 		if type(reply) ~= "table" or not reply.ok then
@@ -902,15 +913,38 @@ local function team_tick(cx: WindowCx?)
 			return
 		end
 		team_error = ""
+		local function unchanged(pane: number): boolean
+			return generations[pane] == (turn_generation[pane] or 0)
+		end
+		for _, turn in (reply.working or {}) do
+			local a = live_team_agent(tcx, turn.pane)
+			if unchanged(turn.pane) and a and a.pty == turn.pty and a.cwd == turn.cwd and a.state == "working" then
+				agy.working(turn.pane, turn.cwd, turn.sid, turn.file)
+			end
+		end
 		local errors: {[number]: string} = {}
 		for _, action in reply.actions do
+			if action.continuation and not unchanged(action.pane) then continue end
 			if not action.error or pane_errors[action.pane] ~= action.error then deliver_team(tcx, action) end
 			if action.error then errors[action.pane] = action.error end
 		end
 		pane_errors = errors
 	end)
 end
-tern.timer(500, team_tick)
+next_tick = tern.timer(500, team_tick)
+
+tern.on("agent_state", function(ev: AgentStateEvent, cx: WindowCx)
+	local a = live_team_agent(cx, ev.pane)
+	if a and a.omp then return end
+	turn_generation[ev.pane] = (turn_generation[ev.pane] or 0) + 1
+	if ev.new ~= "working" then
+		agy.finished(ev.pane)
+	elseif a and next_tick then
+		-- Resolve the active UUID immediately instead of waiting for the next heartbeat.
+		next_tick:cancel()
+		team_tick(cx)
+	end
+end)
 
 tern.route.link(function(link: LinkRequest, cx: WindowCx): RouteDecision?
 	local url = link.url
@@ -994,6 +1028,8 @@ tern.on("cwd", function(ev: CwdEvent, cx: WindowCx)
 end)
 
 tern.on("agent_finished", function(ev: AgentFinishedEvent, cx: WindowCx)
+	agy.finished(ev.pane)
+	if ev.result == "closed" then turn_generation[ev.pane] = nil end
 	local info = cx.session:pane(ev.pane)
 	notify_host_cwd(cx, if info and info.cwd ~= "" then info.cwd else nil)
 end)
