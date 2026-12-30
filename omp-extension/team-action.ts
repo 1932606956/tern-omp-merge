@@ -48,7 +48,7 @@ export function parseCliRequest(argv: string[], stdinText?: () => string): AgyAc
 	const [op, a, b, c, d] = argv;
 	if (!op) {
 		throw new Error(
-			"用法：team-action.ts --json-stdin 或 team-action.ts <status|board|work|config-get|submit|init|pause|add|assign|card|sync|unbind|member|budget|claim|verdict|merge|finish|rework|config-update> [参数...]",
+			"用法：team-action.ts --json-stdin 或 team-action.ts <status|board|work|config-get|pre-review|collab|resource|submit|init|pause|add|assign|card|sync|unbind|member|budget|claim|verdict|merge|finish|rework|config-update> [参数...]",
 		);
 	}
 
@@ -344,6 +344,50 @@ export function parseCliRequest(argv: string[], stdinText?: () => string): AgyAc
 			},
 			channel: "cli",
 		};
+	}
+
+	if (op === "pre-review") {
+		const action = a || "status";
+		return {
+			op,
+			args: {
+				action,
+				...(b !== undefined ? { summary: b } : {}),
+				...(c !== undefined ? { test_notes: c } : {}),
+			},
+			channel: "cli",
+		};
+	}
+
+	if (op === "collab") {
+		const action = a || "list";
+		if (action === "list") return { op, args: { action }, channel: "cli" };
+		if (action === "submit") {
+			if (!b) throw new Error("用法: collab submit <req_type> [title] [message]");
+			return { op, args: { action, req_type: b, ...(c !== undefined ? { title: c } : {}), ...(d !== undefined ? { message: argv.slice(4).join(" ") } : {}) }, channel: "cli" };
+		}
+		if (action === "defer_dispatch") {
+			return { op, args: { action, reason: argv.slice(2).join(" ") }, channel: "cli" };
+		}
+		if (action === "propose_recovery") {
+			if (!b) throw new Error("用法: collab propose_recovery <单号> [说明]");
+			return { op, args: { action, request_id: parsePositiveInt(b, "合入单号"), ...(c !== undefined ? { reason: argv.slice(3).join(" ") } : {}) }, channel: "cli" };
+		}
+		if (!b) throw new Error(`用法: collab ${action} <collab_id> [回复说明]`);
+		return { op, args: { action, collab_id: parsePositiveInt(b, "协作请求编号"), ...(c !== undefined ? { reply: argv.slice(3).join(" ") } : {}) }, channel: "cli" };
+	}
+
+	if (op === "resource") {
+		const action = a || "status";
+		if (action === "status") return { op, args: { action }, channel: "cli" };
+		if (action === "request") {
+			return { op, args: { action, kind: b || "build", ...(c !== undefined ? { note: argv.slice(3).join(" ") } : {}) }, channel: "cli" };
+		}
+		if (!b) throw new Error(`用法: resource ${action} <lease_id|build|regression>`);
+		if (action === "release" && (b === "build" || b === "regression")) {
+			return { op, args: { action, kind: b }, channel: "cli" };
+		}
+		return { op, args: { action, lease_id: parsePositiveInt(b, "资源租约编号") }, channel: "cli" };
 	}
 
 	// Pass unknown or forbidden ops through executeAgyAction so unified errors apply.

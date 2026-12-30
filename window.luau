@@ -757,6 +757,101 @@ local function handle_prompt_op(cx: WindowCx, url: string)
 			end
 			reply(tcx, { mode = mode, json_text = raw })
 		end)
+	elseif op == "recover_extend" then
+		local id_str = parse_query_param(url, "id") or ""
+		local id_num = tonumber(id_str)
+		local branch = parse_query_param(url, "branch") or ""
+		if id_num == nil then
+			return
+		end
+		cx:pick({
+			items = {
+				{
+					label = t("window.pick_extend_1"),
+					detail = t("window.pick_extend_1_desc"),
+					icon = "repeat",
+					extra = 1,
+				},
+				{
+					label = t("window.pick_extend_2"),
+					detail = t("window.pick_extend_2_desc"),
+					icon = "repeat",
+					extra = 2,
+				},
+			},
+			placeholder = t("window.pick_extend_ph", { id = id_str, branch = branch }),
+			icon = "repeat",
+			action = t("window.pick_extend_act"),
+		}):next(function(chosen: any, _err: string?, tcx: WindowCx?)
+			if not tcx or type(chosen) ~= "table" then
+				return
+			end
+			local extra = tonumber(chosen.extra) or 1
+			tcx:prompt({
+				placeholder = t("window.prompt_extend_note_ph"),
+				icon = "repeat",
+				action = t("window.prompt_extend_note_act"),
+			}):next(function(text: string?, _perr: string?, pcx: WindowCx?)
+				if not pcx or text == nil then
+					return
+				end
+				reply(pcx, {
+					id = id_num,
+					head = parse_query_param(url, "head"),
+					extra_rounds = extra,
+					note = trim(text),
+				})
+			end)
+		end)
+	elseif op == "recover_safety_return" then
+		local id_str = parse_query_param(url, "id") or ""
+		local id_num = tonumber(id_str)
+		local branch = parse_query_param(url, "branch") or ""
+		if id_num == nil then
+			return
+		end
+		cx:pick({
+			items = {
+				{
+					label = t("window.pick_safety_ret_yes"),
+					detail = t("window.pick_safety_ret_yes_desc"),
+					icon = "warn",
+					confirm = true,
+				},
+				{
+					label = t("window.pick_safety_ret_no"),
+					detail = t("window.pick_safety_ret_no_desc"),
+					icon = "x",
+					confirm = false,
+				},
+			},
+			placeholder = t("window.pick_safety_ret_ph", { id = id_str, branch = branch }),
+			icon = "warn",
+			action = t("window.pick_safety_ret_act"),
+		}):next(function(chosen: any, _err: string?, tcx: WindowCx?)
+			if not tcx or type(chosen) ~= "table" or chosen.confirm ~= true then
+				return
+			end
+			tcx:prompt({
+				placeholder = t("window.prompt_safety_note_ph"),
+				icon = "warn",
+				action = t("window.prompt_safety_note_act"),
+			}):next(function(text: string?, _perr: string?, pcx: WindowCx?)
+				if not pcx or text == nil then
+					return
+				end
+				local note = trim(text)
+				if note == "" then
+					pcx:toast("warning", t("window.toast_empty_input"))
+					return
+				end
+				reply(pcx, {
+					id = id_num,
+					head = parse_query_param(url, "head"),
+					note = note,
+				})
+			end)
+		end)
 	end
 end
 
@@ -798,7 +893,8 @@ local function model_fast(model: string?): boolean?
 end
 
 local function team_agent(cx: WindowCx, a: any): any
-	if not a or a.state == "exited" or not a.pid or not a.cwd or a.cwd == "" then return nil end
+	if not a or not a.cwd or a.cwd == "" then return nil end
+	if a.state ~= "exited" and not a.pid then return nil end
 	local omp = if type(a.omp_session_file) == "string" then string.match(a.omp_session_file, "([%x%-]+)%.jsonl$") else nil
 	if not omp then
 		local cmd = if type(a.command) == "string" then string.lower(a.command) else ""
@@ -825,7 +921,8 @@ local function team_agent(cx: WindowCx, a: any): any
 		-- team.ts + agy_session.py authoritatively verify the live agy.exe + acp-server-*.log identity.
 		if not is_agy and not is_tern_acp then return nil end
 	end
-	return {pane = a.pane, pty = a.pid, cwd = a.cwd, state = a.state, omp = omp}
+	local last_msg = if type(a.last_message) == "string" and a.last_message ~= "" then string.sub(a.last_message, 1, 500) else nil
+	return {pane = a.pane, pty = a.pid or 0, cwd = a.cwd, state = a.state, omp = omp, last_message = last_msg, delivery_error = a.delivery_error}
 end
 
 local function live_team_agent(cx: WindowCx, pane: number): any
@@ -933,16 +1030,24 @@ local function team_tick(cx: WindowCx?)
 end
 next_tick = tern.timer(500, team_tick)
 
+local state_debounce: TimerHandle? = nil
 tern.on("agent_state", function(ev: AgentStateEvent, cx: WindowCx)
 	local a = live_team_agent(cx, ev.pane)
-	if a and a.omp then return end
-	turn_generation[ev.pane] = (turn_generation[ev.pane] or 0) + 1
-	if ev.new ~= "working" then
-		agy.finished(ev.pane)
-	elseif a and next_tick then
-		-- Resolve the active UUID immediately instead of waiting for the next heartbeat.
-		next_tick:cancel()
-		team_tick(cx)
+	if not a then return end
+	if not a.omp then
+		turn_generation[ev.pane] = (turn_generation[ev.pane] or 0) + 1
+		if ev.new ~= "working" then
+			agy.finished(ev.pane)
+		end
+	end
+	if ev.old ~= ev.new then
+		if state_debounce then state_debounce:cancel() end
+		state_debounce = tern.timer(150, function(tcx: WindowCx?)
+			state_debounce = nil
+			if not tcx then return end
+			if next_tick then next_tick:cancel() end
+			team_tick(tcx)
+		end)
 	end
 end)
 

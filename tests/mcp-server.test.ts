@@ -115,6 +115,9 @@ test("mcp-server stdio roundtrip: handshake, tool/prompt catalogs, read-only unb
 				{ jsonrpc: "2.0", id: 16, method: "nonexistent/method" },
 				{ jsonrpc: "2.0", id: 50, method: "tools/call", params: { name: "merge_init", arguments: { cwd: uninitRepo, bind_current: true } } },
 				{ jsonrpc: "2.0", id: 51, method: "prompts/get", params: { name: "merge-init", arguments: { bind_current: "true" } } },
+				{ jsonrpc: "2.0", id: 17, method: "tools/call", params: { name: "merge_pre_review", arguments: { cwd: uninitRepo, action: "status" } } },
+				{ jsonrpc: "2.0", id: 18, method: "tools/call", params: { name: "merge_collab", arguments: { cwd: uninitRepo, action: "list" } } },
+				{ jsonrpc: "2.0", id: 19, method: "tools/call", params: { name: "merge_resource", arguments: { cwd: uninitRepo, action: "status" } } },
 				"{bad-json",
 			],
 			{ cwd: mainRepo },
@@ -122,8 +125,8 @@ test("mcp-server stdio roundtrip: handshake, tool/prompt catalogs, read-only unb
 
 		expect(res.code).toBe(0);
 		expect(res.stderr).toBe("");
-		// The initialized notification produces no response.
-		expect(res.responses.length).toBe(19);
+		// Notification #2 produces no response: 22 total responses for 23 inputs
+		expect(res.responses.length).toBe(22);
 
 		const byId = new Map(res.responses.filter(r => r.id !== null).map(r => [r.id, r]));
 
@@ -132,9 +135,10 @@ test("mcp-server stdio roundtrip: handshake, tool/prompt catalogs, read-only unb
 		expect(byId.get(1).result.serverInfo.name).toBe("tern-omp-merge");
 		expect(byId.get(2).result).toEqual({});
 
-		// All supported tools, zero human-only governance tools
+		// Tools list: exact 20 unique tools, zero human-only governance tools
 		const toolNames = byId.get(3).result.tools.map((t: any) => t.name);
 		expect(new Set(toolNames).size).toBe(toolNames.length);
+		expect(toolNames.length).toBe(20);
 		for (const required of [
 			"merge_init",
 			"merge_queue_status",
@@ -153,6 +157,9 @@ test("mcp-server stdio roundtrip: handshake, tool/prompt catalogs, read-only unb
 			"todo_sync_board",
 			"todo_unbind",
 			"merge_my_work",
+			"merge_pre_review",
+			"merge_collab",
+			"merge_resource",
 		]) {
 			expect(toolNames).toContain(required);
 		}
@@ -160,6 +167,7 @@ test("mcp-server stdio roundtrip: handshake, tool/prompt catalogs, read-only unb
 			"merge_approve",
 			"merge_reject",
 			"merge_requeue",
+			"merge_recover",
 			"merge_judge",
 			"merge_resume",
 			"merge_join",
@@ -208,6 +216,15 @@ test("mcp-server stdio roundtrip: handshake, tool/prompt catalogs, read-only unb
 		const uninitWork = parseToolPayload(byId.get(9));
 		expect(uninitWork.isError).toBe(false);
 		expect(uninitWork.data.initialized).toBe(false);
+		const uninitPre = parseToolPayload(byId.get(17));
+		expect(uninitPre.isError).toBe(false);
+		expect(uninitPre.data.initialized).toBe(false);
+		const uninitCollab = parseToolPayload(byId.get(18));
+		expect(uninitCollab.isError).toBe(false);
+		expect(uninitCollab.data.initialized).toBe(false);
+		const uninitRes = parseToolPayload(byId.get(19));
+		expect(uninitRes.isError).toBe(false);
+		expect(uninitRes.data.initialized).toBe(false);
 		expect(existsSync(path.join(uninitRepo, ".git", "omp-merge-queue"))).toBe(false);
 
 		// Initialized repo unbound read-only on dev branch succeeds
@@ -426,6 +443,8 @@ test("mcp-server stdio roundtrip with compliant bound agy sessions executes dev/
 				{ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "merge_my_work", arguments: { cwd: devRepo } } },
 				{ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "merge_config_update", arguments: { cwd: devRepo, max_rounds: 5 } } },
 				{ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "merge_submit", arguments: { cwd: devRepo, summary: "add feature v42" } } },
+				{ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "merge_collab", arguments: { cwd: devRepo, action: "submit", req_type: "plan_confirm", title: "confirm API", message: "is signature ok?" } } },
+				{ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "merge_resource", arguments: { cwd: devRepo, action: "request", kind: "build", note: "compile feature" } } },
 			],
 			{
 				cwd: devRepo,
@@ -442,6 +461,10 @@ test("mcp-server stdio roundtrip with compliant bound agy sessions executes dev/
 		expect(d.get(3)!.isError).toBe(false);
 		const reqId = d.get(3)!.data.request.id;
 		expect(d.get(3)!.data.request.status).toBe("QUEUED");
+		expect(d.get(4)!.isError).toBe(false);
+		const collabId = d.get(4)!.data.request.id;
+		expect(d.get(5)!.isError).toBe(false);
+		const leaseId = d.get(5)!.data.lease.id;
 
 		// 3) Main bound session: claim -> verdict(approved, no judge) -> merge -> finish -> todo_assign_existing -> todo_unbind -> rework
 		// Refresh heartbeat so it stays <20s
@@ -457,6 +480,10 @@ test("mcp-server stdio roundtrip with compliant bound agy sessions executes dev/
 				{ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "todo_assign_existing", arguments: { cwd: mainRepo, task_id: task2Id, branch: "feat/bound-dev", note: "please handle edge cases" } } },
 				{ jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "todo_unbind", arguments: { cwd: mainRepo, task_id: task2Id, requeue_board: true, note: "reprioritize" } } },
 				{ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "merge_issue_rework", arguments: { cwd: mainRepo, source_branch: "feat/bound-dev", feedback: "add extra unit test" } } },
+				{ jsonrpc: "2.0", id: 8, method: "tools/call", params: { name: "merge_collab", arguments: { cwd: mainRepo, action: "reply", collab_id: collabId, reply: "API approved" } } },
+				{ jsonrpc: "2.0", id: 9, method: "tools/call", params: { name: "merge_resource", arguments: { cwd: mainRepo, action: "grant", lease_id: leaseId } } },
+				{ jsonrpc: "2.0", id: 10, method: "tools/call", params: { name: "merge_resource", arguments: { cwd: mainRepo, action: "release", lease_id: leaseId } } },
+				{ jsonrpc: "2.0", id: 11, method: "tools/call", params: { name: "merge_queue_status", arguments: { cwd: mainRepo, request_id: reqId, include_stats: true } } },
 			],
 			{
 				cwd: mainRepo,
@@ -480,6 +507,15 @@ test("mcp-server stdio roundtrip with compliant bound agy sessions executes dev/
 		expect(m2.get(6)!.data.task.status).toBe("PENDING");
 		expect(m2.get(7)!.isError).toBe(false);
 		expect(m2.get(7)!.data.request.status).toBe("CHANGES_REQUESTED");
+		expect(m2.get(8)!.isError).toBe(false);
+		expect(m2.get(8)!.data.request.status).toBe("REPLIED");
+		expect(m2.get(9)!.isError).toBe(false);
+		expect(m2.get(9)!.data.lease.status).toBe("GRANTED");
+		expect(m2.get(10)!.isError).toBe(false);
+		expect(m2.get(10)!.data.lease.status).toBe("RELEASED");
+		expect(m2.get(11)!.isError).toBe(false);
+		expect(m2.get(11)!.data.request_detail.request.id).toBe(reqId);
+		expect(m2.get(11)!.data.stats.overall.completed_tasks).toBeGreaterThanOrEqual(1);
 	} finally {
 		rmSync(tmp, { recursive: true, force: true });
 	}

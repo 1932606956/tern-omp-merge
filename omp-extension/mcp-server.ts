@@ -1,5 +1,6 @@
 import { createInterface } from "node:readline";
 import { executeAgyAction, type AgyCoreDeps } from "./agy-core";
+import { COLLAB_REQ_TYPES, REWORK_CATEGORIES } from "./v3-engine";
 
 const SERVER_INFO = {
 	name: "tern-omp-merge",
@@ -55,10 +56,14 @@ export const MCP_TOOLS: ReadonlyArray<McpToolDef> = [
 	{
 		name: "merge_queue_status",
 		description:
-			"只读查询当前仓库共享的多分支串行审校合入队列状态、在线工作树绑定与门禁配置（全分支、未绑定、未初始化仓库均可调用，不写库）。",
+			"只读查询当前仓库共享的多分支串行审校合入队列状态、在线工作树绑定、自动值守可观测性（看门狗/资源槽位/协作请求）与门禁配置；支持 request_id 查单据详情与 include_stats 查质量统计（全分支、未绑定、未初始化仓库均可调用，不写库）。",
 		inputSchema: {
 			type: "object",
-			properties: { cwd: CWD_PROP },
+			properties: {
+				cwd: CWD_PROP,
+				request_id: { type: "integer", minimum: 1, description: "可选：查询指定单据的完整任务链历史、结构化阻断项与审计事件" },
+				include_stats: { type: "boolean", description: "可选：设为 true 时附带团队质量与返工归因统计" },
+			},
 			additionalProperties: false,
 		},
 	},
@@ -114,6 +119,25 @@ export const MCP_TOOLS: ReadonlyArray<McpToolDef> = [
 				todo_cooldown_sec: { type: "integer", minimum: 0 },
 				todo_file: { type: "string" },
 				stale_lock_ttl_sec: { type: "integer", minimum: 1 },
+				round_policy: { type: "string", enum: ["legacy", "categorized"] },
+				max_dev_reviews: { type: "integer", minimum: 1, maximum: 20 },
+				max_review_missed: { type: "integer", minimum: 0, maximum: 10 },
+				max_base_changed: { type: "integer", minimum: 0, maximum: 10 },
+				max_evidence_supplements: { type: "integer", minimum: 0, maximum: 10 },
+				max_infra_retries: { type: "integer", minimum: 0, maximum: 5 },
+				max_total_rounds: { type: "integer", minimum: 1, maximum: 30 },
+				pre_review_enabled: { type: "boolean" },
+				pre_review_required: { type: "boolean" },
+				pre_review_max_rounds: { type: "integer", minimum: 1, maximum: 10 },
+				pre_review_timeout_sec: { type: "integer", minimum: 10, maximum: 600 },
+				pre_review_max_concurrency: { type: "integer", minimum: 1, maximum: 8 },
+				watchdog_enabled: { type: "boolean" },
+				watchdog_interval_sec: { type: "integer", minimum: 5, maximum: 300 },
+				watchdog_stall_sec: { type: "integer", minimum: 15, maximum: 3600 },
+				wake_coalesce_sec: { type: "integer", minimum: 0, maximum: 30 },
+				resource_build_slots: { type: "integer", minimum: 0, maximum: 16 },
+				resource_regression_exclusive: { type: "boolean" },
+				resource_lease_warn_sec: { type: "integer", minimum: 60, maximum: 14400 },
 				reset_defaults: { type: "boolean" },
 				reason: { type: "string", description: "本次配置变更说明（写入审计日志）" },
 				import_payload: { type: "object", description: "tern-omp-merge-config/v1 可移植配置对象" },
@@ -171,7 +195,7 @@ export const MCP_TOOLS: ReadonlyArray<McpToolDef> = [
 	{
 		name: "merge_review_verdict",
 		description:
-			"仅主分支在线绑定 agy 会话可用：提交代码审校结论（approved / changes_requested / blocked_human）；仓库开启原生 judge 时 approved 自动经由操作者本机 judge 模型复核。",
+			"仅主分支在线绑定 agy 会话可用：提交代码审校结论（approved / changes_requested / blocked_human），支持结构化 findings[] 与 rework_category 分类归因；仓库开启原生 judge 时 approved 自动经由操作者本机 judge 模型复核。",
 		inputSchema: {
 			type: "object",
 			properties: {
@@ -179,6 +203,25 @@ export const MCP_TOOLS: ReadonlyArray<McpToolDef> = [
 				request_id: { type: "integer", minimum: 1, description: "合入单据编号" },
 				verdict: { type: "string", enum: ["approved", "changes_requested", "blocked_human"] },
 				feedback: { type: "string", description: "结构化审校意见、行为验证与风险说明（勿附密钥或源码）" },
+				rework_category: { type: "string", enum: [...REWORK_CATEGORIES], description: "可选：无 findings 时指定的默认返工归因分类" },
+				findings: {
+					type: "array",
+					description: "可选：本轮一次性汇总的全部结构化阻断项或建议项",
+					items: {
+						type: "object",
+						properties: {
+							id: { type: "string" },
+							category: { type: "string", enum: [...REWORK_CATEGORIES] },
+							severity: { type: "string", enum: ["blocking", "advisory"] },
+							related_finding_ids: { type: "array", items: { type: "string" } },
+							description: { type: "string" },
+							evidence: { type: "string" },
+							acceptance: { type: "string" },
+						},
+						required: ["id", "description"],
+						additionalProperties: false,
+					},
+				},
 			},
 			required: ["request_id", "verdict", "feedback"],
 			additionalProperties: false,
@@ -320,10 +363,70 @@ export const MCP_TOOLS: ReadonlyArray<McpToolDef> = [
 	{
 		name: "merge_my_work",
 		description:
-			"只读查看当前工作树分支绑定的活跃看板任务（todo_tasks）与待返工合入单（CHANGES_REQUESTED），开发分支开工或返工前优先调用。",
+			"只读查看当前工作树分支绑定的活跃看板任务（todo_tasks）、待返工/阻断合入单、任务链预算、最新预审结果、开放协作请求与资源租约。",
 		inputSchema: {
 			type: "object",
 			properties: { cwd: CWD_PROP },
+			additionalProperties: false,
+		},
+	},
+	{
+		name: "merge_pre_review",
+		description:
+			"开发阶段独立只读预审通道（不占用正式返工轮次，不创建额外工作树）：action=status 全分支只读查询（未初始化零写库）；action=run 仅开发分支在线绑定会话发起候选提交预审。",
+		inputSchema: {
+			type: "object",
+			properties: {
+				cwd: CWD_PROP,
+				action: { type: "string", enum: ["status", "run"], description: "默认 status" },
+				candidate_sha: { type: "string", description: "status 模式可选：指定查询的候选 SHA" },
+				summary: { type: "string", description: "run 模式可选：变更摘要" },
+				test_notes: { type: "string", description: "run 模式可选：自测与验证结果" },
+				contract: { type: "string", description: "run 模式可选：验收契约" },
+				write_scope: { type: "array", items: { type: "string" }, description: "run 模式可选：独占写入范围路径前缀" },
+			},
+			additionalProperties: false,
+		},
+	},
+	{
+		name: "merge_collab",
+		description:
+			"团队成员与主控的结构化协作请求通道（不要求工作树干净或提交代码）：list 只读（未初始化零写库）；开发分支 submit；主分支 reply/resolve/close/escalate_human/defer_dispatch/propose_recovery（恢复提案只登记待人工确认，不自动解除人工锁）。",
+		inputSchema: {
+			type: "object",
+			properties: {
+				cwd: CWD_PROP,
+				action: {
+					type: "string",
+					enum: ["list", "submit", "reply", "resolve", "close", "escalate_human", "defer_dispatch", "propose_recovery"],
+					description: "默认 list",
+				},
+				req_type: { type: "string", enum: COLLAB_REQ_TYPES.filter(t => t !== "recovery_proposal"), description: "submit 必填：协作请求类型" },
+				title: { type: "string", description: "submit 可选：简短标题" },
+				message: { type: "string", description: "submit/propose_recovery 可选：请求说明" },
+				payload: { type: "object", description: "submit 可选：附加结构化数据" },
+				collab_id: { type: "integer", minimum: 1, description: "reply/resolve/close/escalate_human 必填：协作请求编号" },
+				reply: { type: "string", description: "reply/resolve/close/escalate_human 可选：主控回复内容" },
+				reason: { type: "string", description: "defer_dispatch/propose_recovery 可选：原因说明" },
+				request_id: { type: "integer", minimum: 1, description: "propose_recovery 必填：待恢复单据编号" },
+				extra_rounds: { type: "integer", minimum: 1, maximum: 5, description: "propose_recovery 可选：建议追加返工额度" },
+			},
+			additionalProperties: false,
+		},
+	},
+	{
+		name: "merge_resource",
+		description:
+			"通用编测资源槽位协调通道（普通编译默认并发 2，重型回归独占互斥，主分支合入验证自动纳管）：status 只读（未初始化零写库）；开发分支 request/release；主分支 grant/release/cancel/force_release。",
+		inputSchema: {
+			type: "object",
+			properties: {
+				cwd: CWD_PROP,
+				action: { type: "string", enum: ["status", "request", "release", "grant", "cancel", "force_release"], description: "默认 status" },
+				kind: { type: "string", enum: ["build", "regression"], description: "request 或开发分支按类型 release 时使用" },
+				lease_id: { type: "integer", minimum: 1, description: "grant/release/cancel/force_release 使用的资源租约编号" },
+				note: { type: "string", description: "request 可选：用途说明" },
+			},
 			additionalProperties: false,
 		},
 	},
@@ -347,6 +450,9 @@ const TOOL_TO_OP: Record<string, string> = {
 	todo_sync_board: "sync",
 	todo_unbind: "unbind",
 	merge_my_work: "work",
+	merge_pre_review: "pre-review",
+	merge_collab: "collab",
+	merge_resource: "resource",
 };
 
 export const MCP_PROMPTS: ReadonlyArray<McpPromptDef> = [

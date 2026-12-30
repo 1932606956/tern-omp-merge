@@ -28,6 +28,9 @@ Use the `tern-omp-merge` MCP tools directly (always pass `cwd` if working outsid
 | Issue active rework (`/merge-rework`) | Main branch (bound) | `merge_issue_rework` |
 | Launch/resume dev member (`/merge-member`) | Main branch (bound) | `merge_start_member` |
 | Safe config update / preview (`/merge-config`) | Main branch (bound) | `merge_config_update` |
+| Independent read-only pre-review (`status` / `run`) | `status` read-only / `run` dev (bound) | `merge_pre_review` |
+| Structured collaboration requests (`list`/`submit`/`reply`/`defer_dispatch`/`propose_recovery`) | `list` read-only / `submit` dev / others main (bound) | `merge_collab` |
+| Build & regression resource leases (`status`/`request`/`release`/`grant`/`force_release`) | `status` read-only / `request` dev / `grant` main (bound) | `merge_resource` |
 
 ## First use
 
@@ -41,6 +44,8 @@ Set `bind_current: true` only if the user also asks to bind this session during 
 2. Sync with the target integration branch before editing without overwriting uncommitted work. Never edit `TODO.md` on a feature branch.
 3. Implement changes, run local tests, and create a local `git commit` so `git status` is completely clean.
 4. Call `merge_submit` with a concise `summary` and optional `test_notes`. Never run `git push`.
+   - If blocked waiting on main-branch confirmation, interface coordination, or build failure, call `merge_collab(action="submit", ...)` (dirty worktree allowed).
+   - Coordinate compiles/tests via `merge_resource` (`build` default 2 slots, `regression` exclusive). If `pre_review_required=true`, pass `merge_pre_review(action="run")` for the exact HEAD before calling `merge_submit`.
 
 ## Main Branch Serial Review & Merge Workflow
 

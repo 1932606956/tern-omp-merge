@@ -203,7 +203,6 @@ export async function judgeReport(
 			review_detail: buildDetail({ reason, suggested_evidence: suggested }),
 		};
 	}
-
 	const timeout = AbortSignal.timeout(30_000);
 	const signal = parent ? AbortSignal.any([parent, timeout]) : timeout;
 	signal.throwIfAborted();
@@ -219,7 +218,20 @@ export async function judgeReport(
 		...(sensitiveApplicable ? { sensitive } : {}),
 		...(tiered ? { route: tieredQuestions.route } : {}),
 	};
-	const result = await client.judge({ state, questions: checks }, { signal });
+	let result: Awaited<ReturnType<typeof client.judge>>;
+	try {
+		result = await client.judge({ state, questions: checks }, { signal });
+	} catch (err) {
+		const msg = err instanceof Error ? err.message : String(err);
+		const isTransient = /timeout|abort|timed out|network|econn|enotfound|429|502|503|504|500|fetch failed/i.test(msg);
+		return {
+			approved: false,
+			infra_error: isTransient,
+			followup: "blocked_human",
+			reason: isTransient ? "judge 服务超时或暂不可用" : "judge 调用失败",
+			review_detail: buildDetail({ risk_route: "invalid", reason: isTransient ? "judge 服务超时或暂不可用" : "judge 调用失败" }),
+		};
+	}
 	signal.throwIfAborted();
 	if (result.gatewayRoute) {
 		const reason = "judge 实际路由或角色变化";

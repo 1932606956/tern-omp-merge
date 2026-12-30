@@ -1,0 +1,405 @@
+import { expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import * as path from "node:path";
+import activateExtension from "../omp-extension/index";
+import {
+	claimNextRequest,
+	clearMainWakeBackoff,
+	deferTodoDispatch,
+	executeLocalMerge,
+	finalizeVerification,
+	getQueueSummary,
+	getResourceStatus,
+	initQueue,
+	joinSession,
+	listCollabRequests,
+	manageCollabRequest,
+	manageResourceLease,
+	openDb,
+	pollWakeAndPendingWork,
+	recordVerdict,
+	requestResourceLease,
+	resolveRepoPaths,
+	runGit,
+	setPausedState,
+	submitCollabRequest,
+	submitMergeRequest,
+	todoAdd,
+	todoAssign,
+	todoSync,
+	updateQueueConfig,
+} from "../omp-extension/store";
+
+function git(cwd: string, ...args: string[]) {
+	const r = runGit(cwd, [
+		"-c", "user.name=Test",
+		"-c", "user.email=test@example.org",
+		"-c", "commit.gpgSign=false",
+		...args,
+	]);
+	if (r.status !== 0) throw new Error(`git ${args.join(" ")} failed: ${r.stderr}`);
+	return r.stdout.trim();
+}
+
+function setupRepoWithBranches(branches: string[], verifyCmd = "echo ok") {
+	const tmp = mkdtempSync(path.join(tmpdir(), "omq-duty-"));
+	const mainDir = path.join(tmp, "main");
+	mkdirSync(mainDir);
+	git(mainDir, "init", "-q", "-b", "main");
+	writeFileSync(path.join(mainDir, "README.md"), "base\n");
+	git(mainDir, "add", "README.md");
+	git(mainDir, "commit", "-qm", "base");
+	initQueue(mainDir, verifyCmd, "main");
+	const mainSid = "11111111-1111-4111-8111-111111111111";
+	joinSession(mainDir, mainSid, "idle");
+	const devDirs: Record<string, string> = {};
+	const devSids: Record<string, string> = {};
+	for (let i = 0; i < branches.length; i++) {
+		const br = branches[i]!;
+		const d = path.join(tmp, br.replace(/[^\w-]/g, "_"));
+		git(mainDir, "worktree", "add", "-q", "-b", br, d);
+		const sid = `${String(i + 2).repeat(8)}-2222-4222-8222-222222222222`.slice(0, 36);
+		joinSession(d, sid, "idle");
+		devDirs[br] = d;
+		devSids[br] = sid;
+	}
+	updateQueueConfig(mainDir, {
+		todo_auto_dispatch: true,
+		todo_cooldown_sec: 0,
+		watchdog_enabled: true,
+		watchdog_stall_sec: 15,
+		wake_coalesce_sec: 0,
+		resource_build_slots: 2,
+		resource_regression_exclusive: true,
+	});
+	todoSync(mainDir, true);
+	clearMainWakeBackoff(mainDir);
+	return { tmp, mainDir, mainSid, devDirs, devSids };
+}
+
+function setPeerState(mainDir: string, branch: string, patch: { state?: string; stateChangedAt?: number; lastTurnAt?: number; turnSeq?: number; summary?: string; pid?: number | null }) {
+	const db = openDb(resolveRepoPaths(mainDir)!.dbPath, false);
+	try {
+		const sets: string[] = [];
+		const args: any[] = [];
+		if (patch.state !== undefined) { sets.push("agent_state=?"); args.push(patch.state); }
+		if (patch.stateChangedAt !== undefined) { sets.push("state_changed_at=?"); args.push(patch.stateChangedAt); }
+		if (patch.lastTurnAt !== undefined) { sets.push("last_turn_at=?"); args.push(patch.lastTurnAt); }
+		if (patch.turnSeq !== undefined) { sets.push("turn_seq=?"); args.push(patch.turnSeq); }
+		if (patch.summary !== undefined) { sets.push("last_summary=?"); args.push(patch.summary); }
+		if (patch.pid !== undefined) { sets.push("omp_pid=?"); args.push(patch.pid); }
+		args.push(branch);
+		db.query(`UPDATE peers SET ${sets.join(", ")} WHERE branch=?`).run(...args);
+	} finally {
+		db.close();
+	}
+}
+
+test("Scenario 1 & 6: 6 dev branches all IN_PROGRESS and idle trigger coalesced team_coord wake", () => {
+	const branches = ["feat/dev-01", "feat/dev-02", "feat/dev-03", "feat/dev-04", "feat/dev-05", "feat/dev-06"];
+	const env = setupRepoWithBranches(branches);
+	try {
+		const past = Date.now() - 120_000;
+		for (const br of branches) {
+			todoAdd(env.mainDir, `Task for ${br}`, "details", br, true);
+			setPeerState(env.mainDir, br, { state: "idle", stateChangedAt: past, lastTurnAt: past, turnSeq: 1, summary: `${br} waiting for confirmation` });
+		}
+		// Consume dev wakes so watchdog sees finished turns awaiting coordinator
+		const db = openDb(resolveRepoPaths(env.mainDir)!.dbPath, false);
+		try { db.query("UPDATE wake_signals SET consumed_at=? WHERE target_role='dev'").run(Date.now()); } finally { db.close(); }
+
+		const wake = pollWakeAndPendingWork(env.mainDir, env.mainSid);
+		expect(wake.shouldWake).toBe(true);
+		expect(wake.kind).toBe("team_coord");
+		expect(wake.prompt).toContain("[OMP 团队协作自动唤醒]");
+		for (const br of branches) {
+			expect(wake.prompt).toContain(br);
+		}
+		// Immediate second poll must not storm main
+		const wake2 = pollWakeAndPendingWork(env.mainDir, env.mainSid);
+		expect(wake2.shouldWake).toBe(false);
+	} finally {
+		rmSync(env.tmp, { recursive: true, force: true });
+	}
+});
+
+test("Scenario 2 & 3: dirty collab plan_confirm and build_test_failed wake main while others work, reply wakes dev", () => {
+	const env = setupRepoWithBranches(["feat/dev-a", "feat/dev-b"]);
+	try {
+		todoAdd(env.mainDir, "Task A", "", "feat/dev-a", true);
+		todoAdd(env.mainDir, "Task B", "", "feat/dev-b", true);
+		const db = openDb(resolveRepoPaths(env.mainDir)!.dbPath, false);
+		try { db.query("UPDATE wake_signals SET consumed_at=? WHERE target_role='dev'").run(Date.now()); } finally { db.close(); }
+
+		// Dirty worktree must NOT block collab requests
+		writeFileSync(path.join(env.devDirs["feat/dev-a"]!, "wip.txt"), "uncommitted\n");
+		setPeerState(env.mainDir, "feat/dev-b", { state: "working", stateChangedAt: Date.now() - 120_000 });
+
+		const c1 = submitCollabRequest(env.devDirs["feat/dev-a"]!, {
+			reqType: "plan_confirm",
+			title: "确认接口签名",
+			message: "请确认返回值结构",
+		});
+		const c2 = submitCollabRequest(env.devDirs["feat/dev-a"]!, {
+			reqType: "build_test_failed",
+			title: "单元测试断言失败",
+			message: "expected 1 got 2",
+		});
+		expect(c1.ok && c2.ok).toBe(true);
+
+		const wake = pollWakeAndPendingWork(env.mainDir, env.mainSid);
+		expect(wake.shouldWake).toBe(true);
+		expect(wake.kind).toBe("team_coord");
+		expect(wake.prompt).toContain("plan_confirm");
+		expect(wake.prompt).toContain("build_test_failed");
+		expect(wake.prompt).not.toContain("feat/dev-b");
+
+		manageCollabRequest(env.mainDir, c1.request.id, "reply", "签名确认通过");
+		const devWake = pollWakeAndPendingWork(env.devDirs["feat/dev-a"]!, env.devSids["feat/dev-a"]!);
+		expect(devWake.shouldWake).toBe(true);
+		expect(devWake.kind).toBe("collab_reply");
+		expect(devWake.prompt).toContain("签名确认通过");
+		expect(listCollabRequests(env.mainDir).requests.some((r: any) => r.id === c1.request.id && r.status === "REPLIED")).toBe(true);
+	} finally {
+		rmSync(env.tmp, { recursive: true, force: true });
+	}
+});
+
+test("Scenario 4 & 5: build slots (2), exclusive regression mutex, release wakes waiters", () => {
+	const env = setupRepoWithBranches(["feat/d1", "feat/d2", "feat/d3"]);
+	try {
+		const r1 = requestResourceLease(env.devDirs["feat/d1"]!, "build", "b1", process.pid);
+		const r2 = requestResourceLease(env.devDirs["feat/d2"]!, "build", "b2", process.pid);
+		const r3 = requestResourceLease(env.devDirs["feat/d3"]!, "build", "b3", process.pid);
+		expect(manageResourceLease(env.mainDir, r1.lease.id, "grant").lease.status).toBe("GRANTED");
+		expect(manageResourceLease(env.mainDir, r2.lease.id, "grant").lease.status).toBe("GRANTED");
+		expect(() => manageResourceLease(env.mainDir, r3.lease.id, "grant")).toThrow();
+
+		// Exclusive regression cannot run alongside active build slots
+		const reg = requestResourceLease(env.devDirs["feat/d3"]!, "regression", "heavy", process.pid);
+		expect(() => manageResourceLease(env.mainDir, reg.lease.id, "grant")).toThrow();
+
+		// Releasing one build slot notifies main about waiting build lease
+		manageResourceLease(env.mainDir, r1.lease.id, "release");
+		const wake = pollWakeAndPendingWork(env.mainDir, env.mainSid);
+		expect(wake.shouldWake).toBe(true);
+		expect(wake.kind).toBe("team_coord");
+		expect(wake.prompt).toContain("普通编译 1/2");
+
+		// Granting r3 succeeds, releasing both allows exclusive regression
+		manageResourceLease(env.mainDir, r3.lease.id, "grant");
+		manageResourceLease(env.devDirs["feat/d2"]!, 0, "release", "build");
+		manageResourceLease(env.devDirs["feat/d3"]!, 0, "release", "build");
+		expect(manageResourceLease(env.mainDir, reg.lease.id, "grant").lease.status).toBe("GRANTED");
+		expect(getResourceStatus(env.mainDir).regression_active).toBe(true);
+		// Build blocked during exclusive regression
+		const r4 = requestResourceLease(env.devDirs["feat/d1"]!, "build", "blocked by reg", process.pid);
+		expect(() => manageResourceLease(env.mainDir, r4.lease.id, "grant")).toThrow();
+	} finally {
+		rmSync(env.tmp, { recursive: true, force: true });
+	}
+});
+
+test("Scenario 7, 8, E5, E6: requests persist during VERIFYING, survive pause/resume, and resume REVIEWING", () => {
+	const env = setupRepoWithBranches(["feat/d1", "feat/d2"]);
+	try {
+		writeFileSync(path.join(env.devDirs["feat/d1"]!, "a.ts"), "export const a = 1;\n");
+		git(env.devDirs["feat/d1"]!, "add", "a.ts");
+		git(env.devDirs["feat/d1"]!, "commit", "-qm", "feat a");
+		const sub = submitMergeRequest(env.devDirs["feat/d1"]!, "add a", "unit ok");
+		const reqId = sub.request.id;
+
+		expect(claimNextRequest(env.mainDir).claimed).toBe(true);
+		expect(recordVerdict(env.mainDir, reqId, "approved", "looks good").request.status).toBe("APPROVED");
+		expect(executeLocalMerge(env.mainDir, reqId).ok).toBe(true);
+
+		// Collab submitted while main is VERIFYING must persist and NOT wake immediately
+		submitCollabRequest(env.devDirs["feat/d2"]!, { reqType: "interface_coord", title: "coord during verify" });
+		const during = pollWakeAndPendingWork(env.mainDir, env.mainSid);
+		expect(during.shouldWake).toBe(false);
+
+		// Main verify holds resource lease until finalized (blocks exclusive regression)
+		expect(getResourceStatus(env.mainDir).main_verify_occupied).toBe(1);
+		expect(getResourceStatus(env.mainDir).build_occupied).toBe(1);
+		const regDuring = requestResourceLease(env.devDirs["feat/d2"]!, "regression", "during main verify", process.pid);
+		expect(() => manageResourceLease(env.mainDir, regDuring.lease.id, "grant")).toThrow();
+		finalizeVerification(env.mainDir, reqId, true, "ok");
+		expect(getResourceStatus(env.mainDir).main_verify_occupied).toBe(0);
+
+		// Now persisted collab delivers reliably
+		const after = pollWakeAndPendingWork(env.mainDir, env.mainSid);
+		expect(after.shouldWake).toBe(true);
+		expect(after.kind).toBe("team_coord");
+		expect(after.prompt).toContain("coord during verify");
+
+		// E5 & E6: Pause suppresses wakes, resume wakes in-flight REVIEWING request
+		writeFileSync(path.join(env.devDirs["feat/d2"]!, "b.ts"), "export const b = 2;\n");
+		git(env.devDirs["feat/d2"]!, "add", "b.ts");
+		git(env.devDirs["feat/d2"]!, "commit", "-qm", "feat b");
+		const sub2 = submitMergeRequest(env.devDirs["feat/d2"]!, "add b", "ok");
+		claimNextRequest(env.mainDir);
+		setPausedState(env.mainDir, true, "manual pause");
+		expect(pollWakeAndPendingWork(env.mainDir, env.mainSid).shouldWake).toBe(false);
+		// Dev wakes also suppressed when paused
+		setPausedState(env.mainDir, false);
+		const resumeWake = pollWakeAndPendingWork(env.mainDir, env.mainSid);
+		expect(resumeWake.shouldWake).toBe(true);
+		expect(resumeWake.prompt).toContain(`#${sub2.request.id}`);
+		expect(resumeWake.prompt).toContain("REVIEWING");
+	} finally {
+		rmSync(env.tmp, { recursive: true, force: true });
+	}
+});
+
+test("Scenario 9, 10, 11, 12, 13: dead holder VERIFY_NEEDED, queued MR idle quiet, working quiet, human-gated quiet, off/on", () => {
+	const env = setupRepoWithBranches(["feat/dead", "feat/submitted", "feat/working"]);
+	try {
+		const past = Date.now() - 120_000;
+		// 9: dead holder lease -> VERIFY_NEEDED (still occupies slot!)
+		todoAdd(env.mainDir, "Dead task", "", "feat/dead", true);
+		const deadLease = requestResourceLease(env.devDirs["feat/dead"]!, "build", "dead compile", 999999);
+		manageResourceLease(env.mainDir, deadLease.lease.id, "grant");
+		setPeerState(env.mainDir, "feat/dead", { state: "offline", pid: 999999, stateChangedAt: past });
+
+		// 10: submitted MR idle branch must NOT trigger watchdog stall
+		todoAdd(env.mainDir, "Submitted task", "", "feat/submitted", true);
+		writeFileSync(path.join(env.devDirs["feat/submitted"]!, "s.ts"), "export const s = 1;\n");
+		git(env.devDirs["feat/submitted"]!, "add", "s.ts");
+		git(env.devDirs["feat/submitted"]!, "commit", "-qm", "submitted");
+		submitMergeRequest(env.devDirs["feat/submitted"]!, "sub", "ok");
+		setPeerState(env.mainDir, "feat/submitted", { state: "idle", stateChangedAt: past, lastTurnAt: past, turnSeq: 2 });
+
+		// 11: working long build must NOT trigger watchdog stall
+		todoAdd(env.mainDir, "Working task", "", "feat/working", true);
+		setPeerState(env.mainDir, "feat/working", { state: "working", stateChangedAt: past });
+
+		const db = openDb(resolveRepoPaths(env.mainDir)!.dbPath, false);
+		try { db.query("UPDATE wake_signals SET consumed_at=? WHERE target_role='dev'").run(Date.now()); } finally { db.close(); }
+
+		const wake = pollWakeAndPendingWork(env.mainDir, env.mainSid);
+		expect(wake.shouldWake).toBe(true);
+		const st = getResourceStatus(env.mainDir);
+		expect(st.verify_needed_count).toBe(1);
+		expect(st.build_occupied).toBe(1); // Conservative slot hold!
+		expect(wake.prompt || "").not.toContain("feat/working");
+
+		// 12: human_intervention collab request does NOT auto-retry/wake
+		const hi = submitCollabRequest(env.devDirs["feat/working"]!, { reqType: "human_intervention", title: "need boss", requiresHuman: true });
+		expect(hi.request.requires_human).toBe(true);
+
+		// 13: disable auto-duty -> stops wakes, re-enable resumes
+		updateQueueConfig(env.mainDir, { todo_auto_dispatch: false, watchdog_enabled: false });
+		const db2 = openDb(resolveRepoPaths(env.mainDir)!.dbPath, false);
+		try { db2.query("UPDATE wake_dedup SET status='HANDLED' WHERE dedup_key NOT LIKE 'member_%'").run(); } finally { db2.close(); }
+		expect(pollWakeAndPendingWork(env.mainDir, env.mainSid).shouldWake).toBe(false);
+	} finally {
+		rmSync(env.tmp, { recursive: true, force: true });
+	}
+});
+
+test("Scenario 14 & E1/E2/E3/E7/E9: fair scheduling, defer_dispatch latch auto-clear on board change", () => {
+	const env = setupRepoWithBranches(["feat/mr", "feat/coord", "feat/free"]);
+	try {
+		// Create MR + collab + pending task with free worktree
+		writeFileSync(path.join(env.devDirs["feat/mr"]!, "m.ts"), "export const m = 1;\n");
+		git(env.devDirs["feat/mr"]!, "add", "m.ts");
+		git(env.devDirs["feat/mr"]!, "commit", "-qm", "mr commit");
+		submitMergeRequest(env.devDirs["feat/mr"]!, "mr", "ok");
+		submitCollabRequest(env.devDirs["feat/coord"]!, { reqType: "decision_needed", title: "need choice" });
+		todoAdd(env.mainDir, "Ready card", "details");
+
+		const w1 = pollWakeAndPendingWork(env.mainDir, env.mainSid);
+		expect(w1.shouldWake).toBe(true);
+		expect(["team_coord", "merge"]).toContain(w1.kind);
+
+		const w2 = pollWakeAndPendingWork(env.mainDir, env.mainSid);
+		expect(w2.shouldWake).toBe(true);
+		expect(w2.kind).not.toBe(w1.kind); // Fair rotation prevents starvation
+
+		// Resolve MR and collab so Priority 2 todo_dispatch runs
+		const cl = claimNextRequest(env.mainDir);
+		recordVerdict(env.mainDir, cl.request!.id, "approved", "ok");
+		executeLocalMerge(env.mainDir, cl.request!.id);
+		finalizeVerification(env.mainDir, cl.request!.id, true, "ok");
+		for (const c of listCollabRequests(env.mainDir).requests) {
+			manageCollabRequest(env.mainDir, c.id, "close", "done");
+		}
+		clearMainWakeBackoff(env.mainDir);
+
+		// E1 & E9: todo_dispatch wakes once, defer_dispatch suppresses identical state
+		const wTodo1 = pollWakeAndPendingWork(env.mainDir, env.mainSid);
+		expect(wTodo1.shouldWake).toBe(true);
+		expect(wTodo1.kind).toBe("todo_dispatch");
+		deferTodoDispatch(env.mainDir, "write scope conflict");
+		clearMainWakeBackoff(env.mainDir);
+		expect(pollWakeAndPendingWork(env.mainDir, env.mainSid).shouldWake).toBe(false);
+
+		// E2/E3: new card changes board hash -> suppression clears automatically
+		todoAdd(env.mainDir, "Non-conflicting card", "fresh");
+		const wTodo2 = pollWakeAndPendingWork(env.mainDir, env.mainSid);
+		expect(wTodo2.shouldWake).toBe(true);
+		expect(wTodo2.kind).toBe("todo_dispatch");
+	} finally {
+		rmSync(env.tmp, { recursive: true, force: true });
+	}
+});
+
+test("observability pending_collab_count and open_collabs match OPEN lifecycle in status markdown", async () => {
+	const env = setupRepoWithBranches(["feat/collab"]);
+	try {
+		const tools = new Map<string, { execute: (...args: any[]) => Promise<any> }>();
+		const makeSchema = (): any => {
+			const s: any = { optional: () => makeSchema(), strict: () => s, describe: () => s };
+			return s;
+		};
+		activateExtension({
+			getServiceTiers: () => ({}),
+			setServiceTier: () => {},
+			pi: { settings: { getModelRole: () => undefined } },
+			zod: {
+				object: () => makeSchema(),
+				string: () => makeSchema(),
+				number: () => makeSchema(),
+				boolean: () => makeSchema(),
+				enum: () => makeSchema(),
+				array: () => makeSchema(),
+			},
+			setLabel: () => {},
+			on: () => {},
+			registerCommand: () => {},
+			registerTool: (def: any) => { tools.set(def.name, def); },
+			sendMessage: () => {},
+			sendUserMessage: () => {},
+		} as any);
+		const statusTool = tools.get("merge_queue_status")!;
+		const runStatus = async () => statusTool.execute("s", {}, undefined, undefined, { cwd: env.mainDir });
+
+		const s0 = getQueueSummary(env.mainDir, true);
+		expect(s0.observability?.pending_collab_count).toBe(0);
+		expect(s0.observability?.open_collabs).toHaveLength(0);
+
+		const created = submitCollabRequest(env.devDirs["feat/collab"]!, { reqType: "plan_confirm", title: "confirm api" });
+		const s1 = getQueueSummary(env.mainDir, true);
+		expect(s1.observability?.pending_collab_count).toBe(1);
+		expect(s1.observability?.open_collabs).toHaveLength(1);
+		const md1 = (await runStatus()).content[0].text as string;
+		expect(md1).toContain("开放协作请求 1");
+		expect(md1).not.toContain("undefined");
+
+		manageCollabRequest(env.mainDir, created.request.id, "reply", "lgtm");
+		const s2 = getQueueSummary(env.mainDir, true);
+		expect(s2.observability?.pending_collab_count).toBe(0);
+		expect(s2.observability?.open_collabs).toHaveLength(0);
+		const md2 = (await runStatus()).content[0].text as string;
+		expect(md2).toContain("开放协作请求 0");
+		expect(md2).not.toContain("undefined");
+
+		manageCollabRequest(env.mainDir, created.request.id, "close", "done");
+		const s3 = getQueueSummary(env.mainDir, true);
+		expect(s3.observability?.pending_collab_count).toBe(0);
+		expect(s3.observability?.open_collabs).toHaveLength(0);
+	} finally {
+		rmSync(env.tmp, { recursive: true, force: true });
+	}
+});

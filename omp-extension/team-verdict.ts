@@ -88,7 +88,7 @@ async function main() {
 	// Neither OMP's dotenv reader nor a credential command may run in the submitted worktree.
 	process.chdir(import.meta.dir);
 	if (process.argv[2] === "--judge-settings") return judgeSettings();
-	const { cwd, session_id, pid, request_id, verdict, feedback } = JSON.parse(await Bun.stdin.text());
+	const { cwd, session_id, pid, request_id, verdict, feedback, findings, rework_category } = JSON.parse(await Bun.stdin.text());
 	if (typeof cwd !== "string" || !path.isAbsolute(cwd) || /[\0\r\n]/.test(cwd) ||
 		typeof session_id !== "string" || !AGY_SESSION.test(session_id) ||
 		!Number.isSafeInteger(pid) || pid <= 0 || pid > 0x7fffffff || !Number.isSafeInteger(request_id) || request_id <= 0 ||
@@ -124,8 +124,18 @@ async function main() {
 	} finally {
 		db.close();
 	}
-	const result = await reviewWithJudge(root.toplevel, request_id, verdict, feedback,
-		(model, request, policy, thresholds) => teamJudgeApproval(session_id, model, request, feedback, policy, thresholds), guard);
+	const result = await reviewWithJudge(
+		root.toplevel,
+		request_id,
+		verdict,
+		feedback,
+		(model, request, policy, thresholds) => teamJudgeApproval(session_id, model, request, feedback, policy, thresholds),
+		guard,
+		{
+			findings: Array.isArray(findings) ? findings : undefined,
+			reworkCategory: typeof rework_category === "string" && rework_category ? rework_category : undefined,
+		},
+	);
 	return { ok: true, request: result.request, devOmpPid: result.devOmpPid,
 		todoSyncWarning: result.todoSyncWarning ? "审校已落盘，请检查 TODO 看板同步。" : undefined };
 }

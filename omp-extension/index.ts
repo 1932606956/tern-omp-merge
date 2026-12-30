@@ -3,21 +3,41 @@ import { existsSync, readdirSync } from "node:fs";
 import { dirname, join as joinPath } from "node:path";
 import { configuredJudge, judgeApproval } from "./judge";
 import { launchMember } from "./members";
+import { getPreReviewStatus, runPreReview } from "./pre-review";
+import {
+	COLLAB_REQ_TYPES,
+	REWORK_CATEGORIES,
+	V3_PORTABLE_KEYS,
+	safeJsonParse,
+} from "./v3-engine";
 import {
 	type ConfigDiffItem,
 	type ConfigImportMode,
 	type ConfigInspectionResult,
+	type CollabReqType,
 	type QueueConfigPatch,
+	type ReviewFinding,
+	type ReworkCategory,
 	type TodoStatusResult,
 	applyConfigImport,
 	assertBoundSession,
+	buildBudgetSnapshot,
+	deferTodoDispatch,
+	getQualityStats,
+	getResourceStatus,
 	hasSessionBinding,
 	bindingFor,
 	getConfigInspection,
 	isPidAlive,
+	listCollabRequests,
+	manageCollabRequest,
+	manageResourceLease,
 	openDb,
 	planAndUpdateConfig,
 	planConfigImport,
+	recoverBlockedRequest,
+	requestResourceLease,
+	submitCollabRequest,
 	validateThresholdPct,
 	worktreeKey,
 	pendingMembership,
@@ -232,6 +252,38 @@ function parseConfigArgs(raw: string): QueueConfigPatch {
 				patch.stale_lock_ttl_sec = n;
 				break;
 			}
+			case "round_policy":
+				if (val !== "legacy" && val !== "categorized") throw new Error("round_policy 仅支持 legacy / categorized。");
+				patch.round_policy = val;
+				break;
+			case "pre_review_enabled":
+			case "pre_review_required":
+			case "watchdog_enabled":
+			case "resource_regression_exclusive": {
+				const low = val.toLowerCase();
+				if (["1", "true", "on", "yes"].includes(low)) (patch as any)[key] = true;
+				else if (["0", "false", "off", "no"].includes(low)) (patch as any)[key] = false;
+				else throw new Error(`${key} 仅支持 on/off/true/false/1/0，收到: ${val}`);
+				break;
+			}
+			case "max_dev_reviews":
+			case "max_review_missed":
+			case "max_base_changed":
+			case "max_evidence_supplements":
+			case "max_infra_retries":
+			case "max_total_rounds":
+			case "pre_review_max_rounds":
+			case "pre_review_timeout_sec":
+			case "pre_review_max_concurrency":
+			case "watchdog_interval_sec":
+			case "watchdog_stall_sec":
+			case "wake_coalesce_sec":
+			case "resource_build_slots":
+			case "resource_lease_warn_sec": {
+				if (!/^\d+$/.test(val)) throw new Error(`${key} 必须为整数，收到: ${val}`);
+				(patch as any)[key] = Number.parseInt(val, 10);
+				break;
+			}
 			default:
 				throw new Error(`不支持的配置键: ${key}`);
 		}
@@ -297,7 +349,20 @@ function formatSummaryMarkdown(snap: ReturnType<typeof getQueueSummary>): string
 		`- **judge 审批**: ${m.judge_model ? `已开启（含敏感路径）：${m.judge_model}` : "关闭"} · ${m.judge_policy === "tiered" ? `tiered（审查 ≥${m.effective_judge_thresholds.review_pct}%，验证 ≥${m.effective_judge_thresholds.tests_pct}%，保护 ≥${m.effective_judge_thresholds.sensitive_pct}%，缺证据补验）` : `strict（每项 ≥${m.effective_judge_thresholds.review_pct}%）`} · 配置版本 v${m.config_version}`,
 		`- **最大自动打回轮次**: ${m.max_rounds} · **策略**: \`${m.merge_strategy}\` · **保护路径**: \`${m.blocked_globs.join(", ")}\``,
 		`- **看板联动 (\`${m.todo_file}\`)**: ${m.todo_auto_dispatch ? `▶ 自动值守已开启 (冷却 ${m.todo_cooldown_sec}s)` : `⏸ 自动值守已关闭 (冷却 ${m.todo_cooldown_sec}s)`}`,
+		`- **轮次策略**: \`${m.round_policy}\` · **独立预审**: ${m.pre_review_enabled ? (m.pre_review_required ? "强制开启" : "可选开启") : "关闭"} (上限 ${m.pre_review_max_rounds}) · **看门狗**: ${m.watchdog_enabled ? `开启 (${m.watchdog_interval_sec}s/${m.watchdog_stall_sec}s)` : "关闭"}`,
 	];
+	if (snap.observability) {
+		const ob = snap.observability;
+		const res = ob.resources;
+		const openCollabCount =
+			ob.pending_collab_count ??
+			ob.open_collabs?.length ??
+			ob.collab_requests?.filter((c: any) => c.status === "OPEN").length ??
+			0;
+		lines.push(
+			`- **编测资源与值守**: 编译槽 ${res.build_occupied}/${res.build_slots} · 独占回归 ${res.regression_active ? "占用" : "空闲"}${res.verify_needed_count ? ` · 待核实租约 ${res.verify_needed_count}` : ""} · 开放协作请求 ${openCollabCount} · 最近原因: ${ob.last_wake_reason || ob.why_not_waking || "-"}`,
+		);
+	}
 	if (snap.peers.length > 0) {
 		lines.push(
 			`- **工作树节点**: ` +
@@ -888,6 +953,70 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 		},
 	});
 
+	memberCommand("merge-recover", {
+		description: "人工受控恢复 BLOCKED_HUMAN 单据：/merge-recover <extend|safety-return|supplement|cancel> <单号> [说明]",
+		handler: async (args, ctx) => {
+			const parts = (args ?? "").trim().split(/\s+/).filter(Boolean);
+			const sub = (parts[0] ?? "").toLowerCase();
+			const id = parsePositiveIntId(parts[1]);
+			const note = parts.slice(2).join(" ");
+			if (id === null || !["extend", "safety-return", "supplement", "cancel"].includes(sub)) {
+				ctx.ui.notify("用法: /merge-recover <extend|safety-return|supplement|cancel> <正整数单号> [说明]", "warning");
+				return;
+			}
+			try {
+				assertMainBranchAction(ctx.cwd, "受控恢复人工锁单据");
+				const action =
+					sub === "extend"
+						? "extend_rework"
+						: sub === "safety-return"
+							? "safety_return"
+							: sub === "supplement"
+								? "supplement_evidence"
+								: "cancel_chain";
+				if (action === "safety_return") {
+					if (!note.trim()) throw new Error("safety-return 必须填写具体整改指导说明。");
+					if (!ctx.hasUI || typeof (ctx.ui as any)?.confirm !== "function") {
+						throw new Error("safety-return 须在交互 UI 确认，或在 Tern 面板（y）操作。");
+					}
+					const ok = await (ctx.ui as any).confirm("确认安全授权退回修复", `单据 #${id} 将锁死原 SHA 并退回开发分支修复。\n整改说明：${note}`);
+					if (!ok) {
+						ctx.ui.notify("已取消安全授权退回。", "info");
+						return;
+					}
+				}
+				const res = recoverBlockedRequest(ctx.cwd, id, action, {
+					extraRounds: 1,
+					confirmSafetyReturn: action === "safety_return",
+					note,
+				});
+				const warn = res.pausedWarning ? "\n⚠ 队列当前处于暂停状态，恢复后才会自动唤醒。" : "";
+				showEphemeralNotice(
+					pi,
+					`已执行恢复操作 \`${action}\`：单据 **#${res.request.id}** 新状态 **${res.request.status}**（max_rounds=${res.request.max_rounds}）。${warn}${formatSyncWarning(res.todoSyncWarning)}`,
+				);
+			} catch (err) {
+				ctx.ui.notify(errText(err), "error");
+			}
+		},
+	});
+
+	pi.registerCommand("merge-stats", {
+		description: "查看团队质量、首轮通过率、返工归因与人工阻断统计（只读）",
+		handler: async (_args, ctx) => {
+			try {
+				const res = getQualityStats(ctx.cwd);
+				if (!res.initialized) {
+					showEphemeralNotice(pi, "当前仓库尚未初始化合入队列，暂无统计数据。");
+					return;
+				}
+				showEphemeralNotice(pi, "```json\n" + JSON.stringify(res.stats, null, 2) + "\n```");
+			} catch (err) {
+				ctx.ui.notify(errText(err), "error");
+			}
+		},
+	});
+
 	memberCommand("merge-config", {
 		description: "热更新队列与看板配置并同步 policy.json：/merge-config <key=value ...>",
 		handler: async (args, ctx) => {
@@ -1105,13 +1234,27 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "merge_queue_status",
 		label: "Merge Queue Status",
-		description: "读取当前仓库共享的 OMP 多分支串行审校合入队列状态、在线工作树 PID 及门禁配置。",
-		parameters: z.object({}),
-		async execute(_id, _params, _signal, _onUpdate, ctx) {
+		description: "读取当前仓库共享的 OMP 多分支串行审校合入队列状态、在线工作树 PID、自动值守可观测性（看门狗/资源槽位/协作请求）及门禁配置；支持 request_id 与 include_stats。",
+		parameters: z.object({
+			request_id: z.number().optional().describe("可选：查询指定单据的任务链历史、阻断项与审计事件"),
+			include_stats: z.boolean().optional().describe("可选：设为 true 时附带团队质量统计"),
+		}),
+		async execute(_id, params, _signal, _onUpdate, ctx) {
 			try {
-				const snap = getQueueSummary(ctx.cwd, true);
+				const requestId =
+					typeof params?.request_id === "number" && Number.isSafeInteger(params.request_id) && params.request_id > 0
+						? params.request_id
+						: undefined;
+				const snap = getQueueSummary(ctx.cwd, true, { requestId, includeStats: Boolean(params?.include_stats) });
+				let text = formatSummaryMarkdown(snap);
+				if (snap.request_detail) {
+					text += `\n\n### 单据 #${snap.request_detail.request.id} 详情\n\`\`\`json\n${JSON.stringify(snap.request_detail, null, 2)}\n\`\`\``;
+				}
+				if (snap.stats) {
+					text += `\n\n### 团队质量统计\n\`\`\`json\n${JSON.stringify(snap.stats, null, 2)}\n\`\`\``;
+				}
 				return {
-					content: [{ type: "text", text: formatSummaryMarkdown(snap) }],
+					content: [{ type: "text", text }],
 					details: snap,
 				};
 			} catch (err) {
@@ -1178,6 +1321,7 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 		"import_payload",
 		"import_mode",
 		"accept_verify_cmd",
+		...V3_PORTABLE_KEYS,
 	]);
 
 	pi.registerTool({
@@ -1231,6 +1375,25 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 				todo_cooldown_sec: z.number().optional().describe("看板防草稿冷却秒数（>=0 整数）"),
 				todo_file: z.string().optional().describe("主工作树内相对看板文件路径"),
 				stale_lock_ttl_sec: z.number().optional().describe("无 PID 租约超时秒数（>=1 整数）"),
+				round_policy: z.enum(["legacy", "categorized"]).optional().describe("返工预算策略：legacy 或 categorized"),
+				max_dev_reviews: z.number().optional().describe("正式开发审查上限（含首审）"),
+				max_review_missed: z.number().optional().describe("主审漏检补充修复额度"),
+				max_base_changed: z.number().optional().describe("基线变化补充修复额度"),
+				max_evidence_supplements: z.number().optional().describe("同 SHA 证据补验额度"),
+				max_infra_retries: z.number().optional().describe("基础设施异常有限重试上限"),
+				max_total_rounds: z.number().optional().describe("正式交付全局硬上限"),
+				pre_review_enabled: z.boolean().optional().describe("是否启用开发阶段独立只读预审"),
+				pre_review_required: z.boolean().optional().describe("是否强制通过预审后才能正式提单"),
+				pre_review_max_rounds: z.number().optional().describe("预审最大轮次"),
+				pre_review_timeout_sec: z.number().optional().describe("预审超时秒数"),
+				pre_review_max_concurrency: z.number().optional().describe("预审最大并发数"),
+				watchdog_enabled: z.boolean().optional().describe("是否启用团队停滞看门狗"),
+				watchdog_interval_sec: z.number().optional().describe("看门狗检测间隔秒数"),
+				watchdog_stall_sec: z.number().optional().describe("看门狗停滞阈值秒数"),
+				wake_coalesce_sec: z.number().optional().describe("多成员事件聚合窗口秒数"),
+				resource_build_slots: z.number().optional().describe("普通编译并发槽位数"),
+				resource_regression_exclusive: z.boolean().optional().describe("重型回归是否独占互斥"),
+				resource_lease_warn_sec: z.number().optional().describe("资源租约超长告警阈值秒数"),
 				reset_defaults: z.boolean().optional().describe("设为 true 恢复默认配置（不修改 judge_model）"),
 				reason: z.string().optional().describe("本次配置变更说明（写入审计日志）"),
 				import_payload: z.object({}).optional().describe("可选：tern-omp-merge-config/v1 可移植配置对象"),
@@ -1374,6 +1537,7 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 					"todo_file",
 					"stale_lock_ttl_sec",
 					"reset_defaults",
+					...(V3_PORTABLE_KEYS as Array<keyof QueueConfigPatch>),
 				];
 				for (const key of patchKeys) {
 					if (raw[key] !== undefined) {
@@ -1635,11 +1799,26 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 		name: "merge_review_verdict",
 		label: "Record Merge Review Verdict",
 		description:
-			"在主分支完成代码审校后记录结论：approved（通过并准备本地合入）、changes_requested（打回开发分支自动修复，达轮次上限自动熔断转人工）、blocked_human（未解决的高风险或需人工拍板）。开启 judge 时 approved 自动送审，含敏感路径。",
+			"在主分支完成代码审校后记录结论：approved（通过并准备本地合入）、changes_requested（打回开发分支自动修复）、blocked_human（未解决的高风险或需人工拍板），支持结构化 findings[] 与 rework_category 分类归因。开启 judge 时 approved 自动送审，含敏感路径。",
 		parameters: z.object({
 			request_id: z.number().describe("合入单据编号"),
 			verdict: z.enum(["approved", "changes_requested", "blocked_human"]).describe("审校结论"),
 			feedback: z.string().describe("结构化审校意见；打回时须写明具体文件、问题根因与修复验收标准"),
+			rework_category: z.enum([...REWORK_CATEGORIES]).optional().describe("可选：无 findings 时指定的默认返工归因分类"),
+			findings: z
+				.array(
+					z.object({
+						id: z.string(),
+						category: z.enum([...REWORK_CATEGORIES]).optional(),
+						severity: z.enum(["blocking", "advisory"]).optional(),
+						related_finding_ids: z.array(z.string()).optional(),
+						description: z.string(),
+						evidence: z.string().optional(),
+						acceptance: z.string().optional(),
+					}),
+				)
+				.optional()
+				.describe("可选：本轮一次性汇总的全部结构化阻断项"),
 		}),
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			try {
@@ -1651,6 +1830,10 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 					(model, request, policy, thresholds) =>
 						judgeApproval(pi, ctx, model, request, params.feedback, policy, _signal, thresholds),
 					ctx.sessionManager.getSessionId(),
+					{
+						findings: Array.isArray(params.findings) ? (params.findings as ReviewFinding[]) : undefined,
+						reworkCategory: params.rework_category as ReworkCategory | undefined,
+					},
 				);
 				const r = res.request;
 				const ircHint =
@@ -1999,6 +2182,200 @@ export default function ompMergeQueueExtension(pi: ExtensionAPI) {
 				};
 			} catch (err) {
 				return toolError("解绑看板任务", err, "请先调用 todo_list_board 核对任务编号与当前状态。");
+			}
+		},
+	});
+
+	pi.registerTool({
+		name: "merge_my_work",
+		label: "Inspect My Assigned Work",
+		description: "只读查看当前工作树分支绑定的活跃看板任务、待返工/阻断合入单、任务链预算、最新预审结果、开放协作请求与编测资源租约。",
+		parameters: z.object({}),
+		async execute(_id, _params, _signal, _onUpdate, ctx) {
+			try {
+				const paths = resolveRepoPaths(ctx.cwd);
+				if (!paths || !existsSync(paths.dbPath)) {
+					return { content: [{ type: "text", text: "当前仓库尚未初始化合入队列。" }], details: { ok: true, initialized: false } };
+				}
+				const { branch } = currentBranchAndHead(paths.toplevel);
+				const db = openDb(paths.dbPath, false);
+				try {
+					const meta = getQueueSummary(ctx.cwd, true).meta!;
+					const task = db.query("SELECT id,title,body,status,assigned_worktree FROM todo_tasks WHERE assigned_branch=? AND status IN ('ASSIGNED','IN_PROGRESS','IN_REVIEW','BLOCKED')").get(branch) as any;
+					const req = db.query("SELECT * FROM merge_requests WHERE source_branch=? AND status IN ('CHANGES_REQUESTED','BLOCKED_HUMAN','QUEUED','REVIEWING','APPROVED','VERIFYING') ORDER BY id DESC LIMIT 1").get(branch) as any;
+					const chainId = req?.chain_id || (task ? `todo:${task.id}` : "");
+					const chain = chainId ? (db.query("SELECT * FROM task_chains WHERE chain_id=?").get(chainId) as any) : null;
+					const budget = chain ? buildBudgetSnapshot(chain, meta, Number(req?.round ?? 1), Number(req?.max_rounds ?? meta.max_rounds)) : null;
+					const openFindings = chain ? safeJsonParse<unknown[]>(chain.open_findings_json, []) : [];
+					const latestPre = db.query("SELECT * FROM pre_reviews WHERE source_branch=? ORDER BY id DESC LIMIT 1").get(branch) ?? null;
+					const collabs = db.query("SELECT * FROM collab_requests WHERE branch=? AND status IN ('OPEN','REPLIED') ORDER BY id DESC LIMIT 20").all(branch);
+					const leases = db.query("SELECT * FROM resource_leases WHERE branch=? AND status IN ('QUEUED','GRANTED','VERIFY_NEEDED') ORDER BY id DESC LIMIT 10").all(branch);
+					const details = { ok: true, initialized: true, branch, task: task ?? null, active_request: req ?? null, chain_budget: budget, open_findings: openFindings, latest_pre_review: latestPre, collab_requests: collabs, resource_leases: leases };
+					return { content: [{ type: "text", text: "```json\n" + JSON.stringify(details, null, 2) + "\n```" }], details };
+				} finally {
+					db.close();
+				}
+			} catch (err) {
+				return toolError("查询当前工作任务", err);
+			}
+		},
+	});
+
+	pi.registerTool({
+		name: "merge_pre_review",
+		label: "Independent Read-Only Pre-Review",
+		description: "开发阶段独立只读预审通道（不占用正式返工轮次，不创建额外工作树）：action=status 只读查询；action=run 需绑定开发分支发起预审。",
+		parameters: z.object({
+			action: z.enum(["status", "run"]).optional(),
+			candidate_sha: z.string().optional(),
+			summary: z.string().optional(),
+			test_notes: z.string().optional(),
+			contract: z.string().optional(),
+			write_scope: z.array(z.string()).optional(),
+		}),
+		async execute(_id, params, _signal, _onUpdate, ctx) {
+			try {
+				const action = params?.action ?? "status";
+				if (action === "status") {
+					const res = getPreReviewStatus(ctx.cwd, params?.candidate_sha);
+					return { content: [{ type: "text", text: "```json\n" + JSON.stringify(res, null, 2) + "\n```" }], details: res };
+				}
+				requireMember(ctx);
+				const res = await runPreReview(ctx.cwd, {
+					summary: params?.summary,
+					testNotes: params?.test_notes,
+					contract: params?.contract,
+					writeScope: params?.write_scope,
+				});
+				return { isError: res.status === "UNAVAILABLE", content: [{ type: "text", text: "```json\n" + JSON.stringify(res, null, 2) + "\n```" }], details: res };
+			} catch (err) {
+				return toolError("执行独立预审", err);
+			}
+		},
+	});
+
+	pi.registerTool({
+		name: "merge_collab",
+		label: "Team Collaboration Requests",
+		description: "结构化成员协作请求通道（无需工作树干净）：list 只读；开发分支 submit；主分支 reply/resolve/close/escalate_human/defer_dispatch/propose_recovery（涉及解除人工锁须经真人 UI 确认）。",
+		parameters: z.object({
+			action: z.enum(["list", "submit", "reply", "resolve", "close", "escalate_human", "defer_dispatch", "propose_recovery"]).optional(),
+			req_type: z.enum(COLLAB_REQ_TYPES.filter(t => t !== "recovery_proposal") as [string, ...string[]]).optional(),
+			title: z.string().optional(),
+			message: z.string().optional(),
+			payload: z.object({}).optional(),
+			collab_id: z.number().optional(),
+			reply: z.string().optional(),
+			reason: z.string().optional(),
+			request_id: z.number().optional(),
+			extra_rounds: z.number().optional(),
+		}),
+		async execute(_id, params, _signal, _onUpdate, ctx) {
+			try {
+				const action = params?.action ?? "list";
+				if (action === "list") {
+					const res = listCollabRequests(ctx.cwd);
+					return { content: [{ type: "text", text: "```json\n" + JSON.stringify(res, null, 2) + "\n```" }], details: res };
+				}
+				requireMember(ctx);
+				if (action === "submit") {
+					if (!params?.req_type) throw new Error("submit 需要提供 req_type。");
+					const res = submitCollabRequest(ctx.cwd, {
+						reqType: params.req_type as CollabReqType,
+						title: params.title,
+						message: params.message,
+						payload: params.payload as Record<string, unknown> | undefined,
+						sessionId: ctx.sessionManager.getSessionId(),
+						agentPid: process.pid,
+					});
+					return { content: [{ type: "text", text: `已提交协作请求 #${res.request.id} (${res.request.req_type})` }], details: res };
+				}
+				assertMainBranchAction(ctx.cwd, "处理团队协作请求");
+				if (action === "defer_dispatch") {
+					const res = deferTodoDispatch(ctx.cwd, params?.reason ?? params?.message ?? "");
+					return { content: [{ type: "text", text: `已登记派单抑制：${res.reason}` }], details: res };
+				}
+				if (action === "propose_recovery") {
+					const reqId = parsePositiveIntId(String(params?.request_id ?? ""));
+					if (reqId === null) throw new Error("propose_recovery 需要正整数 request_id。");
+					const extraRounds = Math.max(1, Math.min(5, Math.trunc(params?.extra_rounds ?? 1)));
+					const reason = (params?.reason ?? params?.message ?? "").trim();
+					const paths = resolveRepoPaths(ctx.cwd)!;
+					const db = openDb(paths.dbPath, false);
+					let targetBranch = "";
+					try {
+						const row = db.query("SELECT * FROM merge_requests WHERE id=?").get(reqId) as any;
+						if (!row) throw new Error(`未找到单据 #${reqId}`);
+						if (row.status !== "BLOCKED_HUMAN") throw new Error(`单据 #${reqId} 当前状态为 ${row.status}，仅 BLOCKED_HUMAN 可发起恢复。`);
+						const chain = row.chain_id ? (db.query("SELECT safety_blocked_shas_json FROM task_chains WHERE chain_id=?").get(row.chain_id) as any) : null;
+						const safetyShas = new Set(safeJsonParse<string[]>(chain?.safety_blocked_shas_json, []));
+						const br = String(row.blocked_reason ?? "");
+						if (br === "SAFETY_RISK" || br === "USER_DECISION" || safetyShas.has(String(row.head_sha))) {
+							throw new Error(`单据 #${reqId} 为安全风险/人工决策阻断，严禁通过普通追加额度绕过。`);
+						}
+						targetBranch = String(row.source_branch);
+					} finally {
+						db.close();
+					}
+					if (ctx.hasUI && typeof (ctx.ui as any)?.confirm === "function") {
+						const ok = await (ctx.ui as any).confirm("确认追加返工额度并退回开发", `单据 #${reqId} (${targetBranch}) 将追加 +${extraRounds} 轮额度并退回开发修复，旧 SHA 严禁批准。\n说明：${reason || "(无)"}`);
+						if (ok) {
+							const recovered = recoverBlockedRequest(ctx.cwd, reqId, "extend_rework", { extraRounds, note: reason });
+							return { content: [{ type: "text", text: `真人已确认追加额度：单据 #${reqId} 已退回 ${targetBranch} 修复。` }], details: recovered };
+						}
+						return { isError: true, content: [{ type: "text", text: "用户已取消追加返工额度。" }], details: { ok: false, cancelled: true } };
+					}
+					const prop = submitCollabRequest(ctx.cwd, {
+						reqType: "recovery_proposal",
+						title: `单据 #${reqId} 申请追加 +${extraRounds} 轮返工额度`,
+						message: reason || `建议对 ${targetBranch} 的单据 #${reqId} 追加 +${extraRounds} 轮额度并退回修复。`,
+						payload: { request_id: reqId, target_branch: targetBranch, extra_rounds: extraRounds, proposed_action: "extend_rework" },
+						sessionId: ctx.sessionManager.getSessionId(),
+						agentPid: process.pid,
+						requiresHuman: true,
+					});
+					const dbLink = openDb(paths.dbPath, false);
+					try { dbLink.query("UPDATE collab_requests SET request_id=? WHERE id=?").run(reqId, prop.request.id); } finally { dbLink.close(); }
+					return { content: [{ type: "text", text: `当前无交互 UI，已登记待人工确认提案 #${prop.request.id}，未解除 #${reqId} 人工锁。` }], details: { ok: true, applied: false, requires_human_confirmation: true, proposal: prop.request } };
+				}
+				const collabId = parsePositiveIntId(String(params?.collab_id ?? ""));
+				if (collabId === null) throw new Error(`${action} 需要正整数 collab_id。`);
+				const res = manageCollabRequest(ctx.cwd, collabId, action, params?.reply ?? params?.message ?? "");
+				return { content: [{ type: "text", text: `已更新协作请求 #${collabId} -> ${res.request.status}` }], details: res };
+			} catch (err) {
+				return toolError("协作请求操作", err);
+			}
+		},
+	});
+
+	pi.registerTool({
+		name: "merge_resource",
+		label: "Build/Test Resource Coordination",
+		description: "通用编测资源槽位管理（普通编译默认 2 槽，独占回归互斥，主分支门禁自动纳管）：status 只读；开发分支 request/release；主分支 grant/release/cancel/force_release。",
+		parameters: z.object({
+			action: z.enum(["status", "request", "release", "grant", "cancel", "force_release"]).optional(),
+			kind: z.enum(["build", "regression"]).optional(),
+			lease_id: z.number().optional(),
+			note: z.string().optional(),
+		}),
+		async execute(_id, params, _signal, _onUpdate, ctx) {
+			try {
+				const action = params?.action ?? "status";
+				if (action === "status") {
+					const res = getResourceStatus(ctx.cwd);
+					return { content: [{ type: "text", text: "```json\n" + JSON.stringify(res, null, 2) + "\n```" }], details: res };
+				}
+				requireMember(ctx);
+				if (action === "request") {
+					const kind = params?.kind ?? "build";
+					const res = requestResourceLease(ctx.cwd, kind, params?.note ?? "", process.pid, ctx.sessionManager.getSessionId());
+					return { content: [{ type: "text", text: `资源租约 #${res.lease.id} (${kind}) 状态：${res.lease.status}${res.queued ? `（等待中：${res.reason}）` : ""}` }], details: res };
+				}
+				const leaseId = typeof params?.lease_id === "number" && params.lease_id > 0 ? Math.trunc(params.lease_id) : 0;
+				const res = manageResourceLease(ctx.cwd, leaseId, action, params?.kind);
+				return { content: [{ type: "text", text: `资源租约 #${res.lease.id} 已更新为 ${res.lease.status}` }], details: res };
+			} catch (err) {
+				return toolError("编测资源操作", err);
 			}
 		},
 	});

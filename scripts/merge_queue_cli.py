@@ -35,6 +35,12 @@ def _load_todo_board():
     return todo_board
 
 
+def _load_v3():
+    import v3_engine
+
+    return v3_engine
+
+
 def _attach_nonfatal_todo_flush(cwd: str, result: dict[str, Any]) -> dict[str, Any]:
     warning = _load_todo_board().try_flush_board_nonfatal(cwd)
     if warning:
@@ -76,6 +82,25 @@ PORTABLE_CONFIG_FIELDS = (
     "member_agent",
     "member_fast",
     "verify_cmd",
+    "round_policy",
+    "max_dev_reviews",
+    "max_review_missed",
+    "max_base_changed",
+    "max_evidence_supplements",
+    "max_infra_retries",
+    "max_total_rounds",
+    "pre_review_enabled",
+    "pre_review_required",
+    "pre_review_max_rounds",
+    "pre_review_timeout_sec",
+    "pre_review_max_concurrency",
+    "watchdog_enabled",
+    "watchdog_interval_sec",
+    "watchdog_stall_sec",
+    "wake_coalesce_sec",
+    "resource_build_slots",
+    "resource_regression_exclusive",
+    "resource_lease_warn_sec",
 )
 CONFIG_DIFF_KEYS = (
     "target_branch",
@@ -95,6 +120,25 @@ CONFIG_DIFF_KEYS = (
     "todo_cooldown_sec",
     "todo_file",
     "stale_lock_ttl_sec",
+    "round_policy",
+    "max_dev_reviews",
+    "max_review_missed",
+    "max_base_changed",
+    "max_evidence_supplements",
+    "max_infra_retries",
+    "max_total_rounds",
+    "pre_review_enabled",
+    "pre_review_required",
+    "pre_review_max_rounds",
+    "pre_review_timeout_sec",
+    "pre_review_max_concurrency",
+    "watchdog_enabled",
+    "watchdog_interval_sec",
+    "watchdog_stall_sec",
+    "wake_coalesce_sec",
+    "resource_build_slots",
+    "resource_regression_exclusive",
+    "resource_lease_warn_sec",
 )
 DEFAULT_BLOCKED_GLOBS = [
     "*security*",
@@ -1127,6 +1171,7 @@ def _classify_weakening(
     if reset_defaults and reasons:
         reasons.insert(0, "恢复默认配置将削弱现有安全保护")
 
+    reasons.extend(_load_v3().classify_v3_weakening(before_meta, after_meta))
     return reasons
 
 
@@ -1297,6 +1342,7 @@ def _default_meta_dict() -> dict[str, Any]:
         "todo_columns": {},
         "stale_lock_ttl_sec": DEFAULT_STALE_LOCK_TTL_SEC,
         "updated_at": 0,
+        **_load_v3().V3_CONFIG_DEFAULTS,
     }
 
 
@@ -1477,16 +1523,18 @@ def ensure_schema_migrations(conn: sqlite3.Connection) -> None:
             "expires_at INTEGER NOT NULL, result TEXT)"
         )
 
+    v3 = _load_v3()
     mr_cols = {r[1] for r in conn.execute("PRAGMA table_info(merge_requests)").fetchall()}
     has_todo_table = "todo_tasks" in tables
     has_todo_col = "todo_task_id" in mr_cols
     has_review_detail_col = "review_detail_json" in mr_cols
+    has_v3 = v3.has_v3_schema(conn)
     ver_row = None
     if "queue_meta" in tables:
         ver_row = conn.execute("SELECT value FROM queue_meta WHERE key = 'schema_version'").fetchone()
     cur_ver = str(ver_row[0]) if ver_row else ""
 
-    if has_todo_table and has_todo_col and has_review_detail_col and cur_ver == SCHEMA_VERSION:
+    if has_todo_table and has_todo_col and has_review_detail_col and has_v3 and cur_ver == SCHEMA_VERSION:
         return
 
     conn.execute("BEGIN IMMEDIATE")
@@ -1504,6 +1552,7 @@ def ensure_schema_migrations(conn: sqlite3.Connection) -> None:
             conn.execute("ALTER TABLE merge_requests ADD COLUMN todo_task_id INTEGER")
         if not has_review_detail_col:
             conn.execute("ALTER TABLE merge_requests ADD COLUMN review_detail_json TEXT NOT NULL DEFAULT ''")
+        v3.ensure_v3_schema_in_tx(conn)
         if "queue_meta" in tables and cur_ver != SCHEMA_VERSION:
             conn.execute(
                 "INSERT INTO queue_meta(key, value) VALUES('schema_version', ?) "
@@ -1621,6 +1670,7 @@ def get_meta(conn: sqlite3.Connection) -> dict[str, Any]:
         "todo_columns": todo_columns,
         "stale_lock_ttl_sec": _parse_int_meta(raw.get("stale_lock_ttl_sec"), DEFAULT_STALE_LOCK_TTL_SEC, 1),
         "updated_at": _parse_int_meta(raw.get("updated_at"), 0, 0),
+        **_load_v3().parse_v3_meta(raw),
     }
 
 
@@ -1659,6 +1709,7 @@ def sync_policy_file(policy_path: str, meta: dict[str, Any]) -> None:
         "todo_file": meta["todo_file"],
         "todo_columns": meta["todo_columns"],
         "stale_lock_ttl_sec": meta["stale_lock_ttl_sec"],
+        **{k: meta[k] for k in _load_v3().V3_PORTABLE_FIELDS if k in meta},
     }
     os.makedirs(os.path.dirname(policy_path), exist_ok=True)
     with open(policy_path, "w", encoding="utf-8") as f:
@@ -1723,6 +1774,15 @@ def row_to_request(row: sqlite3.Row, sensitive_rules_or_globs: list[Any] | None 
     d["human_override"] = bool(d.get("human_override"))
     d["todo_task_id"] = int(d["todo_task_id"]) if d.get("todo_task_id") is not None else None
     d["short_sha"] = (d.get("head_sha") or "")[:7]
+    d["chain_id"] = str(d.get("chain_id") or "")
+    d["blocked_reason"] = str(d.get("blocked_reason") or "")
+    d["rework_category"] = str(d.get("rework_category") or "")
+    v3 = _load_v3()
+    d["findings"] = v3.safe_json_loads(d.pop("findings_json", "[]"), [])
+    d["budget_snapshot"] = v3.safe_json_loads(d.pop("budget_snapshot_json", ""), None)
+    d["pre_review_id"] = int(d["pre_review_id"]) if d.get("pre_review_id") is not None else None
+    d["claimed_at"] = int(d.get("claimed_at") or 0)
+    d["safety_locked_sha"] = str(d.get("safety_locked_sha") or "")
     # 审查命令仅在认领时按实际范围生成（attach_review_plan），列表与状态快照不做 Git/摘要探测。
     d["diff_cmd"] = ""
     return d
@@ -1826,8 +1886,9 @@ def reconcile_stale_locks(conn: sqlite3.Connection) -> int:
         else:
             new_status = "BLOCKED_HUMAN"
             note = f"{stale_reason}（原处于 {old_status} 阶段），转人工核对主树状态"
+            _load_v3().release_resource_leases_for_mr(conn, int(r["id"]), meta)
             conn.execute(
-                "UPDATE merge_requests SET status = ?, review_feedback = ?, claimed_by_pid = NULL, updated_at = ? WHERE id = ?",
+                "UPDATE merge_requests SET status = ?, blocked_reason = 'INFRASTRUCTURE_FAILURE', review_feedback = ?, claimed_by_pid = NULL, updated_at = ? WHERE id = ?",
                 (new_status, note, ts, r["id"]),
             )
         sync_todo_task_on_mr_change(conn, int(r["id"]), new_status, int(r["round"] or 1), note)
@@ -2120,8 +2181,25 @@ def cmd_status(args: argparse.Namespace) -> dict[str, Any]:
         active_cnt = queued_cnt + running_cnt + blocked_cnt + rework_cnt
         total_cnt = sum(by_st.values())
         todo_block = tb.build_todo_status_block(conn, paths, meta, worktrees, merged_peers)
+        v3 = _load_v3()
+        observability = v3.build_observability_snapshot(conn, meta, merged_peers)
+        for req_obj in requests:
+            if req_obj.get("chain_id"):
+                ch_row = conn.execute("SELECT * FROM task_chains WHERE chain_id = ?", (req_obj["chain_id"],)).fetchone()
+                if ch_row:
+                    ch = dict(ch_row)
+                    req_obj["budget_snapshot"] = v3.build_budget_snapshot(ch, meta, int(req_obj["round"]), int(req_obj["max_rounds"]))
+                    req_obj["open_findings"] = v3.safe_json_loads(ch.get("open_findings_json"), [])
+                    req_obj["resolved_findings"] = v3.safe_json_loads(ch.get("resolved_findings_json"), [])
+                    req_obj["allowed_recovery"] = v3.allowed_recovery_actions(req_obj, ch)
+                    req_obj["chain_history"] = [
+                        {"id": int(hr["id"]), "head_sha": str(hr["head_sha"])[:7], "status": str(hr["status"]), "round": int(hr["round"]), "rework_category": str(hr["rework_category"] or ""), "blocked_reason": str(hr["blocked_reason"] or "")}
+                        for hr in conn.execute("SELECT id, head_sha, status, round, rework_category, blocked_reason FROM merge_requests WHERE chain_id = ? ORDER BY id ASC", (req_obj["chain_id"],)).fetchall()
+                    ]
+            else:
+                req_obj["allowed_recovery"] = v3.allowed_recovery_actions(req_obj)
 
-        return {
+        out_payload = {
             "ok": True,
             "is_git": True,
             "initialized": True,
@@ -2150,8 +2228,12 @@ def cmd_status(args: argparse.Namespace) -> dict[str, Any]:
             "events": events,
             "config_events": config_events,
             "todo": todo_block,
+            "observability": observability,
             "diff_block": _cfg_diff_block(),
         }
+        if getattr(args, "include_stats", False):
+            out_payload["stats"] = v3.compute_quality_stats(conn)
+        return out_payload
     finally:
         conn.close()
 
@@ -2489,7 +2571,7 @@ def cmd_submit(args: argparse.Namespace) -> dict[str, Any]:
 
         # Supersede earlier non-terminal requests on the same branch & inherit rework round
         prev_rows = conn.execute(
-            "SELECT id, status, round, max_rounds, todo_task_id, source_worktree FROM merge_requests "
+            "SELECT id, chain_id, status, round, max_rounds, todo_task_id, source_worktree FROM merge_requests "
             "WHERE source_branch = ? AND status IN ('QUEUED','CHANGES_REQUESTED','BLOCKED_HUMAN','APPROVED') "
             "ORDER BY id DESC",
             (branch,),
@@ -2544,45 +2626,109 @@ def cmd_submit(args: argparse.Namespace) -> dict[str, Any]:
             if inh_row and worktree_key(inh_row["assigned_worktree"]) == worktree_key(paths["toplevel"]):
                 linked_task_id = int(inh_row["id"])
 
+        v3 = _load_v3()
         max_rounds = meta["max_rounds"]
         initial_status = "QUEUED"
+        blocked_reason = ""
         feedback = ""
-        if sensitive_hits and not meta["judge_model"]:
+        diff_res = (
+            run_git(paths["toplevel"], ["diff", "--no-ext-diff", "--no-textconv", f"{base_sha}...{head_sha}"], timeout=30.0)
+            if base_sha
+            else run_git(paths["toplevel"], ["diff-tree", "--root", "-p", "--no-ext-diff", "--no-textconv", head_sha], timeout=30.0)
+        )
+        diff_hash = v3.sha256_text(diff_res.stdout if diff_res.returncode == 0 else "")
+        target_head_res = run_git(paths["toplevel"], ["rev-parse", "--verify", target_branch])
+        target_head_sha = target_head_res.stdout.strip() if target_head_res.returncode == 0 else ""
+
+        inherited_chain_id = ""
+        for pr in prev_rows:
+            if pr["chain_id"]:
+                inherited_chain_id = str(pr["chain_id"])
+                break
+        if linked_task_id is None:
+            chain_obj = v3.resolve_or_create_chain(conn, branch=branch, target_branch=target_branch, todo_task_id=None, inherited_chain_id=inherited_chain_id)
+        else:
+            chain_obj = v3.resolve_or_create_chain(conn, branch=branch, target_branch=target_branch, todo_task_id=linked_task_id)
+        chain_id = str(chain_obj["chain_id"])
+        pre_review_id, pre_err = v3.check_pre_review_for_submit(
+            conn,
+            branch=branch,
+            head_sha=head_sha,
+            target_branch=target_branch,
+            target_head_sha=target_head_sha,
+            diff_hash=diff_hash,
+            meta=meta,
+        )
+        if pre_err:
+            raise RuntimeError(pre_err)
+        safety_shas = set(v3.safe_json_loads(chain_obj.get("safety_blocked_shas_json"), []))
+        extra_dev = int(chain_obj.get("extra_dev_rounds_granted") or 0)
+        eff_max_rounds = max_rounds + extra_dev
+        budget_snap = v3.build_budget_snapshot(chain_obj, meta, next_round, eff_max_rounds)
+
+        if head_sha in safety_shas:
             initial_status = "BLOCKED_HUMAN"
+            blocked_reason = "SAFETY_RISK"
+            feedback = f"提交 {head_sha[:7]} 已被标记为安全阻断提交，必须提交修复后的新 Commit。"
+        elif sensitive_hits and not meta["judge_model"]:
+            initial_status = "BLOCKED_HUMAN"
+            blocked_reason = "PERMISSION_REQUIRED"
             feedback = f"命中敏感路径保护 ({', '.join(sensitive_hits[:5])})，需人工确认放行。"
-        elif next_round > max_rounds:
+        elif meta["round_policy"] == "categorized" and head_sha != str(chain_obj.get("last_reviewed_sha") or "") and str(chain_obj.get("last_reviewed_diff_hash") or "") and diff_hash == str(chain_obj.get("last_reviewed_diff_hash") or "") and base_sha == str(chain_obj.get("last_reviewed_base_sha") or ""):
             initial_status = "BLOCKED_HUMAN"
-            feedback = f"当前为第 {next_round} 轮提单，超过自动审校轮次上限 ({max_rounds})，需人工介入裁决。"
+            blocked_reason = "NO_PROGRESS"
+            feedback = f"新提交 {head_sha[:7]} 与上一轮已审提交差异完全一致（无实质代码变化），触发停滞熔断。"
+        elif meta["round_policy"] == "categorized" and int(chain_obj.get("total_formal_rounds") or 0) >= int(budget_snap["max_total_rounds"]):
+            initial_status = "BLOCKED_HUMAN"
+            blocked_reason = "ROUND_LIMIT"
+            feedback = f"已达到任务链正式交付全局硬上限 ({budget_snap['total_formal_rounds']}/{budget_snap['max_total_rounds']})，需人工介入裁决。"
+        elif meta["round_policy"] == "categorized" and (1 + int(chain_obj.get("dev_reworks_used") or 0)) > int(budget_snap["max_dev_reviews"]):
+            initial_status = "BLOCKED_HUMAN"
+            blocked_reason = "ROUND_LIMIT"
+            feedback = f"已超过正式开发审查轮次上限 ({1 + int(chain_obj.get('dev_reworks_used') or 0)}/{budget_snap['max_dev_reviews']})，需人工介入裁决。"
+        elif meta["round_policy"] != "categorized" and next_round > eff_max_rounds:
+            initial_status = "BLOCKED_HUMAN"
+            blocked_reason = "ROUND_LIMIT"
+            feedback = f"当前为第 {next_round} 轮提单，超过自动审校轮次上限 ({eff_max_rounds})，需人工介入裁决。"
         elif conflict_status == "conflict":
             feedback = f"三方预检存在冲突文件: {', '.join(conflicted_files[:6])}"
 
         cur = conn.execute(
             "INSERT INTO merge_requests("
-            "source_branch, source_worktree, target_branch, head_sha, base_sha, status, "
+            "chain_id, source_branch, source_worktree, target_branch, head_sha, base_sha, status, blocked_reason, "
             "round, max_rounds, summary, test_notes, changed_files_json, sensitive_hits_json, "
-            "conflict_status, review_feedback, todo_task_id, created_at, updated_at"
-            ") VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "conflict_status, review_feedback, budget_snapshot_json, pre_review_id, todo_task_id, safety_locked_sha, created_at, updated_at"
+            ") VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
+                chain_id,
                 branch,
                 paths["toplevel"],
                 target_branch,
                 head_sha,
                 base_sha,
                 initial_status,
+                blocked_reason,
                 next_round,
-                max_rounds,
+                eff_max_rounds,
                 (args.summary or "").strip(),
                 (args.test_notes or "").strip(),
                 json.dumps(changed_files, ensure_ascii=False),
                 json.dumps(sensitive_hits, ensure_ascii=False),
                 conflict_status,
                 feedback,
+                json.dumps(budget_snap, ensure_ascii=False),
+                pre_review_id,
                 linked_task_id,
+                head_sha if blocked_reason == "SAFETY_RISK" else "",
                 ts,
                 ts,
             ),
         )
         req_id = int(cur.lastrowid)
+        conn.execute(
+            "UPDATE task_chains SET latest_request_id = ?, status = ?, blocked_reason = ?, updated_at = ? WHERE chain_id = ?",
+            (req_id, "BLOCKED_HUMAN" if initial_status == "BLOCKED_HUMAN" else "ACTIVE", blocked_reason, ts, chain_id),
+        )
         if linked_task_id is not None:
             if initial_status == "BLOCKED_HUMAN":
                 conn.execute(
@@ -2682,11 +2828,14 @@ def cmd_claim(args: argparse.Namespace) -> dict[str, Any]:
         if conflict_status == "conflict":
             fb = f"与当前 {target_branch} 存在三方合并冲突 ({', '.join(conflicted_files[:6])})，请在 {row['source_branch']} 工作树 rebase/merge {target_branch} 后重新提单。"
             next_st = "BLOCKED_HUMAN" if int(row["round"]) >= int(row["max_rounds"]) else "CHANGES_REQUESTED"
+            blocked_r = "MERGE_CONFLICT" if next_st == "BLOCKED_HUMAN" else ""
             conn.execute(
-                "UPDATE merge_requests SET status = ?, base_sha = ?, conflict_status = 'conflict', "
+                "UPDATE merge_requests SET status = ?, blocked_reason = ?, base_sha = ?, conflict_status = 'conflict', "
                 "changed_files_json = ?, review_feedback = ?, claimed_by_pid = NULL, updated_at = ? WHERE id = ?",
-                (next_st, base_sha, json.dumps(changed_files, ensure_ascii=False), fb, ts, req_id),
+                (next_st, blocked_r, base_sha, json.dumps(changed_files, ensure_ascii=False), fb, ts, req_id),
             )
+            if row["chain_id"] and next_st == "BLOCKED_HUMAN":
+                conn.execute("UPDATE task_chains SET status='BLOCKED_HUMAN', blocked_reason=?, updated_at=? WHERE chain_id=?", (blocked_r, ts, row["chain_id"]))
             sync_todo_task_on_mr_change(conn, req_id, next_st, int(row["round"] or 1), fb)
             log_event(conn, req_id, "main", "conflict_precheck_failed", row["status"], next_st, fb)
             if next_st == "CHANGES_REQUESTED":
@@ -2714,7 +2863,7 @@ def cmd_claim(args: argparse.Namespace) -> dict[str, Any]:
             rule_hint = f" [规则: {', '.join(rule_summary_parts)}]" if rule_summary_parts else ""
             fb = f"命中敏感路径保护 ({', '.join(sensitive_hits[:5])}){rule_hint}，已挂起等待人工放行。"
             conn.execute(
-                "UPDATE merge_requests SET status = 'BLOCKED_HUMAN', base_sha = ?, conflict_status = 'clean', "
+                "UPDATE merge_requests SET status = 'BLOCKED_HUMAN', blocked_reason = 'PERMISSION_REQUIRED', base_sha = ?, conflict_status = 'clean', "
                 "sensitive_hits_json = ?, review_feedback = ?, claimed_by_pid = NULL, updated_at = ? WHERE id = ?",
                 (base_sha, json.dumps(sensitive_hits, ensure_ascii=False), fb, ts, req_id),
             )
@@ -2735,9 +2884,14 @@ def cmd_claim(args: argparse.Namespace) -> dict[str, Any]:
             new_status = "APPROVED" if row["status"] == "APPROVED" else "REVIEWING"
             conn.execute(
                 "UPDATE merge_requests SET status = ?, base_sha = ?, conflict_status = 'clean', "
-                "changed_files_json = ?, sensitive_hits_json = ?, claimed_by_pid = ?, updated_at = ? WHERE id = ?",
+                "changed_files_json = ?, sensitive_hits_json = ?, claimed_by_pid = ?, claimed_at = ?, updated_at = ? WHERE id = ?",
                 (new_status, base_sha, json.dumps(changed_files, ensure_ascii=False),
-                 json.dumps(sensitive_hits, ensure_ascii=False), args.pid, ts, req_id),
+                 json.dumps(sensitive_hits, ensure_ascii=False), args.pid, ts, ts, req_id),
+            )
+            conn.execute(
+                "UPDATE wake_dedup SET status = 'HANDLED', suppress_reason = 'claimed', handled_at = ?, updated_at = ? "
+                "WHERE target_role = 'main' AND status IN ('PENDING','DELIVERING','DELIVERED') AND (dedup_key LIKE ? OR dedup_key LIKE ?)",
+                (ts, ts, f"inflight_resume:{req_id}:%", f"merge:{req_id}:%"),
             )
             conn.execute(
                 "UPDATE wake_signals SET consumed_at = ? WHERE consumed_at IS NULL AND target_role = 'main'",
@@ -2799,25 +2953,179 @@ def cmd_verdict(args: argparse.Namespace) -> dict[str, Any]:
             fb = f"[源码差异不可读，自动转人工] {unreadable_reason}\n{fb}".strip() if fb else unreadable_reason
         ts = now_ms()
         current = get_meta(conn)
+        v3 = _load_v3()
+        chain_id = str(row["chain_id"] or "")
+        chain_row = conn.execute("SELECT * FROM task_chains WHERE chain_id = ?", (chain_id,)).fetchone() if chain_id else None
+        chain = dict(chain_row) if chain_row else None
+        findings = v3.normalize_findings(getattr(args, "findings_json", None), "UNRESOLVED")
+        explicit_cat = str(getattr(args, "rework_category", "") or "").strip().upper()
+        if unreadable_reason:
+            findings.append({"id": "SAFETY-DIFF", "category": "SAFETY_BLOCK", "severity": "blocking", "related_finding_ids": [], "description": unreadable_reason, "evidence": "buildReviewPlan", "acceptance": "人工核查密文/不可读源码差异"})
+        prev_open = v3.safe_json_loads(chain.get("open_findings_json") if chain else "[]", [])
+        prev_resolved = v3.safe_json_loads(chain.get("resolved_findings_json") if chain else "[]", [])
+        is_first_rev = not bool(chain and chain.get("last_reviewed_sha"))
+        base_adv = bool(chain and chain.get("last_reviewed_base_sha") and str(row["base_sha"] or "") != str(chain.get("last_reviewed_base_sha") or ""))
+        win_cat = ""
+        blocked_reason = ""
+        safety_lock_sha = str(row["safety_locked_sha"] or "")
+        budget_snap_json = str(row["budget_snapshot_json"] or "")
+        next_round_val = int(row["round"] or 1)
+        new_findings_json = json.dumps(findings, ensure_ascii=False)
+
         if verdict == "approved":
             if not row["human_override"]:
                 if current["judge_model"] or current["judge_policy"] == "tiered":
                     raise RuntimeError("已开启 judge 审批，请使用主分支 OMP 的 merge_review_verdict。")
                 if match_sensitive_files(json.loads(row["changed_files_json"]), current["sensitive_rules"]):
                     raise RuntimeError("敏感变更未经授权，禁止批准。")
+                if safety_lock_sha and safety_lock_sha == str(row["head_sha"]):
+                    raise RuntimeError("该提交曾因安全风险被退回，必须提交修复后的新 Commit。")
             if candidate is None or (row["base_sha"], row["head_sha"]) != (candidate["base_sha"], candidate["head_sha"]):
                 raise RuntimeError("审查范围已变化，请重新认领。")
             new_st = "APPROVED"
-        elif verdict == "blocked_human":
-            new_st = "BLOCKED_HUMAN"
-        elif verdict == "changes_requested":
-            if int(row["round"]) >= int(row["max_rounds"]):
-                new_st = "BLOCKED_HUMAN"
-                fb = f"[已达最大打回轮次 {row['round']}/{row['max_rounds']}，转人工介入] {fb}".strip()
-            else:
-                new_st = "CHANGES_REQUESTED"
+            if chain:
+                _, new_res, _ = v3.update_chain_findings(prev_open, prev_resolved, [], True)
+                total_r = int(chain.get("total_formal_rounds") or 0) + 1
+                dev_r = max(1, int(chain.get("dev_reviews_used") or 0))
+                conn.execute(
+                    "UPDATE task_chains SET status='ACTIVE', blocked_reason='', dev_reviews_used=?, total_formal_rounds=?, "
+                    "open_findings_json='[]', resolved_findings_json=?, last_reviewed_sha=?, last_reviewed_base_sha=?, updated_at=? WHERE chain_id=?",
+                    (dev_r, total_r, json.dumps(new_res, ensure_ascii=False), row["head_sha"], row["base_sha"], ts, chain_id),
+                )
+                chain_after = dict(conn.execute("SELECT * FROM task_chains WHERE chain_id = ?", (chain_id,)).fetchone())
+                budget_snap_json = json.dumps(v3.build_budget_snapshot(chain_after, current, next_round_val, int(row["max_rounds"] or current["max_rounds"])), ensure_ascii=False)
         else:
-            raise RuntimeError(f"未知审校结论: {verdict}")
+            win_cat, cat_note = v3.classify_verdict_category(
+                verdict, findings, explicit_cat, is_first_review=is_first_rev, open_findings=prev_open, base_advanced=base_adv
+            )
+            if cat_note:
+                fb = f"[{cat_note}] {fb}".strip()
+            new_open, new_res, stalled = v3.update_chain_findings(prev_open, prev_resolved, findings, False)
+            if win_cat == "SAFETY_BLOCK":
+                new_st = "BLOCKED_HUMAN"
+                blocked_reason = "SAFETY_RISK"
+                safety_lock_sha = str(row["head_sha"])
+            elif win_cat == "DECISION_REQUIRED" or verdict == "blocked_human":
+                new_st = "BLOCKED_HUMAN"
+                blocked_reason = "INFRASTRUCTURE_FAILURE" if win_cat == "INFRASTRUCTURE_ERROR" else "USER_DECISION"
+            elif current["round_policy"] == "categorized" and chain:
+                b = v3.build_budget_snapshot(chain, current, next_round_val, int(row["max_rounds"] or current["max_rounds"]))
+                total_r = int(chain.get("total_formal_rounds") or 0) + 1
+                dev_r = max(1, int(chain.get("dev_reviews_used") or 0))
+                dev_rw = int(chain.get("dev_reworks_used") or 0)
+                missed_u = int(chain.get("review_missed_used") or 0)
+                base_u = int(chain.get("base_changed_used") or 0)
+                ev_u = int(chain.get("evidence_supplements_used") or 0)
+                infra_u = int(chain.get("infra_retries_used") or 0)
+                if win_cat == "INFRASTRUCTURE_ERROR":
+                    if infra_u < int(b["max_infra_retries"]) and total_r < int(b["max_total_rounds"]):
+                        infra_u += 1
+                        new_st = "QUEUED"
+                    else:
+                        new_st = "BLOCKED_HUMAN"
+                        blocked_reason = "INFRASTRUCTURE_FAILURE"
+                elif win_cat == "EVIDENCE_MISSING":
+                    ev_u += 1
+                    ev_hash = v3.sha256_text(f"{row['head_sha']}:{fb}")
+                    seen_ev = list(v3.safe_json_loads(chain.get("evidence_hashes_json"), []))
+                    if ev_hash in seen_ev:
+                        new_st = "BLOCKED_HUMAN"
+                        blocked_reason = "NO_PROGRESS"
+                        fb = f"[提交了重复的验证证据，拒绝无限试探] {fb}".strip()
+                    elif ev_u > int(b["max_evidence_supplements"]) or total_r >= int(b["max_total_rounds"]):
+                        new_st = "BLOCKED_HUMAN"
+                        blocked_reason = "EVIDENCE_LIMIT"
+                    else:
+                        seen_ev.append(ev_hash)
+                        conn.execute("UPDATE task_chains SET evidence_hashes_json=? WHERE chain_id=?", (json.dumps(seen_ev[-30:]), chain_id))
+                        new_st = "QUEUED"
+                        enqueue_wake(conn, "main", row["target_branch"], args.id, "review_ready", f"单据 #{args.id} 请主审在原 SHA 补验证据。")
+                elif total_r >= int(b["max_total_rounds"]):
+                    new_st = "BLOCKED_HUMAN"
+                    blocked_reason = "ROUND_LIMIT"
+                elif stalled:
+                    new_st = "BLOCKED_HUMAN"
+                    blocked_reason = "NO_PROGRESS"
+                    fb = f"[同一阻断项连续未解决，识别停滞熔断] {fb}".strip()
+                elif win_cat == "REVIEW_MISSED":
+                    missed_u += 1
+                    if missed_u > int(b["max_review_missed"]):
+                        new_st = "BLOCKED_HUMAN"
+                        blocked_reason = "ROUND_LIMIT"
+                    else:
+                        new_st = "CHANGES_REQUESTED"
+                elif win_cat == "BASE_CHANGED":
+                    base_u += 1
+                    if base_u > int(b["max_base_changed"]):
+                        new_st = "BLOCKED_HUMAN"
+                        blocked_reason = "MERGE_CONFLICT"
+                    else:
+                        new_st = "CHANGES_REQUESTED"
+                else:
+                    dev_rw += 1
+                    if (1 + dev_rw) > int(b["max_dev_reviews"]):
+                        new_st = "BLOCKED_HUMAN"
+                        blocked_reason = "ROUND_LIMIT"
+                        fb = f"[已达正式开发审查上限 {1 + dev_rw}/{b['max_dev_reviews']}，转人工介入] {fb}".strip()
+                    else:
+                        new_st = "CHANGES_REQUESTED"
+                safety_shas = set(v3.safe_json_loads(chain.get("safety_blocked_shas_json"), []))
+                if blocked_reason == "SAFETY_RISK":
+                    safety_shas.add(str(row["head_sha"]))
+                conn.execute(
+                    "UPDATE task_chains SET status=?, blocked_reason=?, dev_reviews_used=?, dev_reworks_used=?, "
+                    "review_missed_used=?, base_changed_used=?, evidence_supplements_used=?, infra_retries_used=?, "
+                    "total_formal_rounds=?, open_findings_json=?, resolved_findings_json=?, "
+                    "last_reviewed_sha=?, last_reviewed_base_sha=?, safety_blocked_shas_json=?, updated_at=? WHERE chain_id=?",
+                    (
+                        "BLOCKED_HUMAN" if new_st == "BLOCKED_HUMAN" else "ACTIVE",
+                        blocked_reason if new_st == "BLOCKED_HUMAN" else "",
+                        dev_r,
+                        dev_rw,
+                        missed_u,
+                        base_u,
+                        ev_u,
+                        infra_u,
+                        total_r,
+                        json.dumps(new_open, ensure_ascii=False),
+                        json.dumps(new_res, ensure_ascii=False),
+                        row["head_sha"],
+                        row["base_sha"],
+                        json.dumps(sorted(safety_shas)),
+                        ts,
+                        chain_id,
+                    ),
+                )
+                chain_after = dict(conn.execute("SELECT * FROM task_chains WHERE chain_id = ?", (chain_id,)).fetchone())
+                budget_snap_json = json.dumps(v3.build_budget_snapshot(chain_after, current, next_round_val, int(row["max_rounds"] or current["max_rounds"])), ensure_ascii=False)
+            elif verdict == "changes_requested":
+                if int(row["round"]) >= int(row["max_rounds"]):
+                    new_st = "BLOCKED_HUMAN"
+                    blocked_reason = "ROUND_LIMIT"
+                    fb = f"[已达最大打回轮次 {row['round']}/{row['max_rounds']}，转人工介入] {fb}".strip()
+                else:
+                    new_st = "CHANGES_REQUESTED"
+                if chain:
+                    safety_shas = set(v3.safe_json_loads(chain.get("safety_blocked_shas_json"), []))
+                    if blocked_reason == "SAFETY_RISK":
+                        safety_shas.add(str(row["head_sha"]))
+                    conn.execute(
+                        "UPDATE task_chains SET status=?, blocked_reason=?, open_findings_json=?, resolved_findings_json=?, "
+                        "last_reviewed_sha=?, last_reviewed_base_sha=?, safety_blocked_shas_json=?, updated_at=? WHERE chain_id=?",
+                        (
+                            "BLOCKED_HUMAN" if new_st == "BLOCKED_HUMAN" else "ACTIVE",
+                            blocked_reason if new_st == "BLOCKED_HUMAN" else "",
+                            json.dumps(new_open, ensure_ascii=False),
+                            json.dumps(new_res, ensure_ascii=False),
+                            row["head_sha"],
+                            row["base_sha"],
+                            json.dumps(sorted(safety_shas)),
+                            ts,
+                            chain_id,
+                        ),
+                    )
+            else:
+                raise RuntimeError(f"未知审校结论: {verdict}")
 
         review_detail = _build_review_detail(
             current,
@@ -2830,8 +3138,21 @@ def cmd_verdict(args: argparse.Namespace) -> dict[str, Any]:
             reviewed_at=ts,
         )
         conn.execute(
-            "UPDATE merge_requests SET status = ?, review_feedback = ?, review_detail_json = ?, claimed_by_pid = NULL, updated_at = ? WHERE id = ?",
-            (new_st, fb, json.dumps(review_detail, ensure_ascii=False), ts, args.id),
+            "UPDATE merge_requests SET status = ?, blocked_reason = ?, rework_category = ?, findings_json = ?, "
+            "budget_snapshot_json = ?, safety_locked_sha = ?, review_feedback = ?, review_detail_json = ?, "
+            "claimed_by_pid = NULL, updated_at = ? WHERE id = ?",
+            (
+                new_st,
+                blocked_reason,
+                win_cat,
+                new_findings_json,
+                budget_snap_json,
+                safety_lock_sha,
+                fb,
+                json.dumps(review_detail, ensure_ascii=False),
+                ts,
+                args.id,
+            ),
         )
         sync_todo_task_on_mr_change(conn, args.id, new_st, int(row["round"] or 1), fb)
         log_event(conn, args.id, "main", f"verdict:{verdict}", old_st, new_st, fb[:240])
@@ -2976,6 +3297,9 @@ def cmd_begin_merge(args: argparse.Namespace) -> dict[str, Any]:
             raise RuntimeError("分级审批必须配置合入验证命令。")
         _assert_approved_still_valid_for_merge(meta, row, files)
         assert_board_untouched(files, meta["todo_file"])
+        v3 = _load_v3()
+        if meta["verify_cmd"].strip():
+            v3.register_main_verify_lease(conn, meta, worktree_key=worktree_key(paths["toplevel"]), branch=branch, request_id=args.id, holder_pid=args.pid)
         changed = conn.execute(
             "UPDATE merge_requests SET status = 'MERGING', pre_merge_main_sha = ?, claimed_by_pid = ?, updated_at = ? "
             "WHERE id = ? AND status = 'APPROVED' AND head_sha = ? AND target_branch = ? AND updated_at = ?",
@@ -3015,11 +3339,13 @@ def cmd_begin_merge(args: argparse.Namespace) -> dict[str, Any]:
         conn.execute("BEGIN IMMEDIATE")
         ts = now_ms()
         if not merge_ok:
+            _load_v3().release_resource_leases_for_mr(conn, args.id, meta)
             next_st = "BLOCKED_HUMAN" if int(row["round"]) >= int(row["max_rounds"]) else "CHANGES_REQUESTED"
+            blocked_r = "MERGE_CONFLICT" if next_st == "BLOCKED_HUMAN" else ""
             fb = f"执行本地 git merge 失败，已自动 abort 恢复主树：{merge_err}"
             conn.execute(
-                "UPDATE merge_requests SET status = ?, review_feedback = ?, claimed_by_pid = NULL, updated_at = ? WHERE id = ?",
-                (next_st, fb, ts, args.id),
+                "UPDATE merge_requests SET status = ?, blocked_reason = ?, review_feedback = ?, claimed_by_pid = NULL, updated_at = ? WHERE id = ?",
+                (next_st, blocked_r, fb, ts, args.id),
             )
             sync_todo_task_on_mr_change(conn, args.id, next_st, int(row["round"] or 1), fb)
             log_event(conn, args.id, "main", "merge_failed", "MERGING", next_st, fb[:240])
@@ -3032,10 +3358,14 @@ def cmd_begin_merge(args: argparse.Namespace) -> dict[str, Any]:
             verify_cmd = meta["verify_cmd"].strip()
             if not verify_cmd and args.finalize_if_no_verify:
                 next_st = "MERGED"
+                _load_v3().release_resource_leases_for_mr(conn, args.id, meta)
                 conn.execute(
                     "UPDATE merge_requests SET status = 'MERGED', merged_sha = ?, verify_log = '未配置门禁命令，直接完成本地合入', claimed_by_pid = NULL, updated_at = ? WHERE id = ?",
                     (merged_head, ts, args.id),
                 )
+                if row["chain_id"]:
+                    conn.execute("UPDATE task_chains SET status='MERGED', blocked_reason='', updated_at=? WHERE chain_id=?", (ts, row["chain_id"]))
+                _load_v3().expire_collab_for_task_or_branch(conn, todo_task_id=row["todo_task_id"], branch=source_branch, reason="任务已合入")
                 sync_todo_task_on_mr_change(conn, args.id, "MERGED", int(row["round"] or 1))
                 log_event(conn, args.id, "main", "merged_no_verify", "MERGING", "MERGED", f"合入提交 {merged_head[:7]}")
             else:
@@ -3101,13 +3431,17 @@ def cmd_finish_verify(args: argparse.Namespace) -> dict[str, Any]:
         ).fetchone()
         if not active:
             raise RuntimeError("单据状态已变化，请人工核对门禁结果。")
+        _load_v3().release_resource_leases_for_mr(conn, args.id, meta)
         if passed:
             if not cur_head or (row["merged_sha"] and cur_head != row["merged_sha"]):
                 raise RuntimeError("主树 HEAD 与合入提交不符，请人工核对门禁结果。")
             conn.execute(
-                "UPDATE merge_requests SET status = 'MERGED', merged_sha = ?, verify_log = ?, claimed_by_pid = NULL, updated_at = ? WHERE id = ?",
+                "UPDATE merge_requests SET status = 'MERGED', blocked_reason = '', merged_sha = ?, verify_log = ?, claimed_by_pid = NULL, updated_at = ? WHERE id = ?",
                 (cur_head, log_text or "门禁验证通过 (0 errors)", ts, args.id),
             )
+            if row["chain_id"]:
+                conn.execute("UPDATE task_chains SET status='MERGED', blocked_reason='', updated_at=? WHERE chain_id=?", (ts, row["chain_id"]))
+            _load_v3().expire_collab_for_task_or_branch(conn, todo_task_id=row["todo_task_id"], branch=row["source_branch"], reason="任务已合入")
             sync_todo_task_on_mr_change(conn, args.id, "MERGED", int(row["round"] or 1))
             log_event(conn, args.id, "main", "verify_passed", row["status"], "MERGED", f"本地合入完成 ({cur_head[:7]})，待人工 git push")
         else:
@@ -3115,14 +3449,18 @@ def cmd_finish_verify(args: argparse.Namespace) -> dict[str, Any]:
             unsafe_rb = "未执行自动 reset" in rollback_note or "失败 (" in rollback_note
             if unsafe_rb or int(row["round"]) >= int(row["max_rounds"]):
                 next_st = "BLOCKED_HUMAN"
+                blocked_r = "VERIFY_FAILED"
             else:
                 next_st = "CHANGES_REQUESTED"
+                blocked_r = ""
             if unsafe_rb:
                 set_meta(conn, {"paused": "1", "pause_reason": f"单据 #{args.id} 主树自动回滚未执行，已暂停队列保护现场"})
             conn.execute(
-                "UPDATE merge_requests SET status = ?, review_feedback = ?, verify_log = ?, claimed_by_pid = NULL, updated_at = ? WHERE id = ?",
-                (next_st, full_fb, log_text, ts, args.id),
+                "UPDATE merge_requests SET status = ?, blocked_reason = ?, review_feedback = ?, verify_log = ?, claimed_by_pid = NULL, updated_at = ? WHERE id = ?",
+                (next_st, blocked_r, full_fb, log_text, ts, args.id),
             )
+            if row["chain_id"] and next_st == "BLOCKED_HUMAN":
+                conn.execute("UPDATE task_chains SET status='BLOCKED_HUMAN', blocked_reason=?, updated_at=? WHERE chain_id=?", (blocked_r, ts, row["chain_id"]))
             sync_todo_task_on_mr_change(conn, args.id, next_st, int(row["round"] or 1), full_fb)
             log_event(conn, args.id, "main", "verify_failed", row["status"], next_st, rollback_note)
             if next_st == "CHANGES_REQUESTED":
@@ -3182,11 +3520,13 @@ def cmd_human_gate(args: argparse.Namespace, action: str) -> dict[str, Any]:
                 reviewed_at=ts,
             )
             conn.execute(
-                "UPDATE merge_requests SET status = ?, human_override = 1, claimed_by_pid = NULL, "
+                "UPDATE merge_requests SET status = ?, blocked_reason = '', human_override = 1, claimed_by_pid = NULL, "
                 "review_feedback = CASE WHEN ? != '' THEN ? ELSE review_feedback END, "
                 "review_detail_json = ?, updated_at = ? WHERE id = ?",
                 (new_st, note, note, json.dumps(review_detail, ensure_ascii=False), ts, args.id),
             )
+            if row["chain_id"]:
+                conn.execute("UPDATE task_chains SET status='ACTIVE', blocked_reason='', updated_at=? WHERE chain_id=?", (ts, row["chain_id"]))
             sync_todo_task_on_mr_change(conn, args.id, new_st, int(row["round"] or 1), note)
             log_event(conn, args.id, "human", "approve", old_st, new_st, note or f"人工放行提交 {row['head_sha'][:7]}")
             enqueue_wake(
@@ -3218,11 +3558,14 @@ def cmd_human_gate(args: argparse.Namespace, action: str) -> dict[str, Any]:
                 reviewed_at=ts,
             )
             conn.execute(
-                "UPDATE merge_requests SET status = 'REJECTED', claimed_by_pid = NULL, "
+                "UPDATE merge_requests SET status = 'REJECTED', blocked_reason = '', claimed_by_pid = NULL, "
                 "review_feedback = CASE WHEN ? != '' THEN ? ELSE '人工驳回单据' END, "
                 "review_detail_json = ?, updated_at = ? WHERE id = ?",
                 (note, note, json.dumps(review_detail, ensure_ascii=False), ts, args.id),
             )
+            if row["chain_id"]:
+                conn.execute("UPDATE task_chains SET status='CANCELLED', blocked_reason='', updated_at=? WHERE chain_id=?", (ts, row["chain_id"]))
+            _load_v3().expire_collab_for_task_or_branch(conn, todo_task_id=row["todo_task_id"], branch=row["source_branch"], reason="单据已驳回")
             sync_todo_task_on_mr_change(conn, args.id, new_st, int(row["round"] or 1), note or "人工驳回单据")
             log_event(conn, args.id, "human", "reject", old_st, new_st, note or "人工驳回")
             enqueue_wake(
@@ -3242,11 +3585,28 @@ def cmd_human_gate(args: argparse.Namespace, action: str) -> dict[str, Any]:
                 raise RuntimeError(
                     f"单据 #{args.id} 正处于 {old_st} 阶段，禁止直接重新入队以免主树残留合入提交；请先执行 finish-verify --passed 0 回滚主树。"
                 )
+            v3 = _load_v3()
+            blocked_r = str(row["blocked_reason"] or "")
+            if old_st == "BLOCKED_HUMAN":
+                if blocked_r == "ROUND_LIMIT" or int(row["round"] or 1) >= int(row["max_rounds"] or meta["max_rounds"]):
+                    raise RuntimeError("当前提交已耗尽返工额度；若需开发修改请使用「追加额度并退回开发」(recover --action=extend_rework)，若确认重审旧提交请人工放行。")
             new_st = "QUEUED"
-            conn.execute(
-                "UPDATE merge_requests SET status = 'QUEUED', claimed_by_pid = NULL, updated_at = ? WHERE id = ?",
-                (ts, args.id),
+            review_detail = _build_review_detail(
+                meta,
+                row,
+                decision_source="human",
+                verdict="requeue",
+                outcome=new_st,
+                reason=note or "手动重新入队",
+                human_override=bool(row["human_override"]),
+                reviewed_at=ts,
             )
+            conn.execute(
+                "UPDATE merge_requests SET status = 'QUEUED', blocked_reason = '', claimed_by_pid = NULL, review_detail_json = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(review_detail, ensure_ascii=False), ts, args.id),
+            )
+            if row["chain_id"]:
+                conn.execute("UPDATE task_chains SET status='ACTIVE', blocked_reason='', updated_at=? WHERE chain_id=?", (ts, row["chain_id"]))
             sync_todo_task_on_mr_change(conn, args.id, new_st, int(row["round"] or 1), note)
             log_event(conn, args.id, "human", "requeue", old_st, new_st, note or "手动重新入队")
             enqueue_wake(
@@ -3262,10 +3622,316 @@ def cmd_human_gate(args: argparse.Namespace, action: str) -> dict[str, Any]:
 
         updated = conn.execute("SELECT * FROM merge_requests WHERE id = ?", (args.id,)).fetchone()
         conn.execute("COMMIT")
-        result = {"ok": True, "request": row_to_request(updated, meta["sensitive_rules"])}
+        result = {"ok": True, "request": row_to_request(updated, meta["sensitive_rules"]), "paused_warning": bool(meta["paused"])}
     finally:
         conn.close()
     return _attach_nonfatal_todo_flush(paths["toplevel"], result)
+
+
+def cmd_recover(args: argparse.Namespace) -> dict[str, Any]:
+    paths = resolve_repo_paths(args.cwd)
+    conn = open_db(paths["db_path"], create=False)
+    v3 = _load_v3()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        meta = get_meta(conn)
+        row = conn.execute("SELECT * FROM merge_requests WHERE id = ?", (args.id,)).fetchone()
+        if not row:
+            raise RuntimeError(f"未找到单据 #{args.id}")
+        old_st = str(row["status"])
+        action = str(args.action or "").strip()
+        note = (getattr(args, "note", "") or "").strip()
+        expected_head = getattr(args, "expected_head", None)
+        if expected_head is not None and expected_head != row["head_sha"]:
+            raise RuntimeError(f"单据 #{args.id} 的提交已变化，请刷新后重试。")
+        expected_updated = getattr(args, "expected_updated_at", None)
+        if expected_updated is not None and int(expected_updated) != int(row["updated_at"] or 0):
+            raise RuntimeError(f"单据 #{args.id} 状态已被并发更新，请刷新后重试。")
+
+        chain_id = str(row["chain_id"] or "")
+        chain_row = conn.execute("SELECT * FROM task_chains WHERE chain_id = ?", (chain_id,)).fetchone() if chain_id else None
+        chain = dict(chain_row) if chain_row else None
+        blocked_r = str(row["blocked_reason"] or "")
+        safety_shas = set(v3.safe_json_loads(chain.get("safety_blocked_shas_json") if chain else "[]", []))
+        is_safety = blocked_r in ("SAFETY_RISK", "USER_DECISION") or str(row["head_sha"]) in safety_shas
+        ts = now_ms()
+        worktrees = list_git_worktrees(paths["toplevel"])
+        branch = str(row["source_branch"])
+        wt = next((w for w in worktrees if w.get("branch") == branch), None)
+        branch_status = {"branch": branch, "worktree_found": bool(wt), "online": False, "dirty": False}
+        if wt:
+            _, _, wt_dirty = current_branch_and_head(wt["path"])
+            branch_status["dirty"] = bool(wt_dirty)
+            branch_status["online"] = _target_pid(conn, worktrees, branch, wt["path"]) is not None
+
+        if action == "extend_rework":
+            if old_st != "BLOCKED_HUMAN":
+                raise RuntimeError(f"单据 #{args.id} 当前状态为 {old_st}，仅 BLOCKED_HUMAN 可追加返工额度。")
+            if is_safety:
+                raise RuntimeError("安全风险或人工决策阻断禁止使用普通追加额度，请使用独立的人工授权退回修复入口 (safety_return)。")
+            extra_rounds = max(1, min(5, int(getattr(args, "extra_rounds", 1) or 1)))
+            new_max = int(row["max_rounds"] or meta["max_rounds"]) + extra_rounds
+            if chain:
+                add_pre = extra_rounds if blocked_r == "PRE_REVIEW_LIMIT" else 0
+                conn.execute(
+                    "UPDATE task_chains SET status='ACTIVE', blocked_reason='', extra_dev_rounds_granted=extra_dev_rounds_granted+?, "
+                    "extra_pre_rounds_granted=extra_pre_rounds_granted+?, updated_at=? WHERE chain_id=?",
+                    (extra_rounds, add_pre, ts, chain_id),
+                )
+            open_f = v3.safe_json_loads(chain.get("open_findings_json") if chain else "[]", [])
+            msg = f"[人工追加额度 +{extra_rounds}] 请按已有阻断项修复并提交新 Commit（禁止直接批准旧提交 {str(row['head_sha'])[:7]}）。"
+            if note:
+                msg += f"\n人工补充说明：{note}"
+            if open_f:
+                msg += "\n未闭合阻断项：" + "；".join(f"{f.get('id')}:{f.get('description')}" for f in open_f[:10])
+            conn.execute(
+                "UPDATE merge_requests SET status='CHANGES_REQUESTED', blocked_reason='', max_rounds=?, human_override=0, "
+                "claimed_by_pid=NULL, safety_locked_sha=?, updated_at=? WHERE id=?",
+                (new_max, str(row["head_sha"]), ts, args.id),
+            )
+            conn.execute(
+                "UPDATE collab_requests SET status='RESOLVED', reply_text='人工已确认追加额度并退回开发', replied_by='human', resolved_at=?, updated_at=? "
+                "WHERE req_type='recovery_proposal' AND request_id=? AND status IN ('OPEN','REPLIED')",
+                (ts, ts, args.id),
+            )
+            sync_todo_task_on_mr_change(conn, args.id, "CHANGES_REQUESTED", int(row["round"] or 1), note or msg)
+            log_event(conn, args.id, "human", "extend_rework", old_st, "CHANGES_REQUESTED", json.dumps({"extra_rounds": extra_rounds, "head_sha": row["head_sha"], "open_findings": len(open_f), "note": note}, ensure_ascii=False))
+            enqueue_wake(conn, "dev", branch, args.id, "changes_requested", msg)
+        elif action == "safety_return":
+            if old_st != "BLOCKED_HUMAN":
+                raise RuntimeError(f"单据 #{args.id} 当前状态为 {old_st}，仅 BLOCKED_HUMAN 可执行安全授权退回。")
+            if not getattr(args, "confirm_safety_return", False):
+                raise RuntimeError("安全授权退回必须显式确认 (--confirm-safety-return)。")
+            if not note:
+                raise RuntimeError("安全授权退回必须填写具体整改指导说明 (--note)。")
+            safety_shas.add(str(row["head_sha"]))
+            new_max = int(row["max_rounds"] or meta["max_rounds"]) + (1 if int(row["round"] or 1) >= int(row["max_rounds"] or meta["max_rounds"]) else 0)
+            if chain:
+                add_dev = new_max - int(row["max_rounds"] or meta["max_rounds"])
+                conn.execute(
+                    "UPDATE task_chains SET status='ACTIVE', blocked_reason='', extra_dev_rounds_granted=extra_dev_rounds_granted+?, "
+                    "safety_blocked_shas_json=?, updated_at=? WHERE chain_id=?",
+                    (add_dev, json.dumps(sorted(safety_shas)), ts, chain_id),
+                )
+            conn.execute(
+                "UPDATE merge_requests SET status='CHANGES_REQUESTED', blocked_reason='', max_rounds=?, human_override=0, "
+                "safety_locked_sha=?, claimed_by_pid=NULL, review_feedback=?, updated_at=? WHERE id=?",
+                (new_max, str(row["head_sha"]), f"[人工安全授权退回修复] {note}", ts, args.id),
+            )
+            sync_todo_task_on_mr_change(conn, args.id, "CHANGES_REQUESTED", int(row["round"] or 1), f"[安全授权退回] {note}")
+            log_event(conn, args.id, "human", "safety_return", old_st, "CHANGES_REQUESTED", json.dumps({"locked_sha": row["head_sha"], "note": note}, ensure_ascii=False))
+            enqueue_wake(conn, "dev", branch, args.id, "changes_requested", f"[人工安全授权退回修复 #{args.id}] 原提交 {str(row['head_sha'])[:7]} 严禁直接放行，请修复后提交新 Commit：\n{note}")
+        elif action == "supplement_evidence":
+            if old_st != "BLOCKED_HUMAN":
+                raise RuntimeError(f"单据 #{args.id} 当前状态为 {old_st}，仅 BLOCKED_HUMAN 可执行补验恢复。")
+            if is_safety:
+                raise RuntimeError("安全风险/人工决策阻断禁止通过补验恢复直接重入队。")
+            new_max = max(int(row["max_rounds"] or meta["max_rounds"]), int(row["round"] or 1) + 1)
+            if chain:
+                conn.execute(
+                    "UPDATE task_chains SET status='ACTIVE', blocked_reason='', extra_evidence_granted=extra_evidence_granted+1, updated_at=? WHERE chain_id=?",
+                    (ts, chain_id),
+                )
+            conn.execute(
+                "UPDATE merge_requests SET status='QUEUED', blocked_reason='', max_rounds=?, claimed_by_pid=NULL, updated_at=? WHERE id=?",
+                (new_max, ts, args.id),
+            )
+            sync_todo_task_on_mr_change(conn, args.id, "QUEUED", int(row["round"] or 1), note or "人工允许补验证据")
+            log_event(conn, args.id, "human", "supplement_evidence", old_st, "QUEUED", note or "扩容补验并重新入队")
+            enqueue_wake(conn, "main", row["target_branch"], args.id, "review_ready", f"[合入队列] 单据 #{args.id} 已获准在原 SHA {str(row['head_sha'])[:7]} 补充验证证据并重审。")
+        elif action == "cancel_chain":
+            if old_st in ("MERGED", "SUPERSEDED", "MERGING", "VERIFYING"):
+                raise RuntimeError(f"单据 #{args.id} 当前状态为 {old_st}，无法取消。")
+            conn.execute(
+                "UPDATE merge_requests SET status='REJECTED', blocked_reason='', claimed_by_pid=NULL, review_feedback=?, updated_at=? WHERE id=?",
+                (note or "人工取消任务链", ts, args.id),
+            )
+            if chain:
+                conn.execute("UPDATE task_chains SET status='CANCELLED', blocked_reason='', updated_at=? WHERE chain_id=?", (ts, chain_id))
+            v3.expire_collab_for_task_or_branch(conn, todo_task_id=row["todo_task_id"], branch=branch, reason="任务链已取消")
+            for lr in conn.execute("SELECT id FROM resource_leases WHERE (request_id=? OR branch=?) AND status IN ('QUEUED','GRANTED','VERIFY_NEEDED')", (args.id, branch)).fetchall():
+                conn.execute("UPDATE resource_leases SET status='RELEASED', released_at=?, updated_at=? WHERE id=?", (ts, ts, int(lr["id"])))
+                v3.notify_waiters_after_release(conn, meta, int(lr["id"]))
+            sync_todo_task_on_mr_change(conn, args.id, "REJECTED", int(row["round"] or 1), note or "任务链已取消")
+            log_event(conn, args.id, "human", "cancel_chain", old_st, "REJECTED", note or "取消任务链并释放资源")
+        else:
+            raise RuntimeError(f"不支持的恢复动作: {action}")
+
+        updated = conn.execute("SELECT * FROM merge_requests WHERE id = ?", (args.id,)).fetchone()
+        conn.execute("COMMIT")
+        result = {"ok": True, "action": action, "request": row_to_request(updated, meta["sensitive_rules"]), "branch_status": branch_status, "paused_warning": bool(meta["paused"])}
+    finally:
+        conn.close()
+    return _attach_nonfatal_todo_flush(paths["toplevel"], result)
+
+
+def cmd_stats(args: argparse.Namespace) -> dict[str, Any]:
+    paths = resolve_repo_paths(args.cwd)
+    if not os.path.isfile(paths["db_path"]):
+        return {"ok": True, "initialized": False, "stats": {"overall": {}, "rework_reasons": {}, "blocked_reasons": {}, "members": [], "review_quality": {}}}
+    conn = open_db(paths["db_path"], readonly=True)
+    try:
+        return {"ok": True, "initialized": True, "stats": _load_v3().compute_quality_stats(conn)}
+    finally:
+        conn.close()
+
+
+def cmd_collab(args: argparse.Namespace) -> dict[str, Any]:
+    paths = resolve_repo_paths(args.cwd)
+    action = str(args.collab_cmd)
+    v3 = _load_v3()
+    if not os.path.isfile(paths["db_path"]):
+        if action == "list":
+            return {"ok": True, "initialized": False, "requests": []}
+        raise RuntimeError("当前仓库尚未初始化合入队列。")
+
+    if action == "list":
+        conn = open_db(paths["db_path"], readonly=True)
+        try:
+            rows = conn.execute("SELECT * FROM collab_requests ORDER BY requires_human DESC, id DESC LIMIT 100").fetchall()
+            out = []
+            for r in rows:
+                d = dict(r)
+                d["payload"] = v3.safe_json_loads(d.pop("payload_json", "{}"), {})
+                d["requires_human"] = bool(d.get("requires_human"))
+                out.append(d)
+            return {"ok": True, "initialized": True, "requests": out}
+        finally:
+            conn.close()
+
+    conn = open_db(paths["db_path"], create=False)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        meta = get_meta(conn)
+        ts = now_ms()
+        if action == "submit":
+            req_type = str(args.req_type or "").strip()
+            if req_type not in v3.COLLAB_REQ_TYPES_SET:
+                raise RuntimeError(f"不支持的协作请求类型: {req_type}")
+            branch, _, _ = current_branch_and_head(paths["toplevel"])
+            if branch == meta["target_branch"]:
+                raise RuntimeError("协作请求仅限开发分支发起。")
+            wk = worktree_key(paths["toplevel"])
+            active_task = conn.execute("SELECT id FROM todo_tasks WHERE assigned_branch=? AND status IN ('ASSIGNED','IN_PROGRESS','IN_REVIEW','BLOCKED') ORDER BY id DESC LIMIT 1", (branch,)).fetchone()
+            todo_id = int(active_task["id"]) if active_task else None
+            chain_id = f"todo:{todo_id}" if todo_id is not None else ""
+            title = v3.sanitize_untrusted_text(args.title or req_type, 200)
+            payload_obj = v3.safe_json_loads(args.payload_json, {}) if getattr(args, "payload_json", None) else {}
+            if getattr(args, "message", None):
+                payload_obj["message"] = v3.sanitize_untrusted_text(args.message, 1000)
+            req_human = 1 if req_type == "human_intervention" else 0
+            existing = conn.execute("SELECT * FROM collab_requests WHERE branch=? AND COALESCE(todo_task_id,-1)=COALESCE(?,-1) AND req_type=? AND status='OPEN' ORDER BY id DESC LIMIT 1", (branch, todo_id, req_type)).fetchone()
+            if existing:
+                ver = int(existing["state_version"] or 1) + 1
+                conn.execute("UPDATE collab_requests SET title=?, payload_json=?, state_version=?, requires_human=?, updated_at=? WHERE id=?", (title, json.dumps(payload_obj, ensure_ascii=False), ver, req_human, ts, int(existing["id"])))
+                cid = int(existing["id"])
+            else:
+                ver = 1
+                cur = conn.execute("INSERT INTO collab_requests(chain_id, todo_task_id, worktree_key, worktree_path, branch, req_type, status, requires_human, title, payload_json, state_version, created_at, updated_at) VALUES(?,?,?,?,?,?,'OPEN',?,?,?,?,?,?)", (chain_id, todo_id, wk, paths["toplevel"], branch, req_type, req_human, title, json.dumps(payload_obj, ensure_ascii=False), ver, ts, ts))
+                cid = int(cur.lastrowid)
+            if not req_human:
+                v3.enqueue_wake_dedup(conn, dedup_key=f"collab:{cid}:v{ver}", category="collab", target_role="main", target_branch=meta["target_branch"], summary=f"{branch}: [{req_type}] {title}", payload={"collab_id": cid}, force_pending=True)
+            row = conn.execute("SELECT * FROM collab_requests WHERE id=?", (cid,)).fetchone()
+            conn.execute("COMMIT")
+            d = dict(row)
+            d["payload"] = v3.safe_json_loads(d.pop("payload_json", "{}"), {})
+            d["requires_human"] = bool(d["requires_human"])
+            return {"ok": True, "request": d}
+        if action in ("reply", "resolve", "close", "escalate_human"):
+            cid = int(args.id)
+            row = conn.execute("SELECT * FROM collab_requests WHERE id=?", (cid,)).fetchone()
+            if not row:
+                raise RuntimeError(f"未找到协作请求 #{cid}")
+            reply_text = v3.sanitize_untrusted_text(getattr(args, "reply", "") or "", 1000)
+            if action == "escalate_human":
+                conn.execute("UPDATE collab_requests SET requires_human=1, reply_text=CASE WHEN ?!='' THEN ? ELSE reply_text END, updated_at=? WHERE id=?", (reply_text, reply_text, ts, cid))
+                conn.execute("UPDATE wake_dedup SET status='HUMAN_GATED', suppress_reason='escalated_human', updated_at=? WHERE dedup_key LIKE ?", (ts, f"collab:{cid}:%"))
+            else:
+                new_st = "REPLIED" if action == "reply" else ("RESOLVED" if action == "resolve" else "CLOSED")
+                conn.execute("UPDATE collab_requests SET status=?, reply_text=CASE WHEN ?!='' THEN ? ELSE reply_text END, replied_by='main', updated_at=?, resolved_at=CASE WHEN ?!='REPLIED' THEN ? ELSE resolved_at END WHERE id=?", (new_st, reply_text, reply_text, ts, new_st, ts, cid))
+                conn.execute("UPDATE wake_dedup SET status='HANDLED', suppress_reason=?, handled_at=?, updated_at=? WHERE dedup_key LIKE ?", (action, ts, ts, f"collab:{cid}:%"))
+                if action in ("reply", "resolve") and not meta["paused"] and row["branch"] != meta["target_branch"]:
+                    enqueue_wake(conn, "dev", row["branch"], row["request_id"], "collab_reply", f"[主控协作回复 #{cid} · {row['req_type']}] {reply_text or '已确认处理，请继续当前任务。'}")
+            updated = conn.execute("SELECT * FROM collab_requests WHERE id=?", (cid,)).fetchone()
+            conn.execute("COMMIT")
+            d = dict(updated)
+            d["payload"] = v3.safe_json_loads(d.pop("payload_json", "{}"), {})
+            d["requires_human"] = bool(d["requires_human"])
+            return {"ok": True, "request": d}
+        raise RuntimeError(f"未知协作操作: {action}")
+    finally:
+        conn.close()
+
+
+def cmd_resource(args: argparse.Namespace) -> dict[str, Any]:
+    paths = resolve_repo_paths(args.cwd)
+    action = str(args.res_cmd)
+    v3 = _load_v3()
+    if not os.path.isfile(paths["db_path"]):
+        if action == "status":
+            return {"ok": True, "initialized": False, "build_slots": 2, "build_occupied": 0, "regression_active": False, "active_leases": [], "queued_leases": []}
+        raise RuntimeError("当前仓库尚未初始化合入队列。")
+    if action == "status":
+        conn = open_db(paths["db_path"], readonly=True)
+        try:
+            meta = get_meta(conn)
+            occ = v3._resource_occupancy(conn)
+            return {"ok": True, "initialized": True, "build_slots": meta["resource_build_slots"], "regression_exclusive": meta["resource_regression_exclusive"], **occ}
+        finally:
+            conn.close()
+    conn = open_db(paths["db_path"], create=False)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        meta = get_meta(conn)
+        ts = now_ms()
+        branch, _, _ = current_branch_and_head(paths["toplevel"])
+        wk = worktree_key(paths["toplevel"])
+        if action == "request":
+            kind = str(args.kind or "build").strip()
+            if kind not in ("build", "regression"):
+                raise RuntimeError("资源类型仅支持 build 或 regression。")
+            existing = conn.execute("SELECT * FROM resource_leases WHERE worktree_key=? AND resource_kind=? AND status IN ('QUEUED','GRANTED') ORDER BY id DESC LIMIT 1", (wk, kind)).fetchone()
+            if existing:
+                conn.execute("COMMIT")
+                return {"ok": True, "duplicate": True, "lease": dict(existing)}
+            cur = conn.execute("INSERT INTO resource_leases(resource_kind, holder_role, worktree_key, branch, status, note, requested_at, updated_at) VALUES(?, ?, ?, ?, 'QUEUED', ?, ?, ?)", (kind, "main" if branch == meta["target_branch"] else "dev", wk, branch, v3.sanitize_untrusted_text(args.note or "", 400), ts, ts))
+            lid = int(cur.lastrowid)
+            can_ok, why = v3.can_grant_resource(conn, meta, kind)
+            if can_ok:
+                v3.enqueue_wake_dedup(conn, dedup_key=f"res_req:{lid}", category="resource", target_role="main", summary=f"{branch} 申请 {kind} 资源 (#{lid})", payload={"lease_id": lid}, force_pending=True)
+            row = conn.execute("SELECT * FROM resource_leases WHERE id=?", (lid,)).fetchone()
+            conn.execute("COMMIT")
+            return {"ok": True, "queued": not can_ok, "reason": why, "lease": dict(row)}
+        lid = int(args.id)
+        row = conn.execute("SELECT * FROM resource_leases WHERE id=?", (lid,)).fetchone()
+        if not row:
+            raise RuntimeError(f"未找到资源租约 #{lid}")
+        if action == "grant":
+            assert_main_branch(paths["toplevel"], meta, "发放资源授权")
+            ok, why = v3.can_grant_resource(conn, meta, str(row["resource_kind"]))
+            if not ok:
+                raise RuntimeError(why)
+            conn.execute("UPDATE resource_leases SET status='GRANTED', granted_at=?, updated_at=? WHERE id=?", (ts, ts, lid))
+            conn.execute("UPDATE wake_dedup SET status='HANDLED', suppress_reason='granted', handled_at=?, updated_at=? WHERE dedup_key=? OR dedup_key LIKE ?", (ts, ts, f"res_req:{lid}", f"res_freed:%:waiter:{lid}"))
+            if not meta["paused"] and row["branch"] != meta["target_branch"]:
+                enqueue_wake(conn, "dev", row["branch"], row["request_id"], "resource_granted", f"[资源授权已发放 #{lid}] 允许执行 {row['resource_kind']}。完成后请归还资源。")
+            updated = conn.execute("SELECT * FROM resource_leases WHERE id=?", (lid,)).fetchone()
+            conn.execute("COMMIT")
+            return {"ok": True, "lease": dict(updated)}
+        if action in ("release", "cancel", "force_release"):
+            if action == "force_release":
+                assert_main_branch(paths["toplevel"], meta, "强制释放资源")
+            elif branch != meta["target_branch"] and row["worktree_key"] != wk:
+                raise RuntimeError("只能释放本工作树持有的资源租约。")
+            conn.execute("UPDATE resource_leases SET status='RELEASED', released_at=?, updated_at=? WHERE id=?", (ts, ts, lid))
+            conn.execute("UPDATE wake_dedup SET status='HANDLED', suppress_reason='released', handled_at=?, updated_at=? WHERE dedup_key=? OR dedup_key=?", (ts, ts, f"res_req:{lid}", f"res_verify:{lid}"))
+            v3.notify_waiters_after_release(conn, meta, lid)
+            updated = conn.execute("SELECT * FROM resource_leases WHERE id=?", (lid,)).fetchone()
+            conn.execute("COMMIT")
+            return {"ok": True, "lease": dict(updated)}
+        raise RuntimeError(f"未知资源操作: {action}")
+    finally:
+        conn.close()
 
 
 def cmd_rework(args: argparse.Namespace) -> dict[str, Any]:
@@ -3427,9 +4093,22 @@ def cmd_pause_resume(args: argparse.Namespace, pause: bool) -> dict[str, Any]:
         set_meta(conn, {"paused": "1" if pause else "0", "pause_reason": reason})
         log_event(conn, None, "human", "pause" if pause else "resume", None, None, reason)
         if not pause:
+            inflight = conn.execute(
+                "SELECT id, source_branch, head_sha, target_branch, status FROM merge_requests "
+                "WHERE status IN ('REVIEWING','VERIFYING') ORDER BY id ASC LIMIT 1"
+            ).fetchone()
+            if inflight:
+                _load_v3().enqueue_wake_dedup(
+                    conn,
+                    dedup_key=f"inflight_resume:{inflight['id']}:{inflight['status']}:{inflight['head_sha']}",
+                    category="merge",
+                    target_role="main",
+                    summary=f"队列已恢复，在途单据 #{inflight['id']} ({inflight['status']}) 待继续处理。",
+                    force_pending=True,
+                )
             queued = conn.execute(
                 "SELECT id, source_branch, head_sha, target_branch FROM merge_requests "
-                "WHERE status IN ('QUEUED', 'APPROVED') ORDER BY created_at ASC LIMIT 1"
+                "WHERE status IN ('QUEUED', 'APPROVED') ORDER BY CASE WHEN status='APPROVED' THEN 0 ELSE 1 END, created_at ASC, id ASC LIMIT 1"
             ).fetchone()
             if queued:
                 enqueue_wake(
@@ -3478,6 +4157,7 @@ _CONFIG_PATCH_ALLOWED_KEYS = frozenset(
         "actor_type",
         "reason",
         "judge_model",
+        *_load_v3().V3_PORTABLE_FIELDS,
     }
 )
 
@@ -3531,6 +4211,7 @@ def _persist_meta_diff(
         updates["todo_file"] = after_meta["todo_file"]
     if "stale_lock_ttl_sec" in diff:
         updates["stale_lock_ttl_sec"] = str(after_meta["stale_lock_ttl_sec"])
+    updates.update(_load_v3().v3_meta_to_str_updates(diff, after_meta))
 
     new_version = int(before_meta["config_version"]) + 1
     updates["config_version"] = str(new_version)
@@ -3710,6 +4391,7 @@ def cmd_config(args: argparse.Namespace) -> dict[str, Any]:
             after_meta["todo_cooldown_sec"] = DEFAULT_TODO_COOLDOWN_SEC
             after_meta["todo_file"] = DEFAULT_TODO_FILE
             after_meta["stale_lock_ttl_sec"] = DEFAULT_STALE_LOCK_TTL_SEC
+            after_meta.update(_load_v3().V3_CONFIG_DEFAULTS)
 
         if "target_branch" in patch and patch["target_branch"] is not None:
             if not isinstance(patch["target_branch"], str) or not patch["target_branch"].strip():
@@ -3768,6 +4450,7 @@ def cmd_config(args: argparse.Namespace) -> dict[str, Any]:
             after_meta["todo_file"] = tb._norm_rel_todo_file(tf)
         if "stale_lock_ttl_sec" in patch and patch["stale_lock_ttl_sec"] is not None:
             after_meta["stale_lock_ttl_sec"] = _validate_int_range(patch["stale_lock_ttl_sec"], "stale_lock_ttl_sec", 1)
+        _load_v3().validate_v3_patch_fields(patch, after_meta, _parse_strict_bool)
 
         # Sensitive rules & blocked_globs updates (1:1 single source of truth)
         cur_rules: list[dict[str, str]] = [dict(r) for r in after_meta["sensitive_rules"]]
@@ -4406,6 +5089,11 @@ def cmd_config_import(args: argparse.Namespace) -> dict[str, Any]:
             except ValueError as exc:
                 errors.append(str(exc))
                 diagnostics.append({"level": "error", "field": "stale_lock_ttl_sec", "message": str(exc)})
+        try:
+            _load_v3().validate_v3_patch_fields(sanitized, after_meta, _parse_strict_bool)
+        except Exception as exc:
+            errors.append(str(exc))
+            diagnostics.append({"level": "error", "field": "v3_config", "message": str(exc)})
 
         # Handle sensitive_rules / blocked_globs import
         incoming_rules: list[dict[str, str]] | None = None
@@ -4903,6 +5591,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_status = sub.add_parser("status", help="读取合入队列完整状态快照")
     _add_common_flags(sp_status)
     sp_status.add_argument("--limit", type=int, default=50)
+    sp_status.add_argument("--include-stats", action="store_true")
 
     sp_init = sub.add_parser("init", help="初始化当前仓库的共享合入队列")
     _add_common_flags(sp_init)
@@ -4952,6 +5641,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp_verd.add_argument("--id", type=int, required=True)
     sp_verd.add_argument("--verdict", choices=["approved", "changes_requested", "blocked_human"], required=True)
     sp_verd.add_argument("--feedback", default="")
+    sp_verd.add_argument("--findings-json", default=None)
+    sp_verd.add_argument("--rework-category", default="")
 
     sp_bm = sub.add_parser("begin-merge", help="在主分支工作树执行本地合入并进入门禁验证")
     _add_common_flags(sp_bm)
@@ -4983,6 +5674,50 @@ def build_parser() -> argparse.ArgumentParser:
 
     for gate in (sp_app, sp_rej, sp_req):
         gate.add_argument("--expected-head", help="仅操作当前看到的提交 SHA")
+
+    sp_rec = sub.add_parser("recover", help="人工锁受控恢复操作")
+    _add_common_flags(sp_rec)
+    sp_rec.add_argument("--id", type=int, required=True)
+    sp_rec.add_argument("--action", choices=["extend_rework", "safety_return", "supplement_evidence", "cancel_chain"], required=True)
+    sp_rec.add_argument("--extra-rounds", type=int, default=1)
+    sp_rec.add_argument("--confirm-safety-return", action="store_true")
+    sp_rec.add_argument("--expected-head", default=None)
+    sp_rec.add_argument("--expected-updated-at", type=int, default=None)
+    sp_rec.add_argument("--note", default="")
+
+    sp_stats = sub.add_parser("stats", help="团队质量与返工归因统计")
+    _add_common_flags(sp_stats)
+
+    sp_collab = sub.add_parser("collab", help="成员协作请求管理")
+    _add_common_flags(sp_collab)
+    csub = sp_collab.add_subparsers(dest="collab_cmd", required=True)
+    c_list = csub.add_parser("list")
+    _add_common_flags(c_list)
+    c_sub = csub.add_parser("submit")
+    _add_common_flags(c_sub)
+    c_sub.add_argument("--req-type", required=True)
+    c_sub.add_argument("--title", default="")
+    c_sub.add_argument("--message", default="")
+    c_sub.add_argument("--payload-json", default=None)
+    for cname in ("reply", "resolve", "close", "escalate_human"):
+        c_act = csub.add_parser(cname)
+        _add_common_flags(c_act)
+        c_act.add_argument("--id", type=int, required=True)
+        c_act.add_argument("--reply", default="")
+
+    sp_res = sub.add_parser("resource", help="编测资源槽位协调")
+    _add_common_flags(sp_res)
+    rsub = sp_res.add_subparsers(dest="res_cmd", required=True)
+    r_st = rsub.add_parser("status")
+    _add_common_flags(r_st)
+    r_req = rsub.add_parser("request")
+    _add_common_flags(r_req)
+    r_req.add_argument("--kind", choices=["build", "regression"], default="build")
+    r_req.add_argument("--note", default="")
+    for rname in ("grant", "release", "cancel", "force_release"):
+        r_act = rsub.add_parser(rname)
+        _add_common_flags(r_act)
+        r_act.add_argument("--id", type=int, required=True)
 
     sp_rework = sub.add_parser("rework", help="主分支向指定开发分支主动下发返工单")
     _add_common_flags(sp_rework)
@@ -5171,6 +5906,14 @@ def main(argv: list[str] | None = None) -> int:
             res = cmd_human_gate(args, "reject")
         elif args.cmd == "requeue":
             res = cmd_human_gate(args, "requeue")
+        elif args.cmd == "recover":
+            res = cmd_recover(args)
+        elif args.cmd == "stats":
+            res = cmd_stats(args)
+        elif args.cmd == "collab":
+            res = cmd_collab(args)
+        elif args.cmd == "resource":
+            res = cmd_resource(args)
         elif args.cmd == "rework":
             res = cmd_rework(args)
         elif args.cmd == "pause":

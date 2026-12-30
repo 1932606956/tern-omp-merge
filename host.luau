@@ -75,6 +75,12 @@ type QueueMeta = {
 	blocked_globs: { string },
 	sensitive_rules: { SensitiveRule }?,
 	merge_strategy: string,
+	round_policy: string?,
+	pre_review_enabled: boolean?,
+	pre_review_required: boolean?,
+	watchdog_enabled: boolean?,
+	resource_build_slots: number?,
+	resource_regression_exclusive: boolean?,
 }
 
 type QueueCounts = {
@@ -112,6 +118,7 @@ type PeerItem = {
 	exists_in_git: boolean?,
 	dispatchable: boolean?,
 	ineligible_reason: string?,
+	state_changed_at: number?,
 }
 
 type MergeRequestRef = {
@@ -143,6 +150,12 @@ type MergeRequestItem = MergeRequestRef & {
 	claimed_by_pid: number?,
 	diff_cmd: string,
 	todo_task_id: number?,
+	blocked_reason: string?,
+	rework_category: string?,
+	budget_snapshot: { [string]: any }?,
+	open_findings: { { [string]: any } }?,
+	resolved_findings: { { [string]: any } }?,
+	chain_history: { { [string]: any } }?,
 	created_at: number,
 	updated_at: number,
 }
@@ -254,6 +267,8 @@ type QueueSnapshot = {
 	config_events: { AuditEventItem }?,
 	default_blocked_globs: { string }?,
 	todo: TodoSnapshot?,
+	observability: { [string]: any }?,
+	stats: { [string]: any }?,
 	error: string?,
 }
 
@@ -271,6 +286,12 @@ type AutoDraft = {
 	todo_cooldown_sec: number,
 	member_agent: string,
 	member_fast: string,
+	round_policy: string,
+	pre_review_enabled: boolean,
+	pre_review_required: boolean,
+	watchdog_enabled: boolean,
+	resource_build_slots: number,
+	resource_regression_exclusive: boolean,
 	base_version: number,
 }
 
@@ -642,6 +663,36 @@ local function status_label(st: string): string
 		return t(key)
 	end
 	return st
+end
+
+local function blocked_reason_label(reason: string?): string
+	if reason == "ROUND_LIMIT" then
+		return t("queue.br_ROUND_LIMIT")
+	elseif reason == "PRE_REVIEW_LIMIT" then
+		return t("queue.br_PRE_REVIEW_LIMIT")
+	elseif reason == "EVIDENCE_LIMIT" then
+		return t("queue.br_EVIDENCE_LIMIT")
+	elseif reason == "NO_PROGRESS" then
+		return t("queue.br_NO_PROGRESS")
+	elseif reason == "SAFETY_RISK" then
+		return t("queue.br_SAFETY_RISK")
+	elseif reason == "USER_DECISION" then
+		return t("queue.br_USER_DECISION")
+	elseif reason == "MERGE_CONFLICT" then
+		return t("queue.br_MERGE_CONFLICT")
+	elseif reason == "VERIFY_FAILED" then
+		return t("queue.br_VERIFY_FAILED")
+	elseif reason == "INFRASTRUCTURE_FAILURE" then
+		return t("queue.br_INFRASTRUCTURE_FAILURE")
+	elseif reason == "PERMISSION_REQUIRED" then
+		return t("queue.br_PERMISSION_REQUIRED")
+	end
+	return if type(reason) == "string" and reason ~= "" then reason else "-"
+end
+
+local function is_safety_blocked_req(req: MergeRequestItem): boolean
+	local br = req.blocked_reason or ""
+	return br == "SAFETY_RISK" or br == "USER_DECISION"
 end
 
 local function todo_status_tone(st: string): string
@@ -1257,7 +1308,7 @@ refresh_dir = function(cwd: string, on_done: ((snap: QueueSnapshot?, err: string
 		table.insert(st.waiters, on_done)
 	end
 
-	run_cli(cwd, { "status", "--limit", "60" }, function(ok, data, err)
+	run_cli(cwd, { "status", "--limit", "60", "--include-stats" }, function(ok, data, err)
 		st.in_flight = false
 		local snap: QueueSnapshot? = nil
 		if ok and type(data) == "table" then
@@ -1936,6 +1987,12 @@ local function meta_to_draft(meta: QueueMeta, snap: QueueSnapshot?): AutoDraft
 		todo_cooldown_sec = math.max(0, cd),
 		member_agent = if meta.member_agent == "agy" then "agy" else "omp",
 		member_fast = if meta.member_fast == "on" or meta.member_fast == "off" then meta.member_fast else "",
+		round_policy = if meta.round_policy == "categorized" then "categorized" else "legacy",
+		pre_review_enabled = meta.pre_review_enabled == true,
+		pre_review_required = meta.pre_review_required == true,
+		watchdog_enabled = meta.watchdog_enabled ~= false,
+		resource_build_slots = if type(meta.resource_build_slots) == "number" then math.clamp(math.floor(meta.resource_build_slots), 0, 16) else 2,
+		resource_regression_exclusive = meta.resource_regression_exclusive ~= false,
 		base_version = cver,
 	}
 end
@@ -2077,6 +2134,64 @@ local function compute_draft_patch(meta: QueueMeta, draft: AutoDraft, snap: Queu
 			name = t("queue.member_fast"),
 			from = if cur_fast ~= "" then cur_fast else "-",
 			to = draft.member_fast,
+		}))
+	end
+	local cur_rp = if meta.round_policy == "categorized" then "categorized" else "legacy"
+	if draft.round_policy ~= cur_rp then
+		patch.round_policy = draft.round_policy
+		table.insert(lines, t("queue.auto_diff_field", {
+			name = t("queue.auto_gate_round_policy"),
+			from = cur_rp,
+			to = draft.round_policy,
+		}))
+	end
+	if draft.pre_review_enabled ~= (meta.pre_review_enabled == true) then
+		patch.pre_review_enabled = draft.pre_review_enabled
+		local from_pre = if meta.pre_review_enabled == true then "true" else "false"
+		local to_pre = if draft.pre_review_enabled then "true" else "false"
+		table.insert(lines, t("queue.auto_diff_field", {
+			name = t("queue.auto_gate_pre_review"),
+			from = from_pre,
+			to = to_pre,
+		}))
+	end
+	if draft.pre_review_required ~= (meta.pre_review_required == true) then
+		patch.pre_review_required = draft.pre_review_required
+		local from_req = if meta.pre_review_required == true then "true" else "false"
+		local to_req = if draft.pre_review_required then "true" else "false"
+		table.insert(lines, t("queue.auto_diff_field", {
+			name = t("queue.auto_gate_pre_required"),
+			from = from_req,
+			to = to_req,
+		}))
+	end
+	if draft.watchdog_enabled ~= (meta.watchdog_enabled ~= false) then
+		patch.watchdog_enabled = draft.watchdog_enabled
+		local from_wd = if meta.watchdog_enabled ~= false then "true" else "false"
+		local to_wd = if draft.watchdog_enabled then "true" else "false"
+		table.insert(lines, t("queue.auto_diff_field", {
+			name = t("queue.auto_disp_watchdog"),
+			from = from_wd,
+			to = to_wd,
+		}))
+	end
+	local cur_slots = if type(meta.resource_build_slots) == "number" then math.floor(meta.resource_build_slots) else 2
+	if draft.resource_build_slots ~= cur_slots then
+		patch.resource_build_slots = draft.resource_build_slots
+		table.insert(lines, t("queue.auto_diff_field", {
+			name = t("queue.auto_disp_build_slots"),
+			from = tostring(cur_slots),
+			to = tostring(draft.resource_build_slots),
+		}))
+	end
+	if draft.resource_regression_exclusive ~= (meta.resource_regression_exclusive ~= false) then
+		patch.resource_regression_exclusive = draft.resource_regression_exclusive
+		local from_rx = if meta.resource_regression_exclusive ~= false then "true" else "false"
+		local to_rx = if draft.resource_regression_exclusive then "true" else "false"
+		table.insert(lines, t("queue.auto_diff_field", {
+			name = t("queue.auto_disp_reg_excl"),
+			from = from_rx,
+			to = to_rx,
 		}))
 	end
 	return patch, lines
@@ -3133,6 +3248,45 @@ local function handle_prompt_result(ev: HostMessage, cx: EffectCx, data: { [stri
 				cli_args = { "config", "--verify-cmd=" .. verify_cmd }
 				ok_toast = t("queue.toast_config_updated")
 			end
+		elseif op == "recover_extend" then
+			if data.id == nil then
+				pcall(function() ev:reply({ ok = false, error = "missing id" }) end)
+				return
+			end
+			local extra = tonumber(data.extra_rounds) or 1
+			target_cwd = resolve_main_worktree_cwd_from_snap(snap) or cwd
+			cli_args = {
+				"recover",
+				"--id", tostring(data.id),
+				"--action=extend_rework",
+				"--extra-rounds=" .. tostring(math.clamp(math.floor(extra), 1, 5)),
+				"--expected-head=" .. tostring(data.head or ""),
+			}
+			local note = tostring(data.note or "")
+			if note ~= "" then
+				table.insert(cli_args, "--note=" .. note)
+			end
+			ok_toast = t("queue.toast_extended", { id = tostring(data.id), rounds = tostring(math.clamp(math.floor(extra), 1, 5)) })
+		elseif op == "recover_safety_return" then
+			if data.id == nil then
+				pcall(function() ev:reply({ ok = false, error = "missing id" }) end)
+				return
+			end
+			local note = tostring(data.note or "")
+			if note == "" then
+				pcall(function() ev:reply({ ok = false, error = t("window.toast_empty_input") }) end)
+				return
+			end
+			target_cwd = resolve_main_worktree_cwd_from_snap(snap) or cwd
+			cli_args = {
+				"recover",
+				"--id", tostring(data.id),
+				"--action=safety_return",
+				"--confirm-safety-return",
+				"--expected-head=" .. tostring(data.head or ""),
+				"--note=" .. note,
+			}
+			ok_toast = t("queue.toast_safety_returned", { id = tostring(data.id) })
 		else
 			pcall(function()
 				ev:reply({ ok = false, error = "unknown op: " .. op })
@@ -4103,6 +4257,12 @@ local function build_peer_detail(state: QueueBlockState, snap: QueueSnapshot): N
 			if sel_peer.dirty then ui.span(t("queue.peer_dirty"), "warning") else ui.span(t("queue.peer_clean"), "success"),
 		},
 		{ t("queue.kv_role"), if sel_peer.role == "main" then t("queue.peer_role_main") else t("queue.peer_role_dev") },
+		{
+			t("queue.kv_todo_updated"),
+			if type(sel_peer.state_changed_at) == "number" and sel_peer.state_changed_at > 0
+				then t("queue.duty_state_duration", { secs = tostring(math.max(0, math.floor(os.time() - sel_peer.state_changed_at / 1000))) })
+				else format_ago(sel_peer.updated_at),
+		},
 		{ t("queue.kv_source"), ui.span(sel_peer.worktree_path, "mono") },
 	}
 
@@ -4184,7 +4344,31 @@ local function build_detail(state: QueueBlockState, snap: QueueSnapshot): Node?
 			actions = { click = "reject_req" },
 		}))
 	end
-	if req.status == "REJECTED" or req.status == "REVIEWING" then
+	if req.status == "BLOCKED_HUMAN" and is_safety_blocked_req(req) then
+		table.insert(action_btns, ui.button(t("queue.btn_safety_return"), {
+			keys = { "y" },
+			size = "sm",
+			variant = "danger",
+			busy = state.busy_op,
+			actions = { click = "safety_return" },
+		}))
+	elseif req.status == "BLOCKED_HUMAN" then
+		table.insert(action_btns, ui.button(t("queue.btn_extend_rework"), {
+			keys = { "w" },
+			size = "sm",
+			variant = "primary",
+			busy = state.busy_op,
+			actions = { click = "extend_rework" },
+		}))
+		table.insert(action_btns, ui.button(t("queue.btn_supplement_evidence"), {
+			keys = { "e" },
+			size = "sm",
+			busy = state.busy_op,
+			actions = { click = "supplement_evidence" },
+		}))
+	end
+	if req.status == "REJECTED" or req.status == "REVIEWING" or req.status == "CHANGES_REQUESTED"
+		or (req.status == "BLOCKED_HUMAN" and not is_safety_blocked_req(req) and req.blocked_reason ~= "ROUND_LIMIT" and req.round < req.max_rounds) then
 		table.insert(action_btns, ui.button(t("queue.btn_requeue"), {
 			keys = { "u" },
 			size = "sm",
@@ -4241,10 +4425,73 @@ local function build_detail(state: QueueBlockState, snap: QueueSnapshot): Node?
 	if type(req.merged_sha) == "string" and req.merged_sha ~= "" then
 		table.insert(kv_items, { t("queue.kv_merged_sha"), ui.span(req.merged_sha, "mono success") })
 	end
+	if type(req.blocked_reason) == "string" and req.blocked_reason ~= "" then
+		table.insert(kv_items, { t("queue.kv_blocked_reason"), ui.span(blocked_reason_label(req.blocked_reason), if is_safety_blocked_req(req) then "strong error" else "warning") })
+	end
+	if type(req.rework_category) == "string" and req.rework_category ~= "" then
+		table.insert(kv_items, { t("queue.kv_rework_category"), ui.span(req.rework_category, "accent") })
+	end
 
 	local sections: { Node } = {
 		ui.kv(kv_items),
 	}
+
+	local bsnap = req.budget_snapshot
+	local chist = req.chain_history
+	if type(bsnap) == "table" or (type(chist) == "table" and #chist > 0) then
+		local chain_kv: { { Spans } } = {}
+		if type(chist) == "table" and #chist > 0 then
+			local parts: { string } = {}
+			for _, h in chist do
+				table.insert(parts, "#" .. tostring(h.id) .. "(" .. tostring(h.status or "") .. ")")
+			end
+			table.insert(chain_kv, { t("queue.chain_history_label"), ui.span(table.concat(parts, " -> "), "mono") })
+		end
+		if type(bsnap) == "table" then
+			local pol_txt = if bsnap.round_policy == "categorized" then t("queue.auto_gate_policy_categorized") else t("queue.auto_gate_policy_legacy")
+			table.insert(chain_kv, { t("queue.chain_budget_policy"), ui.span(pol_txt, "info") })
+			table.insert(chain_kv, { t("queue.chain_budget_dev"), tostring(bsnap.dev_reviews_used or 0) .. " / " .. tostring(bsnap.max_dev_reviews or 5) })
+			table.insert(chain_kv, { t("queue.chain_budget_missed"), tostring(bsnap.review_missed_used or 0) .. " / " .. tostring(bsnap.max_review_missed or 2) })
+			table.insert(chain_kv, { t("queue.chain_budget_base"), tostring(bsnap.base_changed_used or 0) .. " / " .. tostring(bsnap.max_base_changed or 2) })
+			table.insert(chain_kv, { t("queue.chain_budget_evidence"), tostring(bsnap.evidence_supplements_used or 0) .. " / " .. tostring(bsnap.max_evidence_supplements or 2) })
+			table.insert(chain_kv, { t("queue.chain_budget_pre"), tostring(bsnap.pre_reviews_used or 0) .. " / " .. tostring(bsnap.max_pre_reviews or 3) })
+			table.insert(chain_kv, { t("queue.chain_budget_total"), tostring(bsnap.total_formal_rounds or 0) .. " / " .. tostring(bsnap.max_total_rounds or 8) })
+		end
+		table.insert(sections, ui.card(t("queue.chain_card_title"), { ui.kv(chain_kv) }, { icon = "branch", tone = "info" }))
+	end
+
+	local open_f = req.open_findings
+	local resolved_f = req.resolved_findings
+	if (type(open_f) == "table" and #open_f > 0) or (type(resolved_f) == "table" and #resolved_f > 0) then
+		local f_nodes: { Node } = {}
+		if type(open_f) == "table" and #open_f > 0 then
+			table.insert(f_nodes, ui.node("text", { spans = { ui.span(t("queue.findings_open_head", { count = tostring(#open_f) }), "strong error") } }))
+			local oitems: { Item } = {}
+			for _, f in open_f do
+				table.insert(oitems, {
+					icon = "warn",
+					label = tostring(f.id or "?") .. " · " .. tostring(f.category or ""),
+					detail = tostring(f.description or ""),
+					tone = "error",
+				})
+			end
+			table.insert(f_nodes, ui.list(oitems))
+		end
+		if type(resolved_f) == "table" and #resolved_f > 0 then
+			table.insert(f_nodes, ui.node("text", { spans = { ui.span(t("queue.findings_resolved_head", { count = tostring(#resolved_f) }), "strong success") } }))
+			local ritems: { Item } = {}
+			for _, f in resolved_f do
+				table.insert(ritems, {
+					icon = "check",
+					label = tostring(f.id or "?") .. " · " .. tostring(f.category or ""),
+					detail = tostring(f.description or ""),
+					tone = "success",
+				})
+			end
+			table.insert(f_nodes, ui.list(ritems))
+		end
+		table.insert(sections, ui.card(t("queue.findings_card_title"), f_nodes, { icon = "list-checks", tone = if type(open_f) == "table" and #open_f > 0 then "warning" else "success" }))
+	end
 
 	local function format_score_pct(raw: number?): (string, number)
 		if type(raw) ~= "number" then
@@ -4898,6 +5145,20 @@ local function build_automation(state: QueueBlockState, snap: QueueSnapshot, met
 		}))
 		table.insert(gate_nodes, note(t("queue.auto_gate_strategy_hint"), "muted"))
 
+		table.insert(gate_nodes, row("gate-rpol", {
+			note(t("queue.auto_gate_round_policy"), "strong"),
+			repo_btn(t("queue.auto_gate_policy_legacy"), "draft_round_policy=legacy", draft.round_policy ~= "categorized"),
+			repo_btn(t("queue.auto_gate_policy_categorized"), "draft_round_policy=categorized", draft.round_policy == "categorized"),
+		}))
+		table.insert(gate_nodes, row("gate-prerev", {
+			note(t("queue.auto_gate_pre_review"), "strong"),
+			repo_btn(t("queue.todo_auto_enabled"), "draft_pre_review=on", draft.pre_review_enabled),
+			repo_btn(t("queue.todo_auto_disabled"), "draft_pre_review=off", not draft.pre_review_enabled),
+			note(t("queue.auto_gate_pre_required"), "strong"),
+			repo_btn(t("queue.todo_auto_enabled"), "draft_pre_required=on", draft.pre_review_required),
+			repo_btn(t("queue.todo_auto_disabled"), "draft_pre_required=off", not draft.pre_review_required),
+		}))
+
 		table.insert(body_nodes, ui.card(t("queue.auto_gate_title"), gate_nodes, { icon = "branch" }))
 
 	elseif cur_section == "dispatch" then
@@ -4934,6 +5195,20 @@ local function build_automation(state: QueueBlockState, snap: QueueSnapshot, met
 				repo_btn(t("queue.fast_off"), "draft_member_fast=off", draft.member_fast == "off"),
 			}),
 			note(t("queue.fast_hint")),
+			row("dispatch-wd", {
+				note(t("queue.auto_disp_watchdog"), "strong"),
+				repo_btn(t("queue.todo_auto_enabled"), "draft_watchdog=on", draft.watchdog_enabled),
+				repo_btn(t("queue.todo_auto_disabled"), "draft_watchdog=off", not draft.watchdog_enabled),
+			}),
+			row("dispatch-res", {
+				note(t("queue.auto_disp_build_slots"), "strong"),
+				repo_btn("1", "draft_build_slots=1", draft.resource_build_slots == 1),
+				repo_btn("2", "draft_build_slots=2", draft.resource_build_slots == 2),
+				repo_btn("4", "draft_build_slots=4", draft.resource_build_slots == 4),
+				note(t("queue.auto_disp_reg_excl"), "strong"),
+				repo_btn(t("queue.todo_auto_enabled"), "draft_reg_excl=on", draft.resource_regression_exclusive),
+				repo_btn(t("queue.todo_auto_disabled"), "draft_reg_excl=off", not draft.resource_regression_exclusive),
+			}),
 		}))
 		table.insert(body_nodes, ui.section(t("queue.automation_session"), {
 			row("dispatch-budget", budget_nodes),
@@ -4976,6 +5251,46 @@ local function build_automation(state: QueueBlockState, snap: QueueSnapshot, met
 		}, { icon = "sliders" }))
 
 	elseif cur_section == "audit" then
+		local stats = snap.stats
+		if type(stats) == "table" and type(stats.overall) == "table" then
+			local ov = stats.overall
+			local rq = if type(stats.review_quality) == "table" then stats.review_quality else {}
+			local rr = if type(stats.rework_reasons) == "table" then stats.rework_reasons else {}
+			local function fmt_pct(v: any): string
+				if type(v) == "number" then
+					return string.format("%.1f%%", v * 100)
+				end
+				return "-"
+			end
+			local function fmt_num(v: any): string
+				if type(v) == "number" then
+					return string.format("%.2f", v)
+				end
+				return "0"
+			end
+			table.insert(body_nodes, ui.card(t("queue.stats_card_title"), {
+				note(t("queue.stats_overall_fmt", {
+					merged = tostring(ov.completed_tasks or 0),
+					prerev = tostring(rq.pre_review_runs or 0),
+					avg_rev = fmt_num(ov.avg_formal_review_rounds),
+					avg_rw = fmt_num(ov.avg_dev_rework_rounds),
+				}), "strong"),
+				note(t("queue.stats_rates_fmt", {
+					first_pass = fmt_pct(ov.first_pass_approval_rate),
+					human_rate = fmt_pct(ov.human_intervention_rate),
+					gate_fail = fmt_pct(ov.main_gate_failure_rate),
+				}), "info"),
+				note(t("queue.stats_reasons_fmt", {
+					unres = tostring(rr.UNRESOLVED or 0),
+					reg = tostring(rr.REGRESSION or 0),
+					missed = tostring(rr.REVIEW_MISSED or 0),
+					base = tostring(rr.BASE_CHANGED or 0),
+					ev = tostring(rr.EVIDENCE_MISSING or 0),
+					sec = tostring(rr.SAFETY_BLOCK or 0),
+					unk = tostring(rr.UNKNOWN or 0),
+				}), "muted"),
+			}, { icon = "list-checks", tone = "info" }))
+		end
 		local audit_nodes: { Node } = {}
 		if #config_events == 0 then
 			table.insert(audit_nodes, note(t("queue.auto_audit_empty"), "muted"))
@@ -5189,6 +5504,9 @@ local function build_dock(state: QueueBlockState): Node
 		else
 			hint("a/x", t("queue.hint_approve"), 5)
 			hint("u", t("queue.hint_requeue"), 3)
+			hint("w", t("queue.hint_extend"), 3)
+			hint("y", t("queue.hint_safety_return"), 2)
+			hint("e", t("queue.hint_supplement"), 2)
 			hint("p", t("queue.hint_pause"), 2)
 		end
 	end
@@ -5295,6 +5613,184 @@ local function ensure_main_worktree_before_prompt(state: QueueBlockState, cx: Bl
 		cx:toast("error", t("queue.toast_no_main_worktree"))
 		return false
 	end
+	return true
+end
+
+local function build_duty_panel(state: QueueBlockState, snap: QueueSnapshot): Node?
+	local ob = snap.observability
+	if type(ob) ~= "table" then
+		return nil
+	end
+	local res = if type(ob.resources) == "table" then ob.resources else {}
+	local active_leases = if type(res.active_leases) == "table" then res.active_leases else {}
+	local queued_leases = if type(res.queued_leases) == "table" then res.queued_leases else {}
+	local collabs = if type(ob.open_collabs) == "table" then ob.open_collabs elseif type(ob.collab_requests) == "table" then ob.collab_requests else {}
+	local duty_on = (ob.auto_duty_enabled == true)
+	local reg_txt = if res.regression_active == true then t("queue.todo_auto_enabled") else t("queue.todo_auto_disabled")
+	local why_txt = if type(ob.why_not_waking) == "string" and ob.why_not_waking ~= "" then ob.why_not_waking else "-"
+	local last_txt = if type(ob.last_wake_reason) == "string" and ob.last_wake_reason ~= "" then ob.last_wake_reason else "-"
+	local children: { Node } = {
+		ui.node("row", { key = "duty-head", gap = "sm", align = "center", wrap = true }, {
+			ui.badge(if duty_on then t("queue.duty_status_on") else t("queue.duty_status_off"), if duty_on then "success" else "muted"),
+			ui.node("text", {
+				spans = { ui.span(t("queue.duty_resources_fmt", {
+					used = tostring(res.build_occupied or 0),
+					slots = tostring(res.build_slots or 2),
+					reg = reg_txt,
+					queued = tostring(#queued_leases),
+					verify = tostring(res.verify_needed_count or 0),
+				}), "mono") },
+			}),
+		}),
+		ui.kv({
+			{ t("queue.duty_why_idle"), why_txt },
+			{ t("queue.duty_last_wake"), last_txt },
+		}),
+	}
+	local verify_leases: { any } = {}
+	for _, ls in active_leases do
+		if type(ls) == "table" and ls.status == "VERIFY_NEEDED" then
+			table.insert(verify_leases, ls)
+		end
+	end
+	if #verify_leases > 0 then
+		table.insert(children, ui.node("text", { spans = { ui.span(t("queue.duty_verify_needed_head", { count = tostring(#verify_leases) }), "strong warning") } }))
+		for _, ls in verify_leases do
+			local lid = tostring(ls.id or "")
+			table.insert(children, ui.node("row", { key = "vlease-" .. lid, gap = "sm", align = "center", wrap = true }, {
+				ui.node("text", { spans = { ui.span("#" .. lid .. " " .. tostring(ls.branch or "") .. " (" .. tostring(ls.resource_kind or "") .. ")", "mono warning") } }),
+				ui.button(t("queue.duty_btn_force_release"), { size = "sm", variant = "danger", busy = state.busy_op, actions = { click = "force_release_lease=" .. lid } }),
+			}))
+		end
+	end
+	if #collabs > 0 then
+		table.insert(children, ui.node("text", { spans = { ui.span(t("queue.duty_collab_head", { count = tostring(#collabs) }), "strong info") } }))
+		for i, c in collabs do
+			if i > 6 then
+				break
+			end
+			local cid = tostring(c.id or "")
+			local c_acts: { Node } = {}
+			if c.req_type == "recovery_proposal" and c.request_id ~= nil then
+				table.insert(c_acts, ui.button(t("queue.duty_btn_confirm_prop"), {
+					size = "sm", variant = "primary", busy = state.busy_op,
+					actions = { click = "confirm_recovery_prop=" .. cid .. ":" .. tostring(c.request_id) },
+				}))
+			end
+			table.insert(c_acts, ui.button(t("queue.duty_btn_close_collab"), {
+				size = "sm", variant = "quiet", busy = state.busy_op,
+				actions = { click = "close_collab=" .. cid },
+			}))
+			table.insert(children, ui.node("row", { key = "collab-" .. cid, justify = "between", align = "center", gap = "sm", wrap = true }, {
+				ui.node("text", { spans = { ui.span("#" .. cid .. " [" .. tostring(c.req_type or "") .. "] " .. tostring(c.branch or "") .. " · " .. tostring(c.title or ""), "info") }, wrap = "word" }),
+				ui.node("row", { gap = "xs" }, c_acts),
+			}))
+		end
+	else
+		table.insert(children, ui.node("text", { spans = { ui.span(t("queue.duty_collab_empty"), "muted") } }))
+	end
+	return ui.card(t("queue.duty_card_title"), children, { icon = "sliders", tone = if #verify_leases > 0 then "warning" else "info" })
+end
+
+local function trigger_requeue_req(state: QueueBlockState, cx: BlockCx): boolean
+	local req = find_selected_request(state)
+	if not req then
+		cx:toast("warning", t("queue.toast_requeue_no_sel"))
+		return true
+	end
+	if req.status == "MERGED" or req.status == "SUPERSEDED" then
+		cx:toast("warning", t("queue.toast_requeue_terminal"))
+		return true
+	end
+	if req.status == "MERGING" or req.status == "VERIFYING" then
+		cx:toast("warning", t("queue.toast_requeue_inflight"))
+		return true
+	end
+	if req.status == "BLOCKED_HUMAN" then
+		if is_safety_blocked_req(req) then
+			cx:toast("warning", t("queue.toast_requeue_safety"))
+			return true
+		end
+		if req.blocked_reason == "ROUND_LIMIT" or req.round >= req.max_rounds then
+			cx:toast("warning", t("queue.toast_requeue_exhausted"))
+			return true
+		end
+	end
+	local is_paused = if state.snap and state.snap.meta then state.snap.meta.paused else false
+	local toast_msg = if is_paused
+		then t("queue.toast_requeued_paused", { id = tostring(req.id) })
+		else t("queue.toast_requeued", { id = tostring(req.id) })
+	execute_block_op(
+		state,
+		{ "requeue", "--id", tostring(req.id), "--expected-head=" .. req.head_sha },
+		toast_msg,
+		false
+	)
+	return true
+end
+
+local function trigger_extend_rework(state: QueueBlockState, cx: BlockCx, win: any?): boolean
+	local req = find_selected_request(state)
+	if not req then
+		cx:toast("warning", t("queue.toast_extend_no_sel"))
+		return true
+	end
+	if req.status ~= "BLOCKED_HUMAN" then
+		cx:toast("warning", t("queue.toast_extend_not_blocked"))
+		return true
+	end
+	if is_safety_blocked_req(req) then
+		cx:toast("warning", t("queue.toast_extend_safety"))
+		return true
+	end
+	open_href(cx, build_prompt_op_href(state, "recover_extend", {
+		cwd = state.cwd,
+		id = tostring(req.id),
+		head = req.head_sha,
+		branch = req.source_branch,
+	}), win)
+	return true
+end
+
+local function trigger_safety_return(state: QueueBlockState, cx: BlockCx, win: any?): boolean
+	local req = find_selected_request(state)
+	if not req then
+		cx:toast("warning", t("queue.toast_extend_no_sel"))
+		return true
+	end
+	if req.status ~= "BLOCKED_HUMAN" then
+		cx:toast("warning", t("queue.toast_safety_return_not_blocked"))
+		return true
+	end
+	open_href(cx, build_prompt_op_href(state, "recover_safety_return", {
+		cwd = state.cwd,
+		id = tostring(req.id),
+		head = req.head_sha,
+		branch = req.source_branch,
+	}), win)
+	return true
+end
+
+local function trigger_supplement_evidence(state: QueueBlockState, cx: BlockCx): boolean
+	local req = find_selected_request(state)
+	if not req then
+		cx:toast("warning", t("queue.toast_extend_no_sel"))
+		return true
+	end
+	if req.status ~= "BLOCKED_HUMAN" then
+		cx:toast("warning", t("queue.toast_supplement_not_blocked"))
+		return true
+	end
+	if is_safety_blocked_req(req) then
+		cx:toast("warning", t("queue.toast_supplement_safety"))
+		return true
+	end
+	execute_block_op(
+		state,
+		{ "recover", "--id", tostring(req.id), "--action=supplement_evidence", "--expected-head=" .. req.head_sha },
+		t("queue.toast_supplemented", { id = tostring(req.id) }),
+		false
+	)
 	return true
 end
 
@@ -5948,6 +6444,12 @@ tern.block.define("queue", {
 				truncate = "end", title = state.bind_report,
 			}))
 		end
+		if state.tab == "peers" then
+			local duty_panel = build_duty_panel(state, snap)
+			if duty_panel then
+				table.insert(content, duty_panel)
+			end
+		end
 		table.insert(content, body)
 		return {
 			main = ui.node("col", { key = "root", role = "omq-root", grow = 1 }, content),
@@ -6273,6 +6775,51 @@ tern.block.define("queue", {
 				end
 				draft.member_fast = val
 				state.auto_pending_confirm = nil
+			elseif act == "draft_round_policy" and (val == "legacy" or val == "categorized") then
+				if not is_main then
+					cx:toast("error", t("queue.auto_readonly_short"))
+					return
+				end
+				draft.round_policy = val
+				state.auto_pending_confirm = nil
+			elseif act == "draft_pre_review" and (val == "on" or val == "off") then
+				if not is_main then
+					cx:toast("error", t("queue.auto_readonly_short"))
+					return
+				end
+				draft.pre_review_enabled = (val == "on")
+				state.auto_pending_confirm = nil
+			elseif act == "draft_pre_required" and (val == "on" or val == "off") then
+				if not is_main then
+					cx:toast("error", t("queue.auto_readonly_short"))
+					return
+				end
+				draft.pre_review_required = (val == "on")
+				state.auto_pending_confirm = nil
+			elseif act == "draft_watchdog" and (val == "on" or val == "off") then
+				if not is_main then
+					cx:toast("error", t("queue.auto_readonly_short"))
+					return
+				end
+				draft.watchdog_enabled = (val == "on")
+				state.auto_pending_confirm = nil
+			elseif act == "draft_build_slots" and type(val) == "string" then
+				if not is_main then
+					cx:toast("error", t("queue.auto_readonly_short"))
+					return
+				end
+				local sn = tonumber(val)
+				if sn and sn >= 0 and sn <= 16 then
+					draft.resource_build_slots = math.floor(sn)
+					state.auto_pending_confirm = nil
+				end
+			elseif act == "draft_reg_excl" and (val == "on" or val == "off") then
+				if not is_main then
+					cx:toast("error", t("queue.auto_readonly_short"))
+					return
+				end
+				draft.resource_regression_exclusive = (val == "on")
+				state.auto_pending_confirm = nil
 			elseif act == "member_budget" and val then
 				local peer = main_runtime(snap)
 				local count = tonumber(val)
@@ -6420,15 +6967,52 @@ tern.block.define("queue", {
 				}), { window = ev.window })
 			end
 		elseif act == "requeue_req" then
-			local req = find_selected_request(state)
-			if req and (req.status == "REJECTED" or req.status == "REVIEWING") then
-				execute_block_op(
-					state,
-					{ "requeue", "--id", tostring(req.id), "--expected-head=" .. req.head_sha },
-					t("queue.toast_requeued", { id = tostring(req.id) }),
-					false
-				)
+			trigger_requeue_req(state, cx)
+		elseif act == "extend_rework" then
+			trigger_extend_rework(state, cx, ev.window)
+		elseif act == "safety_return" then
+			trigger_safety_return(state, cx, ev.window)
+		elseif act == "supplement_evidence" then
+			trigger_supplement_evidence(state, cx)
+		elseif act == "close_collab" and type(val) == "string" then
+			execute_block_op(
+				state,
+				{ "collab", "close", "--id", val },
+				t("queue.toast_collab_closed", { id = val }),
+				false
+			)
+		elseif act == "confirm_recovery_prop" and type(val) == "string" then
+			local cid, rid = string.match(val, "^(%d+):(%d+)$")
+			if cid and rid then
+				local req = if state.snap then find_request_by_id(state.snap, tonumber(rid)) else nil
+				local extra = 1
+				local open_list = if state.snap and state.snap.observability
+					then (if type(state.snap.observability.open_collabs) == "table" then state.snap.observability.open_collabs elseif type(state.snap.observability.collab_requests) == "table" then state.snap.observability.collab_requests else nil)
+					else nil
+				if open_list then
+					for _, c in open_list do
+						if tostring(c.id) == cid and type(c.payload) == "table" and type(c.payload.extra_rounds) == "number" then
+							extra = math.clamp(math.floor(c.payload.extra_rounds), 1, 5)
+							break
+						end
+					end
+				end
+				local args: { string } = {
+					"recover", "--id", rid, "--action=extend_rework",
+					"--extra-rounds=" .. tostring(extra),
+				}
+				if req then
+					table.insert(args, "--expected-head=" .. req.head_sha)
+				end
+				execute_block_op(state, args, t("queue.toast_extended", { id = rid, rounds = tostring(extra) }), false)
 			end
+		elseif act == "force_release_lease" and type(val) == "string" then
+			execute_block_op(
+				state,
+				{ "resource", "force_release", "--id", val },
+				t("queue.toast_resource_released", { id = val }),
+				false
+			)
 		end
 	end,
 
@@ -6556,16 +7140,22 @@ tern.block.define("queue", {
 			return false
 		elseif k == "u" then
 			if state.tab == "active" or state.tab == "all" then
-				local req = find_selected_request(state)
-				if req and (req.status == "REJECTED" or req.status == "REVIEWING") then
-					execute_block_op(
-						state,
-						{ "requeue", "--id", tostring(req.id), "--expected-head=" .. req.head_sha },
-						t("queue.toast_requeued", { id = tostring(req.id) }),
-						false
-					)
-					return true
-				end
+				return trigger_requeue_req(state, cx)
+			end
+			return false
+		elseif k == "w" then
+			if state.tab == "active" or state.tab == "all" then
+				return trigger_extend_rework(state, cx, nil)
+			end
+			return false
+		elseif k == "y" then
+			if state.tab == "active" or state.tab == "all" then
+				return trigger_safety_return(state, cx, nil)
+			end
+			return false
+		elseif k == "e" then
+			if state.tab == "active" or state.tab == "all" then
+				return trigger_supplement_evidence(state, cx)
 			end
 			return false
 		elseif k == "enter" then

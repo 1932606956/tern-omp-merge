@@ -3,27 +3,40 @@ import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { launchMember } from "./members";
+import { getPreReviewStatus } from "./pre-review";
 import {
+	COLLAB_REQ_TYPES,
+	REWORK_CATEGORIES,
+	V3_PORTABLE_KEYS,
+	allowedRecoveryActions,
 	applyConfigImport,
 	bindingFor,
+	buildBudgetSnapshot,
 	claimNextRequest,
 	clearMainWakeBackoff,
 	DEFAULT_TODO_COOLDOWN_SEC,
 	DEFAULT_TODO_FILE,
+	deferTodoDispatch,
 	executeLocalMerge,
 	finalizeVerification,
 	getConfigInspection,
 	getMeta,
 	getQueueSummary,
+	getResourceStatus,
 	initQueue,
 	issueReworkOrder,
+	listCollabRequests,
+	manageCollabRequest,
+	manageResourceLease,
 	memberBudget,
 	openDb,
 	planAndUpdateConfig,
 	planConfigImport,
+	requestResourceLease,
 	resolveRepoPaths,
 	runGit,
 	setPausedState,
+	submitCollabRequest,
 	submitMergeRequest,
 	todoAdd,
 	todoAssign,
@@ -31,11 +44,15 @@ import {
 	todoSync,
 	todoUnbind,
 	worktreeKey,
+	type CollabReqType,
 	type ConfigImportMode,
 	type QueueConfigPatch,
 	type RepoPaths,
+	type ReviewFinding,
+	type ReworkCategory,
 } from "./store";
 import { acpSession } from "./team";
+import { safeJsonParse } from "./v3-engine";
 
 export type AgyChannel = "cli" | "mcp";
 
@@ -51,6 +68,19 @@ export interface AgyVerdictInput {
 	request_id: number;
 	verdict: "approved" | "changes_requested" | "blocked_human";
 	feedback: string;
+	findings?: ReviewFinding[];
+	rework_category?: ReworkCategory;
+}
+
+export interface AgyPreReviewInput {
+	cwd: string;
+	session_id: string;
+	pid: number;
+	summary?: string;
+	test_notes?: string;
+	contract?: string;
+	write_scope?: string[];
+	timeout_ms?: number;
 }
 
 type AgyPane = { pane: number; pid: number; cwd: string; state: string; alive: boolean; omp_session_file?: string };
@@ -61,6 +91,7 @@ export interface AgyCoreDeps {
 	verifyAgySession?: (pid: number) => AgySessionIdentity | null;
 	listAgents?: () => AgyPane[];
 	runVerdict?: (input: AgyVerdictInput) => unknown;
+	runPreReview?: (input: AgyPreReviewInput) => unknown;
 }
 
 export interface AgyPermissionsInfo {
@@ -89,6 +120,7 @@ const FORBIDDEN_HUMAN_OPS = new Set([
 	"approve",
 	"reject",
 	"requeue",
+	"recover",
 	"judge",
 	"resume",
 	"join",
@@ -125,6 +157,7 @@ const CONFIG_UPDATE_ALLOWED_FIELDS = new Set([
 	"import_payload",
 	"import_mode",
 	"accept_verify_cmd",
+	...V3_PORTABLE_KEYS,
 ]);
 
 const CONFIG_PATCH_KEYS: Array<keyof QueueConfigPatch> = [
@@ -151,6 +184,7 @@ const CONFIG_PATCH_KEYS: Array<keyof QueueConfigPatch> = [
 	"todo_file",
 	"stale_lock_ttl_sec",
 	"reset_defaults",
+	...(V3_PORTABLE_KEYS as Array<keyof QueueConfigPatch>),
 ];
 
 function teamActionFallbackCommand(): string {
@@ -201,7 +235,7 @@ function currentAgyPane(pane: number, deps: AgyCoreDeps) {
 	}
 	return {
 		cwd: agent.cwd,
-		session: { pane, sid: identity.sid, pid: identity.pid, state: agent.state === "idle" ? "idle" as const : "working" as const },
+		session: { pane, sid: identity.sid, pid: identity.pid, state: agent.state === "idle" ? "idle" as const : agent.state === "waiting_input" ? "waiting_input" as const : "working" as const },
 	};
 }
 
@@ -560,6 +594,32 @@ function validateConfigUpdateArgs(raw: Record<string, unknown>): void {
 	}
 }
 
+function defaultRunPreReview(input: AgyPreReviewInput): unknown {
+	const out = spawnSync(
+		process.execPath,
+		["--no-env-file", "--no-install", path.join(import.meta.dir, "team-pre-review.ts")],
+		{
+			windowsHide: true,
+			encoding: "utf8",
+			cwd: import.meta.dir,
+			timeout: input.timeout_ms ?? 105_000,
+			input: JSON.stringify(input),
+		},
+	);
+	if (!out.stdout) {
+		return { ok: false, status: "UNAVAILABLE", error: "预审进程未返回结果，请检查模型或超时设置。" };
+	}
+	try {
+		return JSON.parse(out.stdout);
+	} catch {
+		return { ok: false, status: "UNAVAILABLE", error: "预审输出格式异常，未伪造通过。" };
+	}
+}
+
+function tableExistsReadOnly(db: Database, name: string): boolean {
+	return Boolean(db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name));
+}
+
 function readWork(paths: RepoPaths, branch: string, initialized: boolean, permissions: AgyPermissionsInfo) {
 	if (!initialized) {
 		return {
@@ -568,27 +628,106 @@ function readWork(paths: RepoPaths, branch: string, initialized: boolean, permis
 			branch,
 			task: null,
 			request: null,
+			chain_budget: null,
+			open_findings: [],
+			latest_pre_review: null,
+			collab_requests: [],
+			resource_leases: [],
 			permissions,
 		};
 	}
 	const db = new Database(paths.dbPath, { readonly: true });
 	try {
+		const meta = getMeta(db);
 		const task = db
 			.query(
 				"SELECT id,title,body,status,assigned_worktree FROM todo_tasks WHERE assigned_branch=? AND status IN ('ASSIGNED','IN_PROGRESS','IN_REVIEW','BLOCKED')",
 			)
-			.get(branch);
+			.get(branch) as { id: number; title: string; body: string; status: string; assigned_worktree: string } | null;
 		const request = db
 			.query(
-				"SELECT id,head_sha,source_worktree,review_feedback,verify_log FROM merge_requests WHERE source_branch=? AND status='CHANGES_REQUESTED'",
+				"SELECT * FROM merge_requests WHERE source_branch=? AND status IN ('CHANGES_REQUESTED','BLOCKED_HUMAN','QUEUED','REVIEWING','APPROVED','VERIFYING') ORDER BY id DESC LIMIT 1",
 			)
-			.get(branch);
+			.get(branch) as any;
+		let chainBudget: unknown = null;
+		let openFindings: unknown[] = [];
+		if (tableExistsReadOnly(db, "task_chains")) {
+			const chainId = request?.chain_id || (task ? `todo:${task.id}` : "");
+			const chain = chainId
+				? (db.query("SELECT * FROM task_chains WHERE chain_id = ?").get(chainId) as any)
+				: null;
+			if (chain) {
+				chainBudget = buildBudgetSnapshot(
+					chain,
+					meta,
+					Number(request?.round ?? 1),
+					Number(request?.max_rounds ?? meta.max_rounds),
+				);
+				openFindings = safeJsonParse<unknown[]>(chain.open_findings_json, []);
+			}
+		}
+		let latestPreReview: unknown = null;
+		if (tableExistsReadOnly(db, "pre_reviews")) {
+			const pr = db
+				.query("SELECT * FROM pre_reviews WHERE source_branch=? ORDER BY id DESC LIMIT 1")
+				.get(branch) as any;
+			if (pr) {
+				latestPreReview = {
+					...pr,
+					write_scope: safeJsonParse<string[]>(pr.write_scope_json, []),
+					findings: safeJsonParse<unknown[]>(pr.findings_json, []),
+				};
+			}
+		}
+		let collabRequests: unknown[] = [];
+		if (tableExistsReadOnly(db, "collab_requests")) {
+			collabRequests = (
+				db
+					.query("SELECT * FROM collab_requests WHERE branch=? AND status IN ('OPEN','REPLIED') ORDER BY id DESC LIMIT 20")
+					.all(branch) as any[]
+			).map(({ payload_json, requires_human, ...r }) => ({
+				...r,
+				payload: safeJsonParse(payload_json, {}),
+				requires_human: Boolean(requires_human),
+			}));
+		}
+		let resourceLeases: unknown[] = [];
+		if (tableExistsReadOnly(db, "resource_leases")) {
+			resourceLeases = db
+				.query("SELECT * FROM resource_leases WHERE branch=? AND status IN ('QUEUED','GRANTED','VERIFY_NEEDED') ORDER BY id DESC LIMIT 10")
+				.all(branch) as any[];
+		}
+		const activeRework =
+			request && request.status === "CHANGES_REQUESTED"
+				? {
+						id: request.id,
+						head_sha: request.head_sha,
+						source_worktree: request.source_worktree,
+						review_feedback: request.review_feedback,
+						verify_log: request.verify_log,
+					}
+				: null;
 		return {
 			ok: true,
 			initialized: true,
 			branch,
 			task: task ?? null,
-			request: request ?? null,
+			request: activeRework,
+			active_request: request
+				? {
+						id: request.id,
+						status: request.status,
+						head_sha: request.head_sha,
+						blocked_reason: request.blocked_reason ?? "",
+						rework_category: request.rework_category ?? "",
+						review_feedback: request.review_feedback ?? "",
+					}
+				: null,
+			chain_budget: chainBudget,
+			open_findings: openFindings,
+			latest_pre_review: latestPreReview,
+			collab_requests: collabRequests,
+			resource_leases: resourceLeases,
 			permissions,
 		};
 	} finally {
@@ -621,7 +760,12 @@ export function executeAgyAction(req: AgyActionRequest, deps: AgyCoreDeps = {}):
 	// =========================================================================
 	if (op === "status") {
 		const access = evaluateAgyAccess(targetCwd, channel, deps, false);
-		const summary = getQueueSummary(access.paths.toplevel, true);
+		const requestId =
+			args.request_id !== undefined && args.request_id !== null && args.request_id !== 0
+				? parsePositiveInt(args.request_id, "合入单号")
+				: undefined;
+		const includeStats = Boolean(args.include_stats);
+		const summary = getQueueSummary(access.paths.toplevel, true, { requestId, includeStats });
 		return {
 			ok: true,
 			...summary,
@@ -710,6 +854,25 @@ export function executeAgyAction(req: AgyActionRequest, deps: AgyCoreDeps = {}):
 		return readWork(access.paths, access.branch, access.initialized, access.permissions);
 	}
 
+	if (op === "pre-review" && (args.action === undefined || args.action === "" || args.action === "status")) {
+		const access = evaluateAgyAccess(targetCwd, channel, deps, false);
+		const sha = typeof args.candidate_sha === "string" && args.candidate_sha.trim() ? args.candidate_sha.trim() : undefined;
+		const res = getPreReviewStatus(access.paths.toplevel, sha);
+		return { ...res, permissions: access.permissions };
+	}
+
+	if (op === "collab" && (args.action === undefined || args.action === "" || args.action === "list")) {
+		const access = evaluateAgyAccess(targetCwd, channel, deps, false);
+		const res = listCollabRequests(access.paths.toplevel);
+		return { ...res, permissions: access.permissions };
+	}
+
+	if (op === "resource" && (args.action === undefined || args.action === "" || args.action === "status")) {
+		const access = evaluateAgyAccess(targetCwd, channel, deps, false);
+		const res = getResourceStatus(access.paths.toplevel);
+		return { ...res, permissions: access.permissions };
+	}
+
 	if (op === "init") {
 		for (const key of Object.keys(args)) {
 			if (!["verify_cmd", "target_branch", "bind_current"].includes(key)) throw new Error(`init 包含未知参数: ${key}。`);
@@ -776,8 +939,75 @@ export function executeAgyAction(req: AgyActionRequest, deps: AgyCoreDeps = {}):
 			const testNotes = typeof args.test_notes === "string" ? args.test_notes : "";
 			return submitMergeRequest(cwd, summary, testNotes);
 		}
+		if (op === "pre-review") {
+			if (args.action !== "run") {
+				throw new Error("pre-review 仅支持 action=status 或 action=run。");
+			}
+			const writeScope = parseStringArray(args.write_scope, "write_scope");
+			const runner = deps.runPreReview ?? defaultRunPreReview;
+			let timeoutMs = 105_000;
+			const db = new Database(access.paths.dbPath, { readonly: true });
+			try {
+				const meta = getMeta(db);
+				timeoutMs = (meta.pre_review_timeout_sec + 15) * 1000;
+			} finally {
+				db.close();
+			}
+			return runner({
+				cwd,
+				session_id: sid,
+				pid,
+				summary: typeof args.summary === "string" ? args.summary : undefined,
+				test_notes: typeof args.test_notes === "string" ? args.test_notes : undefined,
+				contract: typeof args.contract === "string" ? args.contract : undefined,
+				write_scope: writeScope,
+				timeout_ms: timeoutMs,
+			});
+		}
+		if (op === "collab") {
+			if (args.action !== "submit") {
+				throw new Error(`开发分支 collab 仅支持 list 或 submit，禁止执行 "${String(args.action)}"。`);
+			}
+			const reqType = String(args.req_type ?? "").trim() as CollabReqType;
+			if (!(COLLAB_REQ_TYPES as readonly string[]).includes(reqType) || reqType === "recovery_proposal") {
+				throw new Error(`开发分支不支持的协作请求类型: ${reqType}`);
+			}
+			const payload =
+				args.payload && typeof args.payload === "object" && !Array.isArray(args.payload)
+					? (args.payload as Record<string, unknown>)
+					: undefined;
+			return submitCollabRequest(cwd, {
+				reqType,
+				title: typeof args.title === "string" ? args.title : undefined,
+				message: typeof args.message === "string" ? args.message : undefined,
+				payload,
+				sessionId: sid,
+				agentPid: pid,
+				requiresHuman: reqType === "human_intervention",
+			});
+		}
+		if (op === "resource") {
+			const action = String(args.action ?? "");
+			if (action === "request") {
+				const kind = args.kind === "regression" ? "regression" : args.kind === "build" || args.kind === undefined ? "build" : null;
+				if (!kind) throw new Error("resource request 的 kind 仅支持 build 或 regression。");
+				return requestResourceLease(cwd, kind, typeof args.note === "string" ? args.note : "", pid, sid);
+			}
+			if (action === "release") {
+				const leaseId =
+					args.lease_id !== undefined && args.lease_id !== null && args.lease_id !== 0
+						? parsePositiveInt(args.lease_id, "资源租约编号")
+						: 0;
+				const kind = args.kind === "regression" ? "regression" : args.kind === "build" ? "build" : undefined;
+				if (leaseId <= 0 && !kind) {
+					throw new Error("resource release 需要提供 lease_id 或 kind（build/regression）。");
+				}
+				return manageResourceLease(cwd, leaseId, "release", kind);
+			}
+			throw new Error(`开发分支 resource 仅支持 status / request / release，禁止执行 "${action}"。`);
+		}
 		throw new Error(
-			`当前处于开发分支 ${access.branch}，仅支持只读查询（status / board / config-get / work）和 submit；主分支操作 "${op}" 仅允许在 ${access.targetBranch} 执行。`,
+			`当前处于开发分支 ${access.branch}，仅支持只读查询（status / board / config-get / work / pre-review:status / collab:list / resource:status）及 submit / pre-review:run / collab:submit / resource:request|release；主分支操作 "${op}" 仅允许在 ${access.targetBranch} 执行。`,
 		);
 	}
 
@@ -896,8 +1126,106 @@ export function executeAgyAction(req: AgyActionRequest, deps: AgyCoreDeps = {}):
 		if (!feedback.trim()) {
 			throw new Error("verdict 需要提供非空审校意见 feedback。");
 		}
+		const findings = Array.isArray(args.findings) ? (args.findings as ReviewFinding[]) : undefined;
+		const reworkCatRaw = typeof args.rework_category === "string" ? args.rework_category.trim() : "";
+		const reworkCategory = reworkCatRaw
+			? (REWORK_CATEGORIES as readonly string[]).includes(reworkCatRaw)
+				? (reworkCatRaw as ReworkCategory)
+				: (() => {
+						throw new Error(`不支持的返工分类 rework_category: ${reworkCatRaw}`);
+					})()
+			: undefined;
 		const runner = deps.runVerdict ?? defaultRunVerdict;
-		return runner({ cwd, session_id: sid, pid, request_id: reqId, verdict, feedback });
+		return runner({
+			cwd,
+			session_id: sid,
+			pid,
+			request_id: reqId,
+			verdict,
+			feedback,
+			...(findings ? { findings } : {}),
+			...(reworkCategory ? { rework_category: reworkCategory } : {}),
+		});
+	}
+
+	if (op === "collab") {
+		const action = String(args.action ?? "");
+		if (action === "reply" || action === "resolve" || action === "close" || action === "escalate_human") {
+			const collabId = parsePositiveInt(args.collab_id ?? args.id, "协作请求编号");
+			const reply = typeof args.reply === "string" ? args.reply : typeof args.message === "string" ? args.message : "";
+			return manageCollabRequest(cwd, collabId, action, reply);
+		}
+		if (action === "defer_dispatch") {
+			const reason = typeof args.reason === "string" ? args.reason : typeof args.message === "string" ? args.message : "";
+			return deferTodoDispatch(cwd, reason);
+		}
+		if (action === "propose_recovery") {
+			const reqId = parsePositiveInt(args.request_id ?? args.id, "合入单号");
+			const extraRounds =
+				args.extra_rounds !== undefined && args.extra_rounds !== null
+					? Math.max(1, Math.min(5, parsePositiveInt(args.extra_rounds, "追加轮次")))
+					: 1;
+			const reason = typeof args.reason === "string" ? args.reason.trim() : typeof args.message === "string" ? args.message.trim() : "";
+			const db = openDb(access.paths.dbPath, false);
+			let targetBranch = "";
+			try {
+				const row = db.query("SELECT * FROM merge_requests WHERE id=?").get(reqId) as any;
+				if (!row) throw new Error(`未找到单据 #${reqId}`);
+				if (row.status !== "BLOCKED_HUMAN") {
+					throw new Error(`单据 #${reqId} 当前状态为 ${row.status}，仅 BLOCKED_HUMAN 可发起恢复提案。`);
+				}
+				const chain = row.chain_id && tableExistsReadOnly(db, "task_chains")
+					? (db.query("SELECT safety_blocked_shas_json FROM task_chains WHERE chain_id=?").get(row.chain_id) as any)
+					: null;
+				const safetyShas = new Set(safeJsonParse<string[]>(chain?.safety_blocked_shas_json, []));
+				const blockedReason = String(row.blocked_reason ?? "");
+				if (blockedReason === "SAFETY_RISK" || blockedReason === "USER_DECISION" || safetyShas.has(String(row.head_sha))) {
+					throw new Error(`单据 #${reqId} 属于安全风险/人工决策阻断（${blockedReason || "SAFETY_RISK"}），严禁通过普通追加额度恢复提案绕过；请由人工在 Tern 面板使用「人工授权退回修复」。`);
+				}
+				targetBranch = String(row.source_branch);
+			} finally {
+				db.close();
+			}
+			const created = submitCollabRequest(cwd, {
+				reqType: "recovery_proposal",
+				title: `单据 #${reqId} 申请追加 +${extraRounds} 轮返工额度`,
+				message: reason || `建议对 ${targetBranch} 的单据 #${reqId} 追加 +${extraRounds} 轮额度并退回原分支修复（须人工在 Tern 确认）。`,
+				payload: { request_id: reqId, target_branch: targetBranch, extra_rounds: extraRounds, proposed_action: "extend_rework" },
+				sessionId: sid,
+				agentPid: pid,
+				requiresHuman: true,
+			});
+			const dbLink = openDb(access.paths.dbPath, false);
+			try {
+				dbLink.query("UPDATE collab_requests SET request_id=? WHERE id=?").run(reqId, created.request.id);
+			} finally {
+				dbLink.close();
+			}
+			return {
+				ok: true,
+				applied: false,
+				requires_human_confirmation: true,
+				proposal: { ...created.request, request_id: reqId },
+				message: `已登记待人工确认的恢复提案 #${created.request.id}，未自动解除 #${reqId} 的人工锁；请由人工在 Tern 面板确认或执行 /merge-recover extend ${reqId}。`,
+			};
+		}
+		throw new Error(`主分支 collab 不支持 action="${action}"（可用：list / reply / resolve / close / escalate_human / defer_dispatch / propose_recovery）。`);
+	}
+
+	if (op === "resource") {
+		const action = String(args.action ?? "");
+		if (action === "grant" || action === "release" || action === "cancel" || action === "force_release") {
+			const leaseId =
+				args.lease_id !== undefined && args.lease_id !== null && args.lease_id !== 0
+					? parsePositiveInt(args.lease_id, "资源租约编号")
+					: 0;
+			const kind = args.kind === "regression" ? "regression" : args.kind === "build" ? "build" : undefined;
+			if (leaseId <= 0 && !(action === "release" && kind)) {
+				throw new Error(`resource ${action} 需要提供 lease_id。`);
+			}
+			return manageResourceLease(cwd, leaseId, action, kind);
+		}
+		throw new Error(`主分支 resource 不支持 action="${action}"（可用：status / grant / release / cancel / force_release）。`);
 	}
 
 	if (op === "merge") {
@@ -1029,6 +1357,6 @@ export function executeAgyAction(req: AgyActionRequest, deps: AgyCoreDeps = {}):
 	}
 
 	throw new Error(
-		`不支持的 agy 操作 "${op}"。可用操作：只读（status / board / config-get / work），开发分支（submit），主分支（init / pause / add / assign / card / sync / unbind / member / budget / claim / verdict / merge / finish / rework / config-update）。`,
+		`不支持的 agy 操作 "${op}"。可用操作：只读（status / board / config-get / work / pre-review:status / collab:list / resource:status），开发分支（submit / pre-review:run / collab:submit / resource:request|release），主分支（init / pause / add / assign / card / sync / unbind / member / budget / claim / verdict / merge / finish / rework / collab / resource / config-update）。`,
 	);
 }

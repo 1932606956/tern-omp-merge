@@ -290,7 +290,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "<path-to-tern-omp-merge>\sc
 安装后重启或新开 `agy` 会话，可运行 `/mcp` 确认 `tern-omp-merge` 已连接。
 
 **AGY 能力与安全边界说明：**
-* **原生暴露 17 个强类型 MCP 工具 + 8 个 MCP Prompts**：与 OMP 的 15 个 LLM 工具（`merge_queue_status`、`merge_config_get`、`merge_config_update`、`merge_start_member`、`merge_submit`、`merge_claim_next`、`merge_review_verdict`、`merge_execute_local`、`merge_finalize_verify`、`merge_issue_rework`、`todo_list_board`、`todo_create_and_assign`、`todo_assign_existing`、`todo_sync_board`、`todo_unbind`）同名，另有 `merge_init` 和任务/返工只读查询 `merge_my_work`。
+* **原生暴露 20 个强类型 MCP 工具 + 8 个 MCP Prompts**：与 OMP 的 15 个 LLM 工具（`merge_queue_status`、`merge_config_get`、`merge_config_update`、`merge_start_member`、`merge_submit`、`merge_claim_next`、`merge_review_verdict`、`merge_execute_local`、`merge_finalize_verify`、`merge_issue_rework`、`todo_list_board`、`todo_create_and_assign`、`todo_assign_existing`、`todo_sync_board`、`todo_unbind`）同名，另有 `merge_init`、任务/返工只读查询 `merge_my_work`，以及独立预审 `merge_pre_review`、协作请求 `merge_collab` 与编测资源租约 `merge_resource`。
 * **首次建队**：在主工作树的 Tern AGY 会话中说「初始化合入队列，并绑定当前会话」。`merge_init` 自动识别 `main`、`master` 或首个工作树分支，也可指定当前分支 `target_branch` 和验证命令 `verify_cmd`（仅保存）。只有明确要求绑定时才传 `bind_current: true`，默认不绑定。仅允许当前窗格和工作树，首次绑定与初始化一起提交。已有队列不会覆盖配置或补绑，需绑定时到工作树页（`4`）按 `b`。OMP 的 `/merge-init` 与 `/merge-join` 仍为两步；AGY 的 `merge-init` 是 MCP 提示词，不依赖客户端提供斜杠命令。
 * **只读解耦，写入 Fail-Closed**：`merge_queue_status`、`merge_config_get`、`todo_list_board`、`merge_my_work` 在任意分支、未绑定甚至未初始化仓库均可直接只读调用；除首次建队外，写操作严格校验当前位于已绑定的在线 Tern ACP 标签页（`tern acp --typed=agy`，校验 `TERN_PANE`、20 秒内心跳及 ACP 会话身份）。若在已绑定 Tern ACP 窗格内因语言服务未透传 `TERN_PANE` 导致 MCP 写工具拒绝，可按报错中的 `fallback_command` 通过终端执行 `team-action.ts --json-stdin` 回退。
 * **人工独占治理边界（与 OMP 一致）**：`approve`（`human_override`）、`reject`、`requeue`、`judge` 模型授权、恢复暂停队列及 6 类削弱保护配置（`confirm_weakening`）**绝不暴露给 AGY MCP 工具**；需削弱配置时可先调用 `merge_config_update(dry_run=true)` 预演差异，再由人工按 `Ctrl+Alt+Shift+Q` 在 Tern 原生界面亲自确认。
@@ -366,6 +366,18 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "<path-to-tern-omp-merge>\sc
 | `todo_assign_existing` | 仅主分支 | 将 `TODO.md` 已有待做卡片（已编号卡用 `task_id`；手填卡传 `card_line`，并将 `todo_list_board` 返回的 `fingerprint` 传入 `card_fingerprint`，位置或内容变化后请刷新）分配给合格空闲开发分支 |
 | `todo_sync_board` | 仅主分支 | 触发主分支 `TODO.md` 与 SQLite 双向校准同步 |
 | `todo_unbind` | 仅主分支 | 解绑看板任务（可选退回「待做」列或取消托管），释放开发工作树锁定 |
+| `merge_my_work` | 全分支只读 | 查询当前开发分支绑定任务、待返工/阻断单据、任务链预算、最新预审结果、开放协作请求与资源租约 |
+| `merge_pre_review` | `status` 只读 / `run` 绑定开发分支 | 独立只读预审通道（零额外工作树、不扣正式轮次、绑定候选 SHA 与目标基线） |
+| `merge_collab` | `list` 只读 / `submit` 开发 / 其余主分支 | 结构化协作请求（方案确认、编译失败、资源协调、延迟派单抑制与待人工确认恢复提案；不要求工作树干净） |
+| `merge_resource` | `status` 只读 / `request` 开发 / `grant`/`force_release` 主分支 | 通用编测资源槽位管理（普通编译默认 2 槽，独占回归互斥，主门禁自动纳管；失联保守转 `VERIFY_NEEDED`） |
+
+### 团队值守、双层质量闭环与人工分类恢复
+
+- **全生命周期自动值守（Watchdog）**：除合入单与空闲派单唤醒外，利用原生 `agent_state` 变更事件与周期性看门狗检测「全员进行中且 idle」「等待输入」「协作请求未处理」「资源释放有排队等待」「成员失联」「在途 `REVIEWING`/`VERIFYING` 卡顿」，聚合为 `[OMP 团队协作自动唤醒]` 并与合入队列公平轮转，不误判 `working` 长任务，在暂停或 `BLOCKED_HUMAN` 时不循环重试。
+- **两层质量闭环与分类返工预算**：支持 `round_policy=legacy`（默认，保持兼容）或 `categorized`（区分开发审查 `5`、主审漏检 `2`、基线变化 `2`、同 SHA 补验 `2`、基础设施重试 `2` 与全局硬上限 `8`），并配合 `pre_review_enabled` / `pre_review_required` 独立只读预审与结构化停滞检测（`NO_PROGRESS`）。
+- **人工锁细分与受控恢复**：保留 `BLOCKED_HUMAN` 主状态，细分 10 类 `blocked_reason`。普通缺陷耗尽额度可在 Tern 按 `w`（或 `/merge-recover extend`）追加返工额度并退回原开发分支；安全风险/人工决策阻断硬拒绝普通追加额度，仅可通过独立 `y`（或 `/merge-recover safety-return`）填写整改指导并锁死原 SHA 后退回修复。
+- **可复用协作规范模板**：见 [`docs/TEAM.md`](docs/TEAM.md)。
+- **新增 Slash 命令**：`/merge-recover <extend|safety-return|supplement|cancel> <单号> [说明]`、`/merge-stats`。
 
 工具执行失败时，OMP 会收到 `isError=true` 及错误详情。批量建卡逐项执行；若部分失败，已成功的卡片仍然有效，请仅处理失败项，不要重发整批。
 
@@ -387,8 +399,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "<path-to-tern-omp-merge>\sc
 | `t` | 打开或收起自动化设置；`Esc` 返回原队列页 |
 | `a` | 单据页弹窗选择「普通放行重审 (`QUEUED`)」或「人工已审直通合入 (`APPROVED`)」 |
 | `x` | 单据页弹窗填原因驳回（拦截 `MERGING`/`VERIFYING`）；看板任务页弹窗选择解绑方式 |
-| `u` | 将已驳回或中断的单据重新入队 |
-| `p` | 暂停 / 恢复队列与看板自动流转 |
+| `u` | 重新入队（终态/合入验证中/安全阻断/额度耗尽均明确 toast 提示原因及推荐键位；暂停态提示恢复后审校） |
+| `w` | 单据页：普通 `BLOCKED_HUMAN` 追加 `+1/+2` 返工额度并退回原开发分支（硬拦截安全阻断） |
+| `y` | 单据页：安全风险/人工决策阻断执行独立「人工授权退回修复」（锁死原 SHA 并要求整改指导） |
+| `e` | 单据页：非安全 `BLOCKED_HUMAN` 允许同 SHA 扩容补验并重新入队 |
+| `p` | 暂停 / 恢复队列与看板自动流转（恢复后自动补投在途 `REVIEWING`/`VERIFYING` 续办唤醒） |
 | `b` | 工作树页：选择绑定当前树的 OMP 或 agy 会话，或确认解除在线绑定 |
 | `s` | 工作树页：在原工作树恢复选中的离线绑定会话 |
 | `r` / `F5` | 立即刷新队列、看板与工作树心跳快照 |
