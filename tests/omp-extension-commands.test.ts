@@ -651,6 +651,141 @@ describe("OMP extension commands and tools contracts", () => {
 		}
 	});
 
+	test("fixed worktrees follow member_agent: resume matching offline session, switch clean idle offline binding in both directions, and reuse fixed trees in auto-replenish", () => {
+		const main = "00000000-0000-4000-8000-000000000001";
+		const devA = "00000000-0000-4000-8000-000000000002";
+		const devB = "00000000-0000-4000-8000-000000000003";
+		const pane = process.env.TERN_PANE;
+		try {
+			process.env.TERN_PANE = "112";
+			updateHeartbeat(mainDir, "idle", main);
+			updateHeartbeat(devADir, "offline", devA);
+			updateHeartbeat(devBDir, "offline", devB);
+			todoAuto(mainDir, true, 0);
+
+			// 1. Default member_agent=omp + offline OMP on feat/a -> resumes old OMP session directly
+			runMergeCli(mainDir, ["config", "--member-agent=omp"]);
+			expect(launchMember(mainDir, main, { branch: "feat/a" })).toMatchObject({
+				branch: "feat/a",
+				agent: "omp",
+				resumed: true,
+				session_id: devA,
+				created: false,
+			});
+
+			// 2. Switch member_agent=agy: clean idle offline OMP on feat/b -> releases old OMP and starts fresh agy on fixed feat/b (no new worktree!)
+			runMergeCli(mainDir, ["config", "--member-agent=agy"]);
+			memberBudget(mainDir, main, process.pid, 3);
+			// Clear pending team_launch from step 1 so auto-replenish slot is free
+			const paths = resolveRepoPaths(mainDir)!;
+			const db = openDb(paths.dbPath, false);
+			try {
+				db.query("DELETE FROM team_launch").run();
+				db.query("DELETE FROM queue_events WHERE action LIKE 'start_member:%'").run();
+			} finally {
+				db.close();
+			}
+			const autoToAgy = launchMember(mainDir, main);
+			expect(autoToAgy).toMatchObject({
+				branch: "feat/a",
+				agent: "agy",
+				resumed: false,
+				session_id: null,
+				created: false,
+				replaced_offline_session: devA,
+			});
+
+			// 3. Bind feat/a to agy offline (after Tern acknowledges pane 118), keep feat/b offline OMP -> auto-replenish with member_agent=agy prefers matching offline agy first!
+			const agySid = "agy:" + crypto.randomUUID();
+			const route = { pid: process.pid, pane: 118, token: crypto.randomUUID() };
+			const dbAck = openDb(paths.dbPath, false);
+			try {
+				dbAck.query("UPDATE team_launch SET pane=? WHERE branch='feat/a'").run(route.pane);
+			} finally {
+				dbAck.close();
+			}
+			publishAgy(devADir, agySid, route, "idle", true);
+			publishAgy(devADir, agySid, route, "offline");
+			const db2 = openDb(paths.dbPath, false);
+			try {
+				db2.query("DELETE FROM team_launch").run();
+				db2.query("DELETE FROM queue_events WHERE action LIKE 'start_member:%'").run();
+			} finally {
+				db2.close();
+			}
+			const autoPreferMatch = launchMember(mainDir, main);
+			expect(autoPreferMatch).toMatchObject({
+				branch: "feat/a",
+				agent: "agy",
+				resumed: true,
+				session_id: agySid,
+				created: false,
+			});
+
+			// 4. Reverse direction: member_agent=omp on clean offline agy (feat/a) -> releases old agy and pre-binds fresh OMP on fixed feat/a
+			runMergeCli(mainDir, ["config", "--member-agent=omp"]);
+			const db3 = openDb(paths.dbPath, false);
+			try {
+				db3.query("DELETE FROM team_launch").run();
+				db3.query("DELETE FROM queue_events WHERE action LIKE 'start_member:%'").run();
+			} finally {
+				db3.close();
+			}
+			const switchToOmp = launchMember(mainDir, main, { branch: "feat/a" });
+			expect(switchToOmp.branch).toBe("feat/a");
+			expect(switchToOmp.agent).toBe("omp");
+			expect(switchToOmp.resumed).toBe(false);
+			expect(switchToOmp.created).toBe(false);
+			expect(switchToOmp.replaced_offline_session).toBe(agySid);
+			expect(switchToOmp.session_id).toMatch(/^[a-f0-9-]{36}$/);
+			expect(switchToOmp.session_id).not.toBe(devA);
+			expect(updateHeartbeat(devADir, "idle", switchToOmp.session_id!).bound).toBe(true);
+
+			// 5. Unbound clean fixed worktree (feat/b) is reused by auto-replenish with configured agent instead of creating a new worktree
+			leaveSession(devBDir, devB, undefined, undefined, true);
+			runMergeCli(mainDir, ["config", "--member-agent=agy"]);
+			const db4 = openDb(paths.dbPath, false);
+			try {
+				db4.query("DELETE FROM team_launch").run();
+				db4.query("DELETE FROM queue_events WHERE action LIKE 'start_member:%'").run();
+			} finally {
+				db4.close();
+			}
+			const autoUnbound = launchMember(mainDir, main);
+			expect(autoUnbound).toMatchObject({
+				branch: "feat/b",
+				agent: "agy",
+				resumed: false,
+				session_id: null,
+				created: false,
+			});
+
+			// 6. Active todo task blocks switching agent on offline worktree (protects in-flight work)
+			const db5 = openDb(paths.dbPath, false);
+			try {
+				db5.query("DELETE FROM team_launch").run();
+				db5.query("DELETE FROM queue_events WHERE action LIKE 'start_member:%'").run();
+			} finally {
+				db5.close();
+			}
+			const agySidB = "agy:" + crypto.randomUUID();
+			publishAgy(devBDir, agySidB, { pid: process.pid, pane: 119, token: crypto.randomUUID() }, "idle", true);
+			todoAdd(mainDir, "在途保护任务", "", "feat/b", true);
+			publishAgy(devBDir, agySidB, { pid: process.pid, pane: 119, token: crypto.randomUUID() }, "offline");
+			runMergeCli(mainDir, ["config", "--member-agent=omp"]);
+			expect(() => launchMember(mainDir, main, { branch: "feat/b", agent: "omp" })).toThrow("已绑定");
+			expect(launchMember(mainDir, main, { branch: "feat/b" })).toMatchObject({
+				branch: "feat/b",
+				agent: "agy",
+				resumed: true,
+				session_id: agySidB,
+			});
+		} finally {
+			if (pane === undefined) delete process.env.TERN_PANE;
+			else process.env.TERN_PANE = pane;
+		}
+	});
+
 	test("mixed team: ACP receives OMP assignment only on the bound pane; duplicate, failed and stale receipts are safe", () => {
 		const dev = "00000000-0000-4000-8000-000000000002";
 		const sid = "agy:" + crypto.randomUUID();

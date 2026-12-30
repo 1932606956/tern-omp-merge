@@ -47,14 +47,29 @@ export function launchMember(cwd: string, mainSessionId: string, request?: Membe
 			const peer = bindingFor(db, key);
 			return isPidAlive(peer?.omp_pid);
 		};
+		const hasActiveWork = (branchName: string) => Boolean(
+			db.query("SELECT 1 FROM merge_requests WHERE source_branch=? AND status NOT IN ('MERGED','SUPERSEDED','REJECTED')").get(branchName) ||
+			db.query("SELECT 1 FROM todo_tasks WHERE assigned_branch=? AND status IN ('ASSIGNED','IN_PROGRESS','IN_REVIEW','BLOCKED')").get(branchName),
+		);
+		const hasRecentLaunch = (wtKey: string, branchName: string) => Boolean(
+			db.query("SELECT 1 FROM team_launch WHERE worktree_key=? AND expires>? LIMIT 1").get(wtKey, Date.now()) ||
+			db.query("SELECT 1 FROM queue_events WHERE action=? AND created_at>? LIMIT 1").get("start_member:" + branchName, Date.now() - 30_000),
+		);
 		if (!request && !meta.todo_auto_dispatch) throw new Error("看板值守未开启。");
 		const auto = !request || !!request.resumeId;
 		if (!request) {
-			const free = worktrees.find(w => w.branch && w.branch !== main.branch && w.branch !== "(detached)" &&
-				bindingFor(db, w.key) && !online(w.key) && clean(w.path) &&
-				!db.query("SELECT 1 FROM merge_requests WHERE source_branch=? AND status NOT IN ('MERGED','SUPERSEDED','REJECTED')").get(w.branch) &&
-				!db.query("SELECT 1 FROM todo_tasks WHERE assigned_branch=? AND status IN ('ASSIGNED','IN_PROGRESS','IN_REVIEW','BLOCKED')").get(w.branch));
-			request = free ? { branch: free.branch } : { branch: `feat/${preferred}-${Date.now()}`, create: true };
+			const freePool = worktrees.filter(w =>
+				w.branch && w.branch !== main.branch && w.branch !== "(detached)" &&
+				!online(w.key) && clean(w.path) && !hasActiveWork(w.branch) && !hasRecentLaunch(w.key, w.branch),
+			);
+			const pick =
+				freePool.find(w => {
+					const b = bindingFor(db, w.key);
+					return !!b && (b.session_id.startsWith("agy:") ? "agy" : "omp") === preferred;
+				}) ??
+				freePool.find(w => !bindingFor(db, w.key)) ??
+				freePool.find(w => !!bindingFor(db, w.key));
+			request = pick ? { branch: pick.branch } : { branch: `feat/${preferred}-${Date.now()}`, create: true };
 		}
 		const { branch, create, task } = request;
 		let wt = worktrees.find(w => w.branch === branch);
@@ -72,18 +87,46 @@ export function launchMember(cwd: string, mainSessionId: string, request?: Membe
 		const { path: dir, key } = wt;
 		const binding = bindingFor(db, key);
 		if (request.resumeId && binding?.session_id !== request.resumeId) throw new Error("原会话绑定已变化，已取消补员。");
-		const agent = binding ? (binding.session_id.startsWith("agy:") ? "agy" : "omp") : preferred;
-		if (request.agent && agent !== request.agent || task && agent !== "agy") throw new Error("工作树已绑定其他程序，只能恢复原会话。");
+		const bindingAgent: "omp" | "agy" | null = binding ? (binding.session_id.startsWith("agy:") ? "agy" : "omp") : null;
+		const worktreeClean = clean(dir);
+		const busyWork = hasActiveWork(branch);
+		let agent: "omp" | "agy";
+		let resume = false;
+		let switchingOffline = false;
+		if (binding) {
+			if (request.resumeId || bindingAgent === preferred) {
+				agent = bindingAgent!;
+				resume = true;
+			} else if (online(key)) {
+				throw new Error(`${branch} 已有在线成员。`);
+			} else if (worktreeClean && !busyWork) {
+				agent = preferred;
+				resume = false;
+				switchingOffline = true;
+			} else if (request.agent || task) {
+				throw new Error("工作树已绑定其他程序且存在未提交改动或在途任务，只能恢复原会话。");
+			} else {
+				agent = bindingAgent!;
+				resume = true;
+			}
+		} else {
+			agent = preferred;
+			resume = false;
+		}
+		if ((request.agent && agent !== request.agent) || (task && agent !== "agy")) {
+			throw new Error("工作树已绑定其他程序，只能恢复原会话。");
+		}
 		const target = resolveRepoPaths(dir);
 		if (!target || worktreeKey(target.commonDir) !== worktreeKey(paths.commonDir) || worktreeKey(target.toplevel) !== key ||
-			currentBranchAndHead(dir).branch !== branch || (!binding && !clean(dir))) throw new Error("目标工作树不可用、分支已变化或含未提交文件。");
-		if (!binding && (db.query("SELECT 1 FROM todo_tasks WHERE assigned_branch=? AND status IN ('ASSIGNED','IN_PROGRESS','IN_REVIEW','BLOCKED')").get(branch) ||
-			db.query("SELECT 1 FROM merge_requests WHERE source_branch=? AND status NOT IN ('MERGED','SUPERSEDED','REJECTED')").get(branch))) {
+			currentBranchAndHead(dir).branch !== branch || (!resume && !worktreeClean)) {
+			throw new Error("目标工作树不可用、分支已变化或含未提交文件。");
+		}
+		if (!resume && busyWork) {
 			throw new Error("已有在途任务，请原会话使用 /merge-join，禁止自动接管。");
 		}
 		const action = "start_member:" + branch;
 		const fresh = currentBranchAndHead(paths.toplevel);
-		const sessionId = binding?.session_id ?? (agent === "omp" ? crypto.randomUUID() : null);
+		const sessionId = resume ? binding!.session_id : (agent === "omp" ? crypto.randomUUID() : null);
 		const ticket = crypto.randomUUID();
 		withImmediateTx(db, () => {
 			requireOwner();
@@ -94,6 +137,9 @@ export function launchMember(cwd: string, mainSessionId: string, request?: Membe
 			}
 			if (bindingFor(db, key)?.session_id !== binding?.session_id) throw new Error("绑定已变化，请刷新。");
 			if (online(key)) throw new Error(`${branch} 已有在线成员。`);
+			if (switchingOffline && hasActiveWork(branch)) {
+				throw new Error("工作树已绑定其他程序且存在在途任务，只能恢复原会话。");
+			}
 			if (db.query("SELECT 1 FROM queue_events WHERE action = ? AND created_at > ? LIMIT 1").get(action, Date.now() - 30_000)) {
 				throw new Error(`${branch} 近期已请求启动，请 30 秒后重试。`);
 			}
@@ -103,9 +149,20 @@ export function launchMember(cwd: string, mainSessionId: string, request?: Membe
 					.run(mainKey, mainSessionId, pid).changes) throw new Error("没有自动补员额度。");
 			}
 			db.query("DELETE FROM team_launch WHERE expires<=?").run(Date.now());
+			if (switchingOffline && binding) {
+				db.query("DELETE FROM session_bindings WHERE worktree_key=? AND session_id=?").run(key, binding.session_id);
+				db.query("DELETE FROM team_runtime WHERE worktree_key=?").run(key);
+				db.query("DELETE FROM panel_membership WHERE worktree_key=?").run(key);
+				db.query(
+					"UPDATE peers SET agent_state='offline', omp_pid=NULL, session_id=NULL, tern_pane=NULL, updated_at=? WHERE worktree_key=?",
+				).run(Date.now(), key);
+				logEvent(db, null, "main", "member_agent_switch", binding.session_id, agent, JSON.stringify({
+					branch, from_agent: bindingAgent, to_agent: agent, auto,
+				}));
+			}
 			db.query("INSERT INTO team_launch(worktree_key,branch,directory,agent,session_id,resume,owner,owner_pid,ticket,expires,task) VALUES(?,?,?,?,?,?,?,?,?,?,?)")
-				.run(key, branch, dir, agent, sessionId, Number(!!binding), mainSessionId, pid, ticket, Date.now() + 90_000, task ?? null);
-			if (sessionId && !binding) {
+				.run(key, branch, dir, agent, sessionId, Number(resume), mainSessionId, pid, ticket, Date.now() + 90_000, task ?? null);
+			if (sessionId && !resume) {
 				db.query("INSERT INTO session_bindings(worktree_key,session_id) VALUES(?,?)").run(key, sessionId);
 				db.query("INSERT INTO peers(worktree_key,worktree_path,branch,role,agent_state,updated_at) VALUES(?,?,?,'dev','offline',?) " +
 					"ON CONFLICT(worktree_key) DO UPDATE SET worktree_path=excluded.worktree_path, branch=excluded.branch, role='dev', " +
@@ -113,7 +170,12 @@ export function launchMember(cwd: string, mainSessionId: string, request?: Membe
 			}
 			logEvent(db, null, "main", action, null, null, sessionId ?? agent);
 		});
-		return { branch, agent, session_id: sessionId, resumed: !!binding, worktree_path: dir, created: Boolean(create),
-			message: "已请求 Tern 在新标签页启动 " + branch + " · " + agent + "。请等待工作树面板显示在线后再派发。" };
+		return {
+			branch, agent, session_id: sessionId, resumed: resume, worktree_path: dir, created: Boolean(create),
+			...(switchingOffline && binding ? { replaced_offline_session: binding.session_id } : {}),
+			message: switchingOffline
+				? "已释放 " + branch + " 的离线旧绑定，并请求 Tern 在新标签页启动 " + branch + " · " + agent + "。请等待工作树面板显示在线后再派发。"
+				: "已请求 Tern 在新标签页启动 " + branch + " · " + agent + "。请等待工作树面板显示在线后再派发。",
+		};
 	} finally { db.close(); }
 }
